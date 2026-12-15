@@ -1,0 +1,325 @@
+#![forbid(unsafe_code)]
+mod benchmark;
+mod data;
+mod model;
+mod pipeline;
+
+use anyhow::{Context, Result, ensure};
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, Path, Request, State},
+    http::{HeaderValue, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use chrono::NaiveDate;
+use gateway::Gateway;
+use model::*;
+use secrecy::{ExposeSecret, SecretString};
+use serde::Serialize;
+use sqlx::SqlitePool;
+use std::{env, path::PathBuf, sync::Arc};
+use tokio::sync::RwLock;
+use tower_http::services::ServeDir;
+use utoipa::{OpenApi, ToSchema};
+use uuid::Uuid;
+
+struct App {
+    gateway: Gateway,
+    db: SqlitePool,
+    history: SqlitePool,
+    today: NaiveDate,
+    dataset: PathBuf,
+    schema: data::Schema,
+    report: RwLock<Option<benchmark::Report>>,
+}
+type Shared = Arc<App>;
+type Api<T> = Result<Json<T>, StatusCode>;
+const INTERNAL: StatusCode = StatusCode::INTERNAL_SERVER_ERROR;
+
+#[derive(OpenApi)]
+#[openapi(
+    paths(
+        health, schema, statistics, query, history, trace, audit, export, run, results, policy
+    ),
+    components(schemas(
+        Question,
+        LocalAnswer,
+        Grid,
+        Trace,
+        Status,
+        AuditEntry,
+        Health,
+        Policy,
+        data::Schema,
+        data::Table,
+        benchmark::Report,
+        benchmark::Case
+    ))
+)]
+struct ApiDoc;
+
+#[derive(Serialize, ToSchema)]
+struct Health {
+    provider: String,
+    connected: bool,
+    reference_date: String,
+}
+
+#[utoipa::path(get,path="/api/health",responses((status=200,body=Health)))]
+async fn health(State(app): State<Shared>) -> Json<Health> {
+    Json(Health {
+        provider: app.gateway.provider().into(),
+        connected: sqlx::query("SELECT 1").execute(&app.db).await.is_ok(),
+        reference_date: app.today.to_string(),
+    })
+}
+
+#[utoipa::path(get,path="/api/data/schema",responses((status=200,body=data::Schema)))]
+async fn schema(State(app): State<Shared>) -> Response {
+    Json(&app.schema).into_response()
+}
+
+#[utoipa::path(get,path="/api/data/statistics",responses((status=200,body=data::Schema)))]
+async fn statistics(app: State<Shared>) -> Response {
+    schema(app).await
+}
+
+#[derive(Serialize, ToSchema)]
+struct Policy {
+    version: &'static str,
+    description: &'static str,
+    min_group: usize,
+}
+
+#[utoipa::path(get,path="/api/privacy/policy",responses((status=200,body=Policy)))]
+async fn policy(State(app): State<Shared>) -> Json<Policy> {
+    Json(Policy {
+        version: "1",
+        description: "Только разрешённая структура задач. Точные значения и фильтры остаются в локальном контуре.",
+        min_group: app.gateway.min_group(),
+    })
+}
+
+#[utoipa::path(post,path="/api/chat/query",request_body=Question,responses((status=200,body=LocalAnswer),(status=400,description="Некорректный запрос")))]
+async fn query(State(app): State<Shared>, Json(input): Json<Question>) -> Api<LocalAnswer> {
+    let question = input.question.trim();
+    if question.is_empty() || question.chars().count() > 4096 || question.contains('\0') {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let _guard = app.report.try_read().map_err(|_| StatusCode::CONFLICT)?;
+    let out = pipeline::ask(&app, question.into())
+        .await
+        .map_err(|_| INTERNAL)?;
+    let json = serde_json::to_string(&out).map_err(|_| INTERNAL)?;
+    let mut tx = app.history.begin().await.map_err(|_| INTERNAL)?;
+    sqlx::query("INSERT INTO history VALUES(?,?)")
+        .bind(&out.request_id)
+        .bind(json)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| INTERNAL)?;
+    sqlx::query("DELETE FROM history WHERE rowid NOT IN (SELECT rowid FROM history ORDER BY rowid DESC LIMIT 25)").execute(&mut *tx).await.map_err(|_|INTERNAL)?;
+    tx.commit().await.map_err(|_| INTERNAL)?;
+    Ok(Json(out))
+}
+
+#[utoipa::path(get,path="/api/chat/history",responses((status=200,body=[LocalAnswer])))]
+async fn history(State(app): State<Shared>) -> Api<Vec<LocalAnswer>> {
+    let rows: Vec<String> = sqlx::query_scalar("SELECT result FROM history ORDER BY rowid DESC")
+        .fetch_all(&app.history)
+        .await
+        .map_err(|_| INTERNAL)?;
+    Ok(Json(
+        rows.iter()
+            .map(|s| serde_json::from_str(s))
+            .collect::<serde_json::Result<_>>()
+            .map_err(|_| INTERNAL)?,
+    ))
+}
+
+#[utoipa::path(get,path="/api/queries/{id}/trace",params(("id"=String,Path)),responses((status=200,body=LocalAnswer)))]
+async fn trace(State(app): State<Shared>, Path(id): Path<String>) -> Api<LocalAnswer> {
+    let row: String = sqlx::query_scalar("SELECT result FROM history WHERE id=?")
+        .bind(id)
+        .fetch_optional(&app.history)
+        .await
+        .map_err(|_| INTERNAL)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Json(serde_json::from_str(&row).map_err(|_| INTERNAL)?))
+}
+
+#[utoipa::path(get,path="/api/audit",responses((status=200,body=[AuditEntry])))]
+async fn audit(State(app): State<Shared>) -> Api<Vec<AuditEntry>> {
+    let raw = app.gateway.audit().await.map_err(|_| INTERNAL)?;
+    Ok(Json(pipeline::audit_entries(&raw).map_err(|_| INTERNAL)?))
+}
+
+#[utoipa::path(get,path="/api/audit/export",responses((status=200,content_type="application/x-ndjson",body=String)))]
+async fn export(State(app): State<Shared>) -> Result<Response, StatusCode> {
+    let raw = app.gateway.audit().await.map_err(|_| INTERNAL)?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/x-ndjson"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=audit.jsonl",
+            ),
+        ],
+        raw,
+    )
+        .into_response())
+}
+
+#[utoipa::path(post,path="/api/benchmark/run",responses((status=200,body=benchmark::Report)))]
+async fn run(State(app): State<Shared>) -> Api<benchmark::Report> {
+    let mut report = app.report.try_write().map_err(|_| StatusCode::CONFLICT)?;
+    let result = benchmark::run(&app)
+        .await
+        .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+    *report = Some(result.clone());
+    Ok(Json(result))
+}
+
+#[utoipa::path(get,path="/api/benchmark/results",responses((status=200,body=Option<benchmark::Report>)))]
+async fn results(State(app): State<Shared>) -> Json<Option<benchmark::Report>> {
+    Json(app.report.read().await.clone())
+}
+
+async fn authorize(State(token): State<Arc<SecretString>>, req: Request, next: Next) -> Response {
+    let auth = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    if auth != Some(token.expose_secret()) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    next.run(req).await
+}
+
+async fn local_only(req: Request, next: Next) -> Response {
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok());
+    if !matches!(host, Some("127.0.0.1:8787" | "localhost:8787")) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let mut response = next.run(req).await;
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(header::CONTENT_SECURITY_POLICY,HeaderValue::from_static("default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'"));
+    response
+}
+
+fn routes(app: Shared, token: SecretString) -> Router {
+    let api = Router::new()
+        .route("/health", get(health))
+        .route("/data/schema", get(schema))
+        .route("/data/statistics", get(statistics))
+        .route("/chat/query", post(query))
+        .route("/chat/history", get(history))
+        .route("/queries/{id}/trace", get(trace))
+        .route("/privacy/policy", get(policy))
+        .route("/audit", get(audit))
+        .route("/audit/export", get(export))
+        .route("/benchmark/run", post(run))
+        .route("/benchmark/results", get(results))
+        .route("/openapi.json", get(|| async { Json(ApiDoc::openapi()) }))
+        .layer(DefaultBodyLimit::max(32 * 1024))
+        .layer(middleware::from_fn_with_state(Arc::new(token), authorize))
+        .with_state(app);
+    Router::new()
+        .nest("/api", api)
+        .fallback_service(ServeDir::new("frontend/dist"))
+        .layer(middleware::from_fn(local_only))
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_target(false)
+        .with_max_level(tracing::Level::INFO)
+        .init();
+    std::fs::create_dir_all(".private")?;
+    let dataset = PathBuf::from(
+        env::var_os("PRIVACYGATE_DB")
+            .unwrap_or_else(|| ".private/uchebnye-dannye/company.sqlite".into()),
+    );
+    let today = env::var("REFERENCE_DATE")
+        .unwrap_or_else(|_| "2026-12-01".into())
+        .parse()
+        .context("Invalid REFERENCE_DATE")?;
+    let (db, schema) = data::open(&dataset, today).await?;
+    let app = Arc::new(App {
+        gateway: Gateway::from_env()
+            .map_err(|_| anyhow::anyhow!("Check provider configuration"))?,
+        db,
+        schema,
+        today,
+        dataset,
+        history: data::history_db().await?,
+        report: RwLock::new(None),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:8787").await?;
+    let token = match env::var("PRIVACYGATE_TOKEN") {
+        Ok(v) if !v.is_empty() => v,
+        _ => {
+            let random = Uuid::new_v4().simple().to_string();
+            std::fs::write(".private/access-token", &random)?;
+            tracing::info!(
+                "Copy the local token: Get-Content .private/access-token | Set-Clipboard"
+            );
+            random
+        }
+    };
+    ensure!(
+        token.len() >= 24 && token.bytes().all(|b| b.is_ascii_graphic()),
+        "Set a strong local token (24+ printable ASCII characters without spaces)"
+    );
+    tracing::info!(
+        "PrivacyGate http://127.0.0.1:8787 · {}",
+        app.gateway.provider()
+    );
+    axum::serve(listener, routes(app, token.into())).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tower::ServiceExt;
+    #[tokio::test]
+    async fn private_routes_require_auth_and_loopback_host() {
+        let token = Uuid::new_v4().to_string();
+        let router = Router::new()
+            .route("/", get(|| async { "local" }))
+            .layer(middleware::from_fn_with_state(
+                Arc::new(SecretString::from(token.clone())),
+                authorize,
+            ))
+            .layer(middleware::from_fn(local_only));
+        for (host, credential, status) in [
+            ("localhost:8787", "bad", 401),
+            ("example.invalid", &token, 403),
+            ("127.0.0.1:8787", &token, 200),
+        ] {
+            let r = axum::http::Request::builder()
+                .header("host", host)
+                .header("authorization", format!("Bearer {credential}"))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            assert_eq!(router.clone().oneshot(r).await.unwrap().status(), status);
+        }
+    }
+}
