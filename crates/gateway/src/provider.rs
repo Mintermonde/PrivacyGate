@@ -1,5 +1,5 @@
 use crate::{
-    Journal, Phase, ValidatedPayload, decode,
+    GatewayCallStats, Journal, Phase, ValidatedPayload, decode,
     registry::{AuthMode, ProviderProfile},
 };
 use anyhow::{Result, bail, ensure};
@@ -68,11 +68,8 @@ fn is_forbidden_cloud_ip(ip: IpAddr) -> bool {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_forbidden_v4(v4);
             }
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (v6.segments()[0] & 0xfe00) == 0xfc00 // unique local fc00::/7
-                || (v6.segments()[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
+            let [a, b, ..] = v6.segments();
+            a & 0xe000 != 0x2000 || a == 0x2002 || (a == 0x2001 && (b < 0x200 || b == 0xdb8))
         }
     }
 }
@@ -88,6 +85,9 @@ fn is_forbidden_v4(v4: Ipv4Addr) -> bool {
         || v4.is_multicast()
         || (o[0] == 100 && (o[1] & 0xc0) == 64) // CGNAT 100.64.0.0/10
         || o[0] == 0
+        || o[0] >= 240
+        || (o[0] == 198 && matches!(o[1],18|19))
+        || (o[0] == 192 && matches!(o[1],0|88))
 }
 
 pub(super) fn validate_base_url(
@@ -115,8 +115,11 @@ pub(super) fn validate_base_url(
             profile.allowed_hosts.contains(&host.as_str()) || host == "[::1]",
             "ollama allowed only on loopback"
         );
-        let port = url.port().unwrap_or(11434);
-        return Ok((url, host, port));
+        ensure!(
+            url.port() == Some(11434) && url.path() == "/v1",
+            "invalid Ollama endpoint"
+        );
+        return Ok((url, host, 11434));
     }
     ensure!(url.scheme() == "https", "cloud provider must use https");
     if profile.id == "custom" {
@@ -262,7 +265,96 @@ impl OpenAiCompatible {
         format!("{}/models", self.base_url)
     }
 
-    pub async fn list_models(&self) -> Result<Vec<String>> {
+    async fn send(
+        &self,
+        journal: &Journal,
+        id: Uuid,
+        body: Option<&ValidatedPayload>,
+        stats: &mut GatewayCallStats,
+    ) -> Result<Vec<u8>> {
+        let destination = if body.is_some() {
+            self.chat_destination()
+        } else {
+            self.models_destination()
+        };
+        if let Some(key) = &self.key
+            && (destination.contains(key.expose_secret())
+                || body.is_some_and(|b| b.text().contains(key.expose_secret())))
+        {
+            journal.blocked(id).await?;
+            bail!("forbidden payload");
+        }
+        for attempt in 0..=self.retries {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(250 * u64::from(attempt))).await;
+            }
+            let mut request = match body {
+                Some(b) => self
+                    .client
+                    .post(&destination)
+                    .header("Content-Type", "application/json")
+                    .body(b.text().to_owned()),
+                None => self.client.get(&destination),
+            };
+            if let Some(key) = &self.key {
+                request = request.bearer_auth(key.expose_secret());
+            }
+            if self.profile.id == "openrouter" {
+                request = request
+                    .header("HTTP-Referer", "http://127.0.0.1:8787")
+                    .header("X-Title", "PrivacyGate");
+            }
+            let audit_id = journal
+                .record(id, self.profile.id, &destination, body)
+                .await?;
+            stats.audit_ids.push(audit_id.to_string());
+            stats.network_calls += 1;
+            self.attempts.fetch_add(1, Ordering::Relaxed);
+            let result = request.send().await;
+            let status = result.as_ref().ok().map(|r| r.status().as_u16());
+            let retry = match &result {
+                Ok(r) => {
+                    r.status().is_server_error()
+                        || matches!(
+                            r.status(),
+                            StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT
+                        )
+                }
+                Err(e) => e.is_timeout() || e.is_connect(),
+            };
+            let bytes = match result {
+                Ok(r) if r.status() == StatusCode::OK => {
+                    read_limited(
+                        r,
+                        if body.is_some() {
+                            RESPONSE_LIMIT
+                        } else {
+                            MODELS_LIMIT
+                        },
+                    )
+                    .await
+                }
+                _ => Err(anyhow::anyhow!("provider request failed")),
+            };
+            stats.responses += u64::from(bytes.is_ok());
+            journal
+                .finish(
+                    id,
+                    audit_id,
+                    self.profile.id,
+                    &destination,
+                    status,
+                    bytes.is_ok(),
+                )
+                .await?;
+            if !retry {
+                return bytes;
+            }
+        }
+        bail!("provider unavailable")
+    }
+
+    pub async fn list_models(&self, journal: &Journal) -> Result<Vec<String>> {
         if !self.profile.supports_models_endpoint {
             return Ok(self
                 .profile
@@ -271,19 +363,14 @@ impl OpenAiCompatible {
                 .map(|s| (*s).to_owned())
                 .collect());
         }
-        let mut req = self.client.get(self.models_destination());
-        if let Some(ref key) = self.key {
-            req = req.bearer_auth(key.expose_secret());
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|_| anyhow::anyhow!("models endpoint unreachable"))?;
-        ensure!(
-            resp.status() == StatusCode::OK,
-            "models endpoint rejected request"
-        );
-        let bytes = read_limited(resp, MODELS_LIMIT).await?;
+        let bytes = self
+            .send(
+                journal,
+                Uuid::new_v4(),
+                None,
+                &mut GatewayCallStats::default(),
+            )
+            .await?;
         #[derive(Deserialize)]
         struct ModelsList {
             data: Vec<ModelEntry>,
@@ -294,7 +381,18 @@ impl OpenAiCompatible {
         }
         let list: ModelsList =
             serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid models list"))?;
-        Ok(list.data.into_iter().map(|m| m.id).collect())
+        Ok(list
+            .data
+            .into_iter()
+            .map(|m| m.id)
+            .filter(|m| {
+                crate::valid_model_id(m)
+                    && !self
+                        .key
+                        .as_ref()
+                        .is_some_and(|k| m.contains(k.expose_secret()))
+            })
+            .collect())
     }
 }
 
@@ -327,10 +425,10 @@ impl CloudProvider {
         }
     }
 
-    pub async fn list_models(&self) -> Result<Vec<String>> {
+    pub async fn list_models(&self, journal: &Journal) -> Result<Vec<String>> {
         match self {
             Self::Mock(_) => Ok(vec!["mock-v1".into()]),
-            Self::Remote(remote) => remote.list_models().await,
+            Self::Remote(remote) => remote.list_models(journal).await,
         }
     }
 
@@ -341,59 +439,17 @@ impl CloudProvider {
         body: &ValidatedPayload,
         phase: Phase,
         count: usize,
+        stats: &mut GatewayCallStats,
     ) -> Result<CompletionMeta> {
         let remote = match self {
             Self::Mock(mock) => return Ok(mock.complete(phase, count)),
             Self::Remote(remote) => remote,
         };
-        if let Some(ref key) = remote.key
-            && body.text().contains(key.expose_secret())
-        {
-            journal.blocked(id).await?;
-            bail!("forbidden payload");
-        }
-        let destination = remote.chat_destination();
-        for attempt in 0..=remote.retries {
-            if attempt > 0 {
-                tokio::time::sleep(Duration::from_millis(250 * u64::from(attempt))).await;
-            }
-            let mut request = remote
-                .client
-                .post(&destination)
-                .header("Content-Type", "application/json")
-                .body(body.text().to_owned());
-            if let Some(ref key) = remote.key {
-                request = request.bearer_auth(key.expose_secret());
-            }
-            if remote.profile.id == "openrouter" {
-                request = request
-                    .header("HTTP-Referer", "http://127.0.0.1:8787")
-                    .header("X-Title", "PrivacyGate");
-            }
-            journal.record(id, self.name(), &destination, body).await?;
-            remote.attempts.fetch_add(1, Ordering::Relaxed);
-            let started = Instant::now();
-            let result = request.send().await;
-            match result {
-                Ok(response) if response.status() == StatusCode::OK => {
-                    let mut meta = read_completion(response).await?;
-                    meta.latency_ms = started.elapsed().as_millis() as u64;
-                    return Ok(meta);
-                }
-                Ok(response)
-                    if response.status().is_server_error()
-                        || matches!(
-                            response.status(),
-                            StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT
-                        ) =>
-                {
-                    continue;
-                }
-                Err(error) if error.is_connect() || error.is_timeout() => continue,
-                _ => bail!("provider request rejected"),
-            }
-        }
-        bail!("provider unavailable")
+        let started = Instant::now();
+        let bytes = remote.send(journal, id, Some(body), stats).await?;
+        let mut meta = read_completion(&bytes)?;
+        meta.latency_ms = started.elapsed().as_millis() as u64;
+        Ok(meta)
     }
 }
 
@@ -435,9 +491,8 @@ async fn read_limited(mut response: Response, limit: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-async fn read_completion(response: Response) -> Result<CompletionMeta> {
-    let bytes = read_limited(response, RESPONSE_LIMIT).await?;
-    let text = std::str::from_utf8(&bytes).map_err(|_| anyhow::anyhow!("invalid response"))?;
+fn read_completion(bytes: &[u8]) -> Result<CompletionMeta> {
+    let text = std::str::from_utf8(bytes).map_err(|_| anyhow::anyhow!("invalid response"))?;
     let CloudResponse {
         choices: [choice],
         usage,

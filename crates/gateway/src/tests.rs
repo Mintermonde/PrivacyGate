@@ -64,12 +64,38 @@ async fn no_delivery_without_a_complete_journal_record() {
     let gateway = Gateway::for_test(&server, &dir.0, 0);
     let log = dir.0.join("audit.jsonl");
     fs::create_dir(&log).unwrap();
+    assert!(gateway.list_models().await.is_err());
     assert!(gateway.plan(Uuid::new_v4(), &[Debt]).await.is_err());
     fs::remove_dir(&log).unwrap();
     fs::write(&log, b"{").unwrap();
     assert!(gateway.plan(Uuid::new_v4(), &[Debt]).await.is_err());
     assert!(server.received_requests().await.unwrap().is_empty());
     assert_eq!(gateway.attempts(), 0);
+}
+
+#[tokio::test]
+async fn models_requires_a_paired_secret_free_audit() {
+    let dir = Scratch::new();
+    let server = MockServer::start().await;
+    let gateway = Gateway::for_test(&server, &dir.0, 0);
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":[{"id":"test"}]})))
+        .mount(&server)
+        .await;
+    assert_eq!(gateway.list_models().await.unwrap(), ["test"]);
+    assert_eq!(gateway.attempts(), 1);
+    let audit = gateway.audit().await.unwrap();
+    let entries: Vec<Value> = audit
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["method"], "GET");
+    assert_eq!(entries[0]["audit_id"], entries[1]["audit_id"]);
+    assert_eq!(entries[1]["delivery_status"], "received");
+    assert!(!audit.contains("synthetic-test-key"));
+    assert!(!audit.to_lowercase().contains("authorization"));
 }
 
 #[tokio::test]
@@ -92,10 +118,14 @@ async fn retries_are_bounded_and_individually_audited() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(lines.len(), 2);
-    assert_ne!(lines[0]["audit_id"], lines[1]["audit_id"]);
+    assert_eq!(lines.len(), 4);
+    assert_ne!(lines[0]["audit_id"], lines[2]["audit_id"]);
     assert_eq!(wire[0].body, wire[1].body);
-    for (record, request) in lines.iter().zip(wire) {
+    for (pair, request) in lines.chunks_exact(2).zip(wire) {
+        let record = &pair[0];
+        assert_eq!(record["audit_id"], pair[1]["audit_id"]);
+        assert_eq!(pair[1]["http_status"], 503);
+        assert_eq!(pair[1]["delivery_status"], "failed");
         assert_eq!(
             record["payload_sha256"],
             format!("{:x}", Sha256::digest(request.body))
@@ -213,7 +243,9 @@ async fn timeout_is_a_single_logged_attempt() {
         .mount(&server)
         .await;
     assert!(gateway.plan(Uuid::new_v4(), &[Debt]).await.is_err());
-    assert_eq!(gateway.audit().await.unwrap().lines().count(), 1);
+    let audit = gateway.audit().await.unwrap();
+    assert_eq!(audit.lines().count(), 2);
+    assert!(audit.lines().last().unwrap().contains("failed"));
     assert_eq!(gateway.attempts(), 1);
 }
 
@@ -304,7 +336,7 @@ async fn wire_plan_is_prelogged_byte_for_byte_and_reorders_only_requested_tools(
     assert_eq!(wire.len(), 1);
     let body = std::str::from_utf8(&wire[0].body).unwrap();
     let audit = gateway.audit().await.unwrap();
-    let record: Value = serde_json::from_str(&audit).unwrap();
+    let record: Value = serde_json::from_str(audit.lines().next().unwrap()).unwrap();
     assert_eq!(record["request_id"], id.to_string());
     assert_eq!(record["delivery_status"], "attempted");
     assert_eq!(
@@ -351,10 +383,20 @@ fn registry_and_ssrf_url_validation() {
     let ollama = find_profile("ollama").unwrap();
     assert!(provider::validate_base_url("http://127.0.0.1:11434/v1", ollama, false).is_ok());
     assert!(provider::validate_base_url("http://192.168.1.10:11434/v1", ollama, false).is_err());
+    assert!(provider::validate_base_url("http://127.0.0.1:8787/api", ollama, false).is_err());
 
     let custom = find_profile("custom").unwrap();
     assert!(provider::validate_base_url("https://llm.corp.example/v1", custom, false).is_err());
     assert!(provider::validate_base_url("https://llm.corp.example/v1", custom, true).is_ok());
     assert!(provider::validate_base_url("https://127.0.0.1/v1", custom, true).is_err());
     assert!(provider::validate_base_url("https://10.0.0.1/v1", custom, true).is_err());
+    for host in [
+        "[::ffff:127.0.0.1]",
+        "[64:ff9b::a00:1]",
+        "198.18.0.1",
+        "169.254.169.254",
+        "100.64.0.1",
+    ] {
+        assert!(provider::validate_base_url(&format!("https://{host}/v1"), custom, true).is_err());
+    }
 }

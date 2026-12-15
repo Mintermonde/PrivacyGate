@@ -143,7 +143,19 @@ async fn providers_select(
     State(app): State<Shared>,
     Json(input): Json<SelectProvider>,
 ) -> Result<Json<GatewayStatus>, (StatusCode, Json<serde_json::Value>)> {
-    let min_group = app.gateway.read().await.min_group();
+    let mut active = app.gateway.try_write().map_err(|_| {
+        (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error":"Провайдер занят"})),
+        )
+    })?;
+    let min_group = active.min_group();
+    let custom_admin_approved = input.custom_admin_approved == Some(true)
+        && env::var("CLOUD_ALLOW_CUSTOM_ENDPOINT").as_deref() == Ok("true")
+        && input
+            .base_url
+            .as_ref()
+            .is_some_and(|url| env::var("CLOUD_CUSTOM_ENDPOINT").as_ref() == Ok(url));
     let default_timeout =
         gateway::registry::find_profile(&input.provider_id).map_or(20, |p| p.default_timeout_secs);
     let cfg = GatewayConfig {
@@ -158,7 +170,7 @@ async fn providers_select(
         retries: input.retries.unwrap_or(0),
         min_group,
         temperature_zero: input.temperature_zero.unwrap_or(true),
-        custom_admin_approved: input.custom_admin_approved.unwrap_or(false),
+        custom_admin_approved,
     };
     let next = Gateway::from_config(cfg).await.map_err(|e| {
         (
@@ -167,7 +179,7 @@ async fn providers_select(
         )
     })?;
     let status = next.status();
-    *app.gateway.write().await = next;
+    *active = next;
     Ok(Json(status))
 }
 
@@ -193,7 +205,9 @@ async fn providers_models(
             Json(serde_json::json!({ "error": e.to_string() })),
         )
     })?;
-    Ok(Json(serde_json::json!({ "models": models })))
+    Ok(Json(
+        serde_json::json!({ "models": models,"provider":gw.provider(),"base_url":gw.status().base_url }),
+    ))
 }
 
 #[utoipa::path(post,path="/api/chat/query",request_body=Question,responses((status=200,body=LocalAnswer),(status=400,description="Некорректный запрос")))]
@@ -203,7 +217,8 @@ async fn query(State(app): State<Shared>, Json(input): Json<Question>) -> Api<Lo
         return Err(StatusCode::BAD_REQUEST);
     }
     let _guard = app.report.try_read().map_err(|_| StatusCode::CONFLICT)?;
-    let out = pipeline::ask(&app, question.into())
+    let gw = app.gateway.read().await;
+    let out = pipeline::ask(&app, &gw, question.into())
         .await
         .map_err(|_| INTERNAL)?;
     let json = serde_json::to_string(&out).map_err(|_| INTERNAL)?;

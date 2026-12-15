@@ -63,22 +63,20 @@ pub struct GatewayCallStats {
     pub total_tokens: u64,
     pub latency_ms: u64,
     pub network_calls: u64,
+    pub responses: u64,
+    pub audit_ids: Vec<String>,
 }
 
 impl GatewayCallStats {
-    pub fn add_meta(&mut self, meta: &CompletionMeta, is_network: bool) {
-        self.latency_ms += meta.latency_ms;
+    fn add_meta(&mut self, meta: &CompletionMeta) {
         if let Some(p) = meta.prompt_tokens {
-            self.prompt_tokens += p;
+            self.prompt_tokens = self.prompt_tokens.saturating_add(p);
         }
         if let Some(c) = meta.completion_tokens {
-            self.completion_tokens += c;
+            self.completion_tokens = self.completion_tokens.saturating_add(c);
         }
         if let Some(t) = meta.total_tokens {
-            self.total_tokens += t;
-        }
-        if is_network {
-            self.network_calls += 1;
+            self.total_tokens = self.total_tokens.saturating_add(t);
         }
     }
 }
@@ -251,13 +249,19 @@ impl Gateway {
     }
 
     pub async fn list_models(&self) -> Result<Vec<String>> {
-        self.provider.list_models().await
+        self.provider.list_models(&self.journal).await
     }
 
     pub async fn test_connection(&self) -> Result<ConnectionTestResult> {
         let id = Uuid::new_v4();
         let meta = self
-            .request(id, Phase::Compose, &[Operation::Revenue], "")
+            .request(
+                id,
+                Phase::Compose,
+                &[Operation::Revenue],
+                "",
+                &mut GatewayCallStats::default(),
+            )
             .await?;
         let parsed: Composition = decode(&meta.content)?;
         permutation(parsed.order.iter().copied(), 1)?;
@@ -278,6 +282,7 @@ impl Gateway {
         phase: Phase,
         ops: &[Operation],
         context_flags: &str,
+        stats: &mut GatewayCallStats,
     ) -> Result<CompletionMeta> {
         let profile = self.profile();
         let opts = PayloadOptions {
@@ -294,9 +299,16 @@ impl Gateway {
                 return Err(error);
             }
         };
-        self.provider
-            .complete(&self.journal, id, &payload, phase, ops.len())
-            .await
+        let start = std::time::Instant::now();
+        let result = self
+            .provider
+            .complete(&self.journal, id, &payload, phase, ops.len(), stats)
+            .await;
+        stats.latency_ms += start.elapsed().as_millis() as u64;
+        if let Ok(meta) = &result {
+            stats.add_meta(meta);
+        }
+        result
     }
 
     pub async fn plan_with_context(
@@ -304,6 +316,7 @@ impl Gateway {
         id: Uuid,
         candidates: &[Operation],
         context_flags: &str,
+        stats: &mut GatewayCallStats,
     ) -> Result<(Vec<Operation>, CompletionMeta)> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -311,7 +324,7 @@ impl Gateway {
             order: Vec<usize>,
         }
         let meta = self
-            .request(id, Phase::Plan, candidates, context_flags)
+            .request(id, Phase::Plan, candidates, context_flags, stats)
             .await?;
         let Plan { order } = decode(&meta.content)?;
         permutation(order.iter().copied(), candidates.len())?;
@@ -324,19 +337,28 @@ impl Gateway {
         id: Uuid,
         ops: &[Operation],
         context_flags: &str,
+        stats: &mut GatewayCallStats,
     ) -> Result<(Composition, CompletionMeta)> {
-        let meta = self.request(id, Phase::Compose, ops, context_flags).await?;
+        let meta = self
+            .request(id, Phase::Compose, ops, context_flags, stats)
+            .await?;
         let answer: Composition = decode(&meta.content)?;
         permutation(answer.order.iter().copied(), ops.len())?;
         Ok((answer, meta))
     }
 
     pub async fn plan(&self, id: Uuid, candidates: &[Operation]) -> Result<Vec<Operation>> {
-        Ok(self.plan_with_context(id, candidates, "").await?.0)
+        Ok(self
+            .plan_with_context(id, candidates, "", &mut GatewayCallStats::default())
+            .await?
+            .0)
     }
 
     pub async fn compose_answer(&self, id: Uuid, ops: &[Operation]) -> Result<Composition> {
-        Ok(self.compose_with_context(id, ops, "").await?.0)
+        Ok(self
+            .compose_with_context(id, ops, "", &mut GatewayCallStats::default())
+            .await?
+            .0)
     }
 
     pub async fn compose(&self, id: Uuid, ops: &[Operation]) -> Result<Vec<usize>> {

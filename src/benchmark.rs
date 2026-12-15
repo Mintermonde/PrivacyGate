@@ -108,7 +108,7 @@ pub async fn run(app: &App) -> Result<Report> {
     let path = app.dataset.with_file_name("examples.json");
     let examples: Vec<Example> = serde_json::from_slice(&tokio::fs::read(path).await?)?;
     ensure!(!examples.is_empty() && examples.len() <= 100);
-    let before = app.gateway.read().await.attempts();
+    let gw = app.gateway.read().await;
     let mut ids = Vec::new();
     let mut sensitive = Vec::new();
     let mut report = Report {
@@ -119,8 +119,9 @@ pub async fn run(app: &App) -> Result<Report> {
         ensure!(ex.id.len() <= 16 && ex.id.chars().all(|c| c.is_ascii_alphanumeric()));
         markers(&ex.expected, &mut sensitive);
         sensitive.push(ex.question.to_lowercase());
-        let status = match pipeline::ask(app, ex.question).await {
+        let status = match pipeline::ask(app, &gw, ex.question).await {
             Ok(out) => {
+                report.attempts += out.llm.network_calls;
                 let status = grade(&out, &ex.expected);
                 ids.push(out.request_id);
                 status
@@ -136,12 +137,11 @@ pub async fn run(app: &App) -> Result<Report> {
         }
         report.cases.push(Case { id: ex.id, status });
     }
-    report.attempts = app.gateway.read().await.attempts() - before;
     if report.attempts > 0 {
-        let audit = pipeline::audit_entries(&app.gateway.read().await.audit().await?)?;
+        let audit = pipeline::audit_entries(&gw.audit().await?)?;
         let logged: Vec<_> = audit
             .iter()
-            .filter(|e| ids.contains(&e.request_id))
+            .filter(|e| ids.contains(&e.request_id) && e.delivery_status == "attempted")
             .collect();
         report.audit_completeness = Some(logged.len() as f64 / report.attempts as f64);
         if logged.len() as u64 == report.attempts {

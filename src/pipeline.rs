@@ -125,7 +125,7 @@ fn bind(out: &mut LocalAnswer, mut facts: Vec<LocalFact>, plan: &ValidatedRespon
     Ok(())
 }
 
-pub async fn ask(app: &App, question: String) -> Result<LocalAnswer> {
+pub async fn ask(app: &App, gw: &gateway::Gateway, question: String) -> Result<LocalAnswer> {
     let id = Uuid::new_v4();
     let scoped_ref = RequestScopedRef::from_nonce(id.as_u128());
     let mut q = engine::parse(question, app.today);
@@ -153,7 +153,6 @@ pub async fn ask(app: &App, question: String) -> Result<LocalAnswer> {
         llm: LlmMetrics::default(),
     };
     let (provider_name, model_name, min_group) = {
-        let gw = app.gateway.read().await;
         (
             gw.provider().to_owned(),
             gw.model().to_owned(),
@@ -188,7 +187,7 @@ pub async fn ask(app: &App, question: String) -> Result<LocalAnswer> {
             out.answer =
                 "Не удалось определить операцию. Укажите показатель, объект и период.".into();
         }
-        if app.gateway.read().await.blocked(id).await.is_err() {
+        if gw.blocked(id).await.is_err() {
             out.warnings
                 .push("Не удалось сохранить локальное решение политики.".into())
         }
@@ -209,13 +208,9 @@ pub async fn ask(app: &App, question: String) -> Result<LocalAnswer> {
     );
     let mut stats = GatewayCallStats::default();
     let planned = {
-        let gw = app.gateway.read().await;
-        gw.plan_with_context(id, intent.ops(), &plan_ctx)
+        gw.plan_with_context(id, intent.ops(), &plan_ctx, &mut stats)
             .await
-            .and_then(|(ops, meta)| {
-                stats.add_meta(&meta, !is_mock);
-                QueryPlan::validate(ops, intent.ops())
-            })
+            .and_then(|(ops, _)| QueryPlan::validate(ops, intent.ops()))
     };
     let local = planned.is_err();
     let plan = planned.unwrap_or_else(|_| {
@@ -263,14 +258,11 @@ pub async fn ask(app: &App, question: String) -> Result<LocalAnswer> {
             facts.len().min(9),
             u8::from(facts.iter().any(|f| !f.rows.is_empty()))
         );
-        let gw = app.gateway.read().await;
         match gw
-            .compose_with_context(id, &plan.0, &compose_ctx)
+            .compose_with_context(id, &plan.0, &compose_ctx, &mut stats)
             .await
-            .and_then(|(c, meta)| {
-                stats.add_meta(&meta, !is_mock);
-                ValidatedResponse::validate(c, facts.len())
-            }) {
+            .and_then(|(c, _)| ValidatedResponse::validate(c, facts.len()))
+        {
             Ok(validated) => response = validated,
             Err(_) => out.warnings.push(
                 "Ответ модели отклонён или недоступен. Структура сформирована локально.".into(),
@@ -303,25 +295,7 @@ pub async fn ask(app: &App, question: String) -> Result<LocalAnswer> {
     } else {
         out.trace.decision =
             format!("Разрешён только словарь операций; факты не раскрываются · {policy_note}");
-        match app
-            .gateway
-            .read()
-            .await
-            .audit()
-            .await
-            .and_then(|s| audit_entries(&s))
-        {
-            Ok(entries) => {
-                out.trace.audit_ids = entries
-                    .into_iter()
-                    .filter(|e| e.request_id == out.request_id)
-                    .map(|e| e.audit_id)
-                    .collect()
-            }
-            Err(_) => out
-                .warnings
-                .push("Не удалось прочитать журнал. Проверьте локальный JSONL.".into()),
-        }
+        out.trace.audit_ids = stats.audit_ids;
     }
     Ok(out)
 }
