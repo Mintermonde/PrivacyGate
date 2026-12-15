@@ -354,7 +354,7 @@ pub async fn ask(app: &App, gw: &gateway::Gateway, question: String) -> Result<L
     let answer_valid = !out.trace.claims.is_empty();
     let fallback = local || (!clarify && !answer_valid);
     let validated = u64::from(!local) + u64::from(answer_valid);
-    let attempts = 1 + u64::from(!local && !clarify);
+    let attempts = stats.attempts;
     out.llm = LlmMetrics {
         provider: provider_name.clone(),
         model: out.llm.model,
@@ -378,7 +378,7 @@ pub async fn ask(app: &App, gw: &gateway::Gateway, question: String) -> Result<L
         attempts,
         responses: stats.responses,
         validated,
-        failures: attempts - validated + stats.network_calls.saturating_sub(attempts),
+        failures: attempts - validated,
         plan_valid: !local,
         answer_valid,
     };

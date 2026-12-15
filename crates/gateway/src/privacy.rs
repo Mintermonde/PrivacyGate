@@ -20,6 +20,14 @@ pub(super) struct PayloadOptions<'a> {
 
 pub(super) fn valid_model_id(name: &str) -> bool {
     (1..=128).contains(&name.len())
+        && name.bytes().any(|b| b.is_ascii_alphabetic())
+        && !name.contains("..")
+        && !name
+            .as_bytes()
+            .windows(10)
+            .any(|s| s.iter().all(u8::is_ascii_digit))
+        && !name.to_ascii_lowercase().ends_with("-cloud")
+        && !name.to_ascii_lowercase().ends_with(":cloud")
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-'))

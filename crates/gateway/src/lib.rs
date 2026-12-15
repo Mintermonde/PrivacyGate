@@ -11,12 +11,14 @@ use journal::Journal;
 use privacy::{PayloadOptions, Phase, ValidatedPayload, valid_model_id};
 use provider::{CloudProvider, CompletionMeta, MockProvider, OpenAiCompatible};
 use registry::{CompatibilityStatus, ProviderProfile, RetentionPolicy, find_profile};
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use std::{env, time::Duration};
 use uuid::Uuid;
 
 pub struct Gateway {
+    revision: Uuid,
+    catalog: std::sync::Mutex<Vec<String>>,
     provider: CloudProvider,
     model: String,
     journal: Journal,
@@ -132,6 +134,7 @@ fn validate_answer(text: &str, phase: Phase, ops: &[Operation]) -> Result<Compos
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct GatewayCallStats {
+    pub attempts: u64,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub total_tokens: u64,
@@ -170,6 +173,7 @@ pub struct GatewayConfig {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct GatewayStatus {
+    pub revision: String,
     pub provider: String,
     pub display_name: String,
     pub model: String,
@@ -249,6 +253,16 @@ impl Gateway {
             .filter(|m| !m.is_empty())
             .unwrap_or_else(|| profile.default_model.to_owned());
         ensure!(valid_model_id(&model), "model not allowed");
+        if let Some(key) = &cfg.api_key {
+            ensure!(
+                !model.contains(key.expose_secret())
+                    && !cfg
+                        .base_url
+                        .as_ref()
+                        .is_some_and(|url| url.contains(key.expose_secret())),
+                "invalid provider configuration"
+            );
+        }
         let has_api_key = cfg.api_key.is_some();
         let provider = if profile.id == "mock" {
             CloudProvider::Mock(MockProvider)
@@ -270,6 +284,8 @@ impl Gateway {
             )
         };
         Ok(Self {
+            revision: Uuid::new_v4(),
+            catalog: Default::default(),
             provider,
             model,
             journal: Journal(".private".into()),
@@ -300,6 +316,7 @@ impl Gateway {
     pub fn status(&self) -> GatewayStatus {
         let p = self.profile();
         GatewayStatus {
+            revision: self.revision.to_string(),
             provider: p.id.to_owned(),
             display_name: p.display_name.to_owned(),
             model: self.model.clone(),
@@ -323,7 +340,45 @@ impl Gateway {
     }
 
     pub async fn list_models(&self) -> Result<Vec<String>> {
-        self.provider.list_models(&self.journal).await
+        let models = self.provider.list_models(&self.journal).await?;
+        self.catalog
+            .lock()
+            .map_err(|_| anyhow!("model catalog unavailable"))?
+            .clone_from(&models);
+        Ok(models)
+    }
+
+    pub async fn reconfigure(&self, cfg: GatewayConfig) -> Result<Self> {
+        let profile =
+            find_profile(&cfg.provider_id).ok_or_else(|| anyhow!("unknown cloud provider"))?;
+        let url = cfg
+            .base_url
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(profile.base_url)
+            .trim_end_matches('/');
+        if profile.id == "custom" {
+            ensure!(
+                cfg.custom_admin_approved
+                    && setting("CLOUD_ALLOW_CUSTOM_ENDPOINT", "false")? == "true"
+                    && setting("CLOUD_CUSTOM_ENDPOINT", "")?.trim_end_matches('/') == url,
+                "custom endpoint not approved on server"
+            );
+        } else if !profile.allow_http_loopback {
+            ensure!(url == profile.base_url, "unexpected endpoint");
+        }
+        if let Some(model) = cfg.model.as_ref().filter(|s| !s.is_empty()) {
+            let current = self.provider() == profile.id && self.provider.base_url() == url;
+            ensure!(
+                model == profile.default_model
+                    || profile.supported_models.contains(&model.as_str())
+                    || (current
+                        && (model == self.model()
+                            || self.catalog.lock().is_ok_and(|list| list.contains(model)))),
+                "model not in profile or active catalog"
+            );
+        }
+        Self::from_config(cfg).await
     }
 
     pub async fn test_connection(&self) -> Result<ConnectionTestResult> {
@@ -358,6 +413,7 @@ impl Gateway {
         goal: Goal,
         stats: &mut GatewayCallStats,
     ) -> Result<CompletionMeta> {
+        stats.attempts += 1;
         let profile = self.profile();
         let opts = PayloadOptions {
             model: &self.model,

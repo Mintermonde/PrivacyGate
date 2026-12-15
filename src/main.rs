@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Request, State},
-    http::{HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -106,7 +106,7 @@ struct Policy {
 async fn policy(State(app): State<Shared>) -> Json<Policy> {
     let min_group = app.gateway.read().await.min_group();
     Json(Policy {
-        version: "1",
+        version: "2",
         description: "Только разрешённая структура задач. Точные значения и фильтры остаются в локальном контуре.",
         min_group,
     })
@@ -141,6 +141,7 @@ async fn providers_get(State(app): State<Shared>) -> Json<ProvidersState> {
 
 async fn providers_select(
     State(app): State<Shared>,
+    headers: HeaderMap,
     Json(input): Json<SelectProvider>,
 ) -> Result<Json<GatewayStatus>, (StatusCode, Json<serde_json::Value>)> {
     let mut active = app.gateway.try_write().map_err(|_| {
@@ -149,13 +150,8 @@ async fn providers_select(
             Json(serde_json::json!({"error":"Провайдер занят"})),
         )
     })?;
+    check_revision(&active, &headers).map_err(provider_busy)?;
     let min_group = active.min_group();
-    let custom_admin_approved = input.custom_admin_approved == Some(true)
-        && env::var("CLOUD_ALLOW_CUSTOM_ENDPOINT").as_deref() == Ok("true")
-        && input
-            .base_url
-            .as_ref()
-            .is_some_and(|url| env::var("CLOUD_CUSTOM_ENDPOINT").as_ref() == Ok(url));
     let default_timeout =
         gateway::registry::find_profile(&input.provider_id).map_or(20, |p| p.default_timeout_secs);
     let cfg = GatewayConfig {
@@ -170,9 +166,9 @@ async fn providers_select(
         retries: input.retries.unwrap_or(0),
         min_group,
         temperature_zero: input.temperature_zero.unwrap_or(true),
-        custom_admin_approved,
+        custom_admin_approved: input.custom_admin_approved == Some(true),
     };
-    let next = Gateway::from_config(cfg).await.map_err(|e| {
+    let next = active.reconfigure(cfg).await.map_err(|e| {
         (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
@@ -183,10 +179,34 @@ async fn providers_select(
     Ok(Json(status))
 }
 
+fn check_revision(gw: &Gateway, headers: &HeaderMap) -> Result<(), StatusCode> {
+    if let Some(expected) = headers.get("x-provider-revision")
+        && expected.as_bytes() != gw.status().revision.as_bytes()
+    {
+        return Err(StatusCode::CONFLICT);
+    }
+    Ok(())
+}
+
+fn provider_busy(status: StatusCode) -> (StatusCode, Json<serde_json::Value>) {
+    (
+        status,
+        Json(
+            serde_json::json!({"error":"Конфигурация изменилась или идёт тестирование. Обновите список провайдеров."}),
+        ),
+    )
+}
+
 async fn providers_test(
     State(app): State<Shared>,
+    headers: HeaderMap,
 ) -> Result<Json<ConnectionTestResult>, (StatusCode, Json<serde_json::Value>)> {
+    let _guard = app
+        .report
+        .try_read()
+        .map_err(|_| provider_busy(StatusCode::CONFLICT))?;
     let gw = app.gateway.read().await;
+    check_revision(&gw, &headers).map_err(provider_busy)?;
     gw.test_connection().await.map(Json).map_err(|e| {
         (
             StatusCode::BAD_GATEWAY,
@@ -197,8 +217,14 @@ async fn providers_test(
 
 async fn providers_models(
     State(app): State<Shared>,
+    headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let _guard = app
+        .report
+        .try_read()
+        .map_err(|_| provider_busy(StatusCode::CONFLICT))?;
     let gw = app.gateway.read().await;
+    check_revision(&gw, &headers).map_err(provider_busy)?;
     let models = gw.list_models().await.map_err(|e| {
         (
             StatusCode::BAD_GATEWAY,
@@ -211,13 +237,18 @@ async fn providers_models(
 }
 
 #[utoipa::path(post,path="/api/chat/query",request_body=Question,responses((status=200,body=LocalAnswer),(status=400,description="Некорректный запрос")))]
-async fn query(State(app): State<Shared>, Json(input): Json<Question>) -> Api<LocalAnswer> {
+async fn query(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    Json(input): Json<Question>,
+) -> Api<LocalAnswer> {
     let question = input.question.trim();
     if question.is_empty() || question.chars().count() > 4096 || question.contains('\0') {
         return Err(StatusCode::BAD_REQUEST);
     }
     let _guard = app.report.try_read().map_err(|_| StatusCode::CONFLICT)?;
     let gw = app.gateway.read().await;
+    check_revision(&gw, &headers)?;
     let out = pipeline::ask(&app, &gw, question.into())
         .await
         .map_err(|_| INTERNAL)?;

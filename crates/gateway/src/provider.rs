@@ -286,6 +286,7 @@ impl OpenAiCompatible {
         }
         for attempt in 0..=self.retries {
             if attempt > 0 {
+                stats.attempts += 1;
                 tokio::time::sleep(Duration::from_millis(250 * u64::from(attempt))).await;
             }
             let mut request = match body {
@@ -310,43 +311,39 @@ impl OpenAiCompatible {
             stats.audit_ids.push(audit_id.to_string());
             stats.network_calls += 1;
             self.attempts.fetch_add(1, Ordering::Relaxed);
-            let result = request.send().await;
-            let status = result.as_ref().ok().map(|r| r.status().as_u16());
-            let retry = match &result {
-                Ok(r) => {
-                    r.status().is_server_error()
-                        || matches!(
-                            r.status(),
-                            StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT
-                        )
-                }
-                Err(e) => e.is_timeout() || e.is_connect(),
+            // Once dispatched the result must be journalled even if the UI disconnects.
+            let log = Journal(journal.0.clone());
+            let url = destination.clone();
+            let provider = self.profile.id;
+            let limit = if body.is_some() {
+                RESPONSE_LIMIT
+            } else {
+                MODELS_LIMIT
             };
-            let bytes = match result {
-                Ok(r) if r.status() == StatusCode::OK => {
-                    read_limited(
-                        r,
-                        if body.is_some() {
-                            RESPONSE_LIMIT
-                        } else {
-                            MODELS_LIMIT
-                        },
-                    )
-                    .await
-                }
-                _ => Err(anyhow::anyhow!("provider request failed")),
-            };
+            let (retry, bytes) = tokio::spawn(async move {
+                let result = request.send().await;
+                let status = result.as_ref().ok().map(|r| r.status().as_u16());
+                let retry = match &result {
+                    Ok(r) => {
+                        r.status().is_server_error()
+                            || matches!(
+                                r.status(),
+                                StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT
+                            )
+                    }
+                    Err(e) => e.is_timeout() || e.is_connect(),
+                };
+                let bytes = match result {
+                    Ok(r) if r.status() == StatusCode::OK => read_limited(r, limit).await,
+                    _ => Err(anyhow::anyhow!("provider request failed")),
+                };
+                log.finish(id, audit_id, provider, &url, status, bytes.is_ok())
+                    .await?;
+                Ok::<_, anyhow::Error>((retry, bytes))
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("transport interrupted"))??;
             stats.responses += u64::from(bytes.is_ok());
-            journal
-                .finish(
-                    id,
-                    audit_id,
-                    self.profile.id,
-                    &destination,
-                    status,
-                    bytes.is_ok(),
-                )
-                .await?;
             if !retry {
                 return bytes;
             }

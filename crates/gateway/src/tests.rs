@@ -89,6 +89,8 @@ impl Gateway {
         )
         .unwrap();
         Self {
+            revision: Uuid::new_v4(),
+            catalog: Default::default(),
             provider: CloudProvider::Remote(provider),
             model: "gpt-4.1-mini".into(),
             min_group: 5,
@@ -137,6 +139,110 @@ async fn no_delivery_without_a_complete_journal_record() {
     assert!(gateway.plan(Uuid::new_v4(), &[Debt]).await.is_err());
     assert!(server.received_requests().await.unwrap().is_empty());
     assert_eq!(gateway.attempts(), 0);
+}
+
+#[tokio::test]
+async fn runtime_selection_does_not_trust_free_form_metadata_or_client_approval() {
+    let dir = Scratch::new();
+    let server = MockServer::start().await;
+    let gw = Gateway::for_test(&server, &dir.0, 0);
+    let mut cfg = GatewayConfig {
+        provider_id: "openai".into(),
+        base_url: None,
+        model: Some("ivan-petrov".into()),
+        api_key: Some("synthetic-test-key".into()),
+        timeout_secs: 2,
+        retries: 0,
+        min_group: 5,
+        temperature_zero: true,
+        custom_admin_approved: true,
+    };
+    assert!(
+        gw.reconfigure(cfg.clone())
+            .await
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("catalog")
+    );
+    cfg.model = None;
+    cfg.base_url = Some("https://api.openai.com/v1/person".into());
+    assert!(gw.reconfigure(cfg.clone()).await.is_err());
+    cfg.provider_id = "custom".into();
+    cfg.base_url = Some(format!("https://{}.invalid/v1", Uuid::new_v4()));
+    assert!(
+        gw.reconfigure(cfg)
+            .await
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("not approved on server")
+    );
+    assert_eq!(gw.attempts(), 0);
+}
+
+#[tokio::test]
+async fn invalid_dsl_still_counts_the_http_response_and_retries() {
+    let dir = Scratch::new();
+    let server = MockServer::start().await;
+    let gw = Gateway::for_test(&server, &dir.0, 1);
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(completion(
+            json!({"claims":["stale:Range"],"presentation":"Steps"}),
+        ))
+        .mount(&server)
+        .await;
+    let mut stats = GatewayCallStats::default();
+    assert!(
+        gw.compose_with_context(
+            Uuid::new_v4(),
+            &[Revenue],
+            Goal::Result,
+            Focus::Evidence,
+            &mut stats
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        (stats.network_calls, stats.responses, stats.audit_ids.len()),
+        (2, 1, 2)
+    );
+    assert_eq!(stats.attempts, 2);
+    assert!(stats.latency_ms >= 250);
+}
+
+#[tokio::test]
+async fn cancellation_after_delivery_still_records_the_result() {
+    let dir = Scratch::new();
+    let server = MockServer::start().await;
+    let gw = Gateway::for_test(&server, &dir.0, 0);
+    let delivered = std::sync::Arc::new(tokio::sync::Notify::new());
+    let signal = delivered.clone();
+    Mock::given(method("GET"))
+        .respond_with(move |_: &wiremock::Request| {
+            signal.notify_one();
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"data":[]}))
+                .set_delay(Duration::from_millis(100))
+        })
+        .mount(&server)
+        .await;
+    let task = tokio::spawn(async move { gw.list_models().await });
+    tokio::time::timeout(Duration::from_secs(2), delivered.notified())
+        .await
+        .unwrap();
+    task.abort();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        Journal(dir.0.clone()).read().await.unwrap().lines().count(),
+        2
+    );
 }
 
 #[tokio::test]
@@ -256,6 +362,8 @@ async fn composition_uses_only_permitted_presentation_and_fact_references() {
 async fn mock_has_no_audit_file() {
     let dir = Scratch::new();
     let gateway = Gateway {
+        revision: Uuid::new_v4(),
+        catalog: Default::default(),
         provider: CloudProvider::Mock(MockProvider),
         model: "mock-v1".into(),
         journal: Journal(dir.0.clone()),
@@ -337,6 +445,8 @@ async fn timeout_is_a_single_logged_attempt() {
 async fn mock_and_policy_decisions_are_not_counted_as_network_attempts() {
     let dir = Scratch::new();
     let gateway = Gateway {
+        revision: Uuid::new_v4(),
+        catalog: Default::default(),
         provider: CloudProvider::Mock(MockProvider),
         model: "mock-v1".into(),
         journal: Journal(dir.0.clone()),
@@ -437,6 +547,19 @@ async fn wire_plan_is_prelogged_byte_for_byte_and_reorders_only_requested_tools(
     );
     assert!(!body.contains(&id.to_string()));
     assert!(!audit.contains("synthetic-test-key"));
+}
+
+#[test]
+fn metadata_is_not_a_free_text_channel() {
+    for model in [
+        "79001234567",
+        "employee-000000000001",
+        "test@invalid",
+        "../secret",
+        "qwen3:8b-cloud",
+    ] {
+        assert!(!valid_model_id(model));
+    }
 }
 
 #[test]
