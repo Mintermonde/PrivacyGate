@@ -34,11 +34,11 @@ pub(super) enum CloudProvider {
 pub(super) struct MockProvider;
 
 impl MockProvider {
-    fn complete(&self, phase: Phase, count: usize) -> CompletionMeta {
-        let order: Vec<_> = (0..count).collect();
+    fn complete(&self, phase: Phase, ops: &[engine::Operation]) -> CompletionMeta {
+        let order: Vec<_> = (0..ops.len()).collect();
         let content = match phase {
-            Phase::Plan => json!({"order":order}).to_string(),
-            Phase::Compose => json!({"order":order, "presentation":"SummaryFirst"}).to_string(),
+            Phase::Plan => json!({"order":order,"focus":"Evidence"}).to_string(),
+            Phase::Compose(..) => json!({"claims":phase.options(ops).into_iter().step_by(2).map(|x|x.0).collect::<Vec<_>>(), "presentation":"SummaryFirst"}).to_string(),
         };
         CompletionMeta {
             content,
@@ -438,11 +438,11 @@ impl CloudProvider {
         id: Uuid,
         body: &ValidatedPayload,
         phase: Phase,
-        count: usize,
+        ops: &[engine::Operation],
         stats: &mut GatewayCallStats,
     ) -> Result<CompletionMeta> {
         let remote = match self {
-            Self::Mock(mock) => return Ok(mock.complete(phase, count)),
+            Self::Mock(mock) => return Ok(mock.complete(phase, ops)),
             Self::Remote(remote) => remote,
         };
         let started = Instant::now();

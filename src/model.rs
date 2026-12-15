@@ -22,6 +22,18 @@ pub struct Trace {
     pub decision: String,
     pub audit_ids: Vec<String>,
     pub binding: String,
+    #[serde(default)]
+    pub focus: String,
+    #[serde(default)]
+    pub claims: Vec<BoundClaim>,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+pub struct BoundClaim {
+    pub fact: usize,
+    pub predicate: String,
+    pub metric: Option<usize>,
+    pub statement: String,
 }
 
 #[derive(Serialize, Deserialize, ToSchema, PartialEq, Eq)]
@@ -35,6 +47,7 @@ pub enum Status {
 }
 
 #[derive(Default, Serialize, Deserialize, ToSchema)]
+#[serde(default)]
 pub struct LlmMetrics {
     pub provider: String,
     pub model: String,
@@ -44,6 +57,14 @@ pub struct LlmMetrics {
     pub total_tokens: u64,
     pub network_calls: u64,
     pub payload_verified: bool,
+    pub source: String,
+    pub fallback: bool,
+    pub attempts: u64,
+    pub responses: u64,
+    pub validated: u64,
+    pub failures: u64,
+    pub plan_valid: bool,
+    pub answer_valid: bool,
 }
 
 // Only this projection crosses the authenticated local HTTP boundary.

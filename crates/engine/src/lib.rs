@@ -85,6 +85,8 @@ pub struct Request {
 #[derive(Default)]
 pub struct LocalFact {
     pub answer: String,
+    pub metric: Option<usize>,
+    pub reminder: Option<String>,
     pub columns: Vec<String>,
     pub rows: Vec<Vec<String>>,
     pub sources: Vec<String>,

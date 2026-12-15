@@ -11,6 +11,72 @@ use wiremock::{
 
 struct Scratch(PathBuf);
 
+#[test]
+fn claims_are_bound_to_operation_scope_and_focus() {
+    let phase = Phase::compose(Focus::Evidence);
+    let token = phase.options(&[Revenue])[0].0.clone();
+    let response = json!({"claims":[token],"presentation":"SummaryFirst"}).to_string();
+    assert!(validate_answer(&response, phase, &[Revenue]).is_ok());
+    assert!(validate_answer(&response, phase, &[Debt]).is_err());
+    assert!(validate_answer(&response, Phase::compose(Focus::Evidence), &[Revenue]).is_err());
+    assert!(validate_answer(&response.replace("Range", "Peak"), phase, &[Revenue]).is_err());
+}
+
+#[tokio::test]
+async fn every_cloud_contract_on_loopback() {
+    for profile in registry::REGISTRY.iter().filter(|p| p.requires_api_key) {
+        let server = MockServer::start().await;
+        let dir = Scratch::new();
+        let mut gw = Gateway::for_test(&server, &dir.0, 0);
+        gw.model = profile.default_model.to_owned();
+        if let CloudProvider::Remote(remote) = &mut gw.provider {
+            remote.profile = profile;
+        }
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(header("Authorization", "Bearer synthetic-test-key"))
+            .respond_with(|req: &wiremock::Request| {
+                let body: Value = serde_json::from_slice(&req.body).unwrap();
+                let text = body["messages"][1]["content"].as_str().unwrap();
+                if let Some(token) = text.split_whitespace().find(|s| s.ends_with(":Range")) {
+                    completion(json!({"claims":[token],"presentation":"Steps"}))
+                } else {
+                    completion(json!({"order":[0],"focus":"Evidence"}))
+                }
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(header("Authorization", "Bearer synthetic-test-key"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":[{"id":"test"}]})))
+            .mount(&server)
+            .await;
+        gw.list_models().await.unwrap();
+        gw.plan(Uuid::new_v4(), &[Revenue]).await.unwrap();
+        gw.test_connection().await.unwrap();
+        let wire = server.received_requests().await.unwrap();
+        assert_eq!(
+            wire.len(),
+            2 + usize::from(profile.supports_models_endpoint)
+        );
+        assert_eq!(gw.audit().await.unwrap().lines().count(), 2 * wire.len());
+        for req in wire.iter().filter(|r| !r.body.is_empty()) {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(body["model"], profile.default_model);
+            assert_eq!(body["store"], false);
+            assert_eq!(
+                body["response_format"]["type"],
+                if profile.supports_json_schema {
+                    "json_schema"
+                } else {
+                    "json_object"
+                }
+            );
+        }
+    }
+}
+
 impl Gateway {
     fn for_test(server: &MockServer, dir: &std::path::Path, retries: u8) -> Self {
         let profile = find_profile("openai").unwrap();
@@ -121,7 +187,7 @@ async fn retries_are_bounded_and_individually_audited() {
     assert_eq!(lines.len(), 4);
     assert_ne!(lines[0]["audit_id"], lines[2]["audit_id"]);
     assert_eq!(wire[0].body, wire[1].body);
-    for (pair, request) in lines.chunks_exact(2).zip(wire) {
+    for (pair, request) in lines.as_chunks::<2>().0.iter().zip(wire) {
         let record = &pair[0];
         assert_eq!(record["audit_id"], pair[1]["audit_id"]);
         assert_eq!(pair[1]["http_status"], 503);
@@ -134,20 +200,36 @@ async fn retries_are_bounded_and_individually_audited() {
 }
 
 #[tokio::test]
+async fn formatting_only_is_not_a_valid_answer() {
+    let dir = Scratch::new();
+    let server = MockServer::start().await;
+    let gateway = Gateway::for_test(&server, &dir.0, 0);
+    Mock::given(method("POST"))
+        .respond_with(completion(json!({"order":[0],"presentation":"Steps"})))
+        .mount(&server)
+        .await;
+    assert!(gateway.compose(Uuid::new_v4(), &[Revenue]).await.is_err());
+}
+
+#[tokio::test]
 async fn composition_uses_only_permitted_presentation_and_fact_references() {
     let dir = Scratch::new();
     let server = MockServer::start().await;
     let gateway = Gateway::for_test(&server, &dir.0, 0);
-    for data in [
-        json!({"order":[1,0],"presentation":"TableFirst"}),
-        json!({"order":[0,1],"presentation":"Steps"}),
-        json!({"order":[2,0],"presentation":"SummaryFirst"}),
-        json!({"order":[0,1],"presentation":"private-provider-error"}),
-        json!({"order":[1,1],"presentation":"TableFirst"}),
-        json!({"order":[1,0],"presentation":"TableFirst","answer":"invented"}),
-    ] {
+    for mode in 0..6 {
         Mock::given(method("POST"))
-            .respond_with(completion(data))
+            .respond_with(move |req:&wiremock::Request|{
+                let body:Value=serde_json::from_slice(&req.body).unwrap();
+                let c=&body["response_format"]["json_schema"]["schema"]["properties"]["claims"]["items"]["enum"];
+                completion(match mode {
+                    0=>json!({"claims":[c[2],c[0]],"presentation":"TableFirst"}),
+                    1=>json!({"claims":[c[0],c[2]],"presentation":"Steps"}),
+                    2=>json!({"claims":["unknown:Range",c[0]],"presentation":"SummaryFirst"}),
+                    3=>json!({"claims":[c[0],c[2]],"presentation":"private-provider-error"}),
+                    4=>json!({"claims":[c[2],c[3]],"presentation":"TableFirst"}),
+                    _=>json!({"claims":[c[2],c[0]],"presentation":"TableFirst","answer":"invented"}),
+                })
+            })
             .up_to_n_times(1)
             .mount(&server)
             .await;
@@ -167,7 +249,7 @@ async fn composition_uses_only_permitted_presentation_and_fact_references() {
         body["response_format"]["json_schema"]["schema"]["properties"]["presentation"]["enum"],
         json!(["SummaryFirst", "TableFirst", "Steps"])
     );
-    assert!(wire.iter().all(|r| r.body == wire[0].body));
+    assert!(wire.iter().skip(1).all(|r| r.body != wire[0].body));
 }
 
 #[tokio::test]
@@ -215,9 +297,11 @@ async fn presentation_must_be_a_json_string() {
     let server = MockServer::start().await;
     let gateway = Gateway::for_test(&server, &dir.0, 0);
     Mock::given(method("POST"))
-        .respond_with(completion(
-            json!({"order":[0], "presentation":{"SummaryFirst":null}}),
-        ))
+        .respond_with(|req:&wiremock::Request|{
+            let body:Value=serde_json::from_slice(&req.body).unwrap();
+            let token=&body["response_format"]["json_schema"]["schema"]["properties"]["claims"]["items"]["enum"][0];
+            completion(json!({"claims":[token], "presentation":{"SummaryFirst":null}}))
+        })
         .mount(&server)
         .await;
     assert!(gateway.compose(Uuid::new_v4(), &[Revenue]).await.is_err());
@@ -290,13 +374,14 @@ async fn unsolicited_or_missing_tools_cannot_be_executed() {
     let dir = Scratch::new();
     let server = MockServer::start().await;
     let gateway = Gateway::for_test(&server, &dir.0, 0);
-    for data in [
+    for mut data in [
         json!({"order":[1]}),
         json!({"order":[0,0]}),
         json!({"order":[0,2]}),
         json!({"order":[0,1],"sql":"private-provider-error"}),
         json!({"order":["Revenue","Debt"]}),
     ] {
+        data["focus"] = json!("Evidence");
         Mock::given(method("POST"))
             .respond_with(completion(data))
             .up_to_n_times(1)
@@ -321,7 +406,7 @@ async fn wire_plan_is_prelogged_byte_for_byte_and_reorders_only_requested_tools(
         .and(header("Authorization", "Bearer synthetic-test-key"))
         .respond_with(move |_: &wiremock::Request| {
             if log.exists() && fs::metadata(&log).unwrap().len() > 0 {
-                completion(json!({"order":[1,0]}))
+                completion(json!({"order":[1,0],"focus":"Highlights"}))
             } else {
                 ResponseTemplate::new(400)
             }

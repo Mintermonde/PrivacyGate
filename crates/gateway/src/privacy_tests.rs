@@ -8,7 +8,7 @@ fn default_opts() -> PayloadOptions<'static> {
         reasoning_control: ReasoningControl::None,
         use_json_schema: true,
         temperature_zero: false,
-        context_flags: "",
+        goal: Goal::Result,
     }
 }
 
@@ -18,6 +18,26 @@ fn validate(text: String) -> bool {
 
 fn plan() -> String {
     encode(default_opts(), Phase::Plan, &[Revenue, Debt])
+}
+
+#[test]
+fn compose_rejects_indirect_identifiers_and_hidden_context() {
+    let phase = Phase::compose(Focus::Highlights);
+    let opts = default_opts();
+    let ops = [Revenue, Debt];
+    let original = encode(opts, phase, &ops);
+    for data in [
+        "age=51;job=ceo;city=small",
+        "ivan.petrov",
+        "test@example.invalid",
+        "+70000000000",
+        "group=1",
+        "stable_user_12",
+        "Иван Макетный",
+    ] {
+        let body = original.replace("goal=Result", data);
+        assert!(ValidatedPayload::check(body, opts, phase, &ops).is_err());
+    }
 }
 
 #[test]

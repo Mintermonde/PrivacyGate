@@ -49,11 +49,85 @@ impl<'de> Deserialize<'de> for Presentation {
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Copy)]
+pub enum Goal {
+    Result,
+    Compare,
+    Rank,
+    Count,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Focus {
+    Evidence,
+    Highlights,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Claim {
+    Peak,
+    Low,
+    Range,
+    Breakdown,
+    First,
+    Coverage,
+    Sources,
+    Check,
+    DueDate,
+    Proof,
+}
+
+impl Focus {
+    fn allowed(self, op: Operation) -> [Claim; 2] {
+        use Claim::*;
+        use Operation::*;
+        match op {
+            Revenue | Profit | Margin | Markup | Average | Trend | Stock | Shortage | Sales
+            | Payroll => match self {
+                Self::Evidence => [Range, Breakdown],
+                Self::Highlights => [Peak, Low],
+            },
+            Reminder => [DueDate, Proof],
+            _ => match self {
+                Self::Evidence => [Sources, Coverage],
+                Self::Highlights => [First, Check],
+            },
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct Composition {
     pub order: Vec<usize>,
+    pub claims: Vec<Claim>,
     pub presentation: Presentation,
+}
+
+fn validate_answer(text: &str, phase: Phase, ops: &[Operation]) -> Result<Composition> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Answer {
+        claims: Vec<String>,
+        presentation: Presentation,
+    }
+    let answer: Answer = decode(text)?;
+    let options = phase.options(ops);
+    let mut order = Vec::new();
+    let mut claims = Vec::new();
+    for token in answer.claims {
+        let (_, i, claim) = options
+            .iter()
+            .find(|x| x.0 == token)
+            .ok_or_else(|| anyhow!("unknown fact or predicate"))?;
+        order.push(*i);
+        claims.push(*claim);
+    }
+    permutation(order.iter().copied(), ops.len())?;
+    Ok(Composition {
+        order,
+        claims,
+        presentation: answer.presentation,
+    })
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -254,17 +328,17 @@ impl Gateway {
 
     pub async fn test_connection(&self) -> Result<ConnectionTestResult> {
         let id = Uuid::new_v4();
+        let phase = Phase::compose(Focus::Evidence);
         let meta = self
             .request(
                 id,
-                Phase::Compose,
+                phase,
                 &[Operation::Revenue],
-                "",
+                Goal::Result,
                 &mut GatewayCallStats::default(),
             )
             .await?;
-        let parsed: Composition = decode(&meta.content)?;
-        permutation(parsed.order.iter().copied(), 1)?;
+        validate_answer(&meta.content, phase, &[Operation::Revenue])?;
         Ok(ConnectionTestResult {
             ok: true,
             provider: self.provider().to_owned(),
@@ -281,7 +355,7 @@ impl Gateway {
         id: Uuid,
         phase: Phase,
         ops: &[Operation],
-        context_flags: &str,
+        goal: Goal,
         stats: &mut GatewayCallStats,
     ) -> Result<CompletionMeta> {
         let profile = self.profile();
@@ -290,7 +364,7 @@ impl Gateway {
             reasoning_control: profile.reasoning_control,
             use_json_schema: profile.supports_json_schema,
             temperature_zero: self.temperature_zero && profile.id != "mock",
-            context_flags,
+            goal,
         };
         let payload = match ValidatedPayload::new(opts, phase, ops) {
             Ok(payload) => payload,
@@ -302,7 +376,7 @@ impl Gateway {
         let start = std::time::Instant::now();
         let result = self
             .provider
-            .complete(&self.journal, id, &payload, phase, ops.len(), stats)
+            .complete(&self.journal, id, &payload, phase, ops, stats)
             .await;
         stats.latency_ms += start.elapsed().as_millis() as u64;
         if let Ok(meta) = &result {
@@ -315,50 +389,63 @@ impl Gateway {
         &self,
         id: Uuid,
         candidates: &[Operation],
-        context_flags: &str,
+        goal: Goal,
         stats: &mut GatewayCallStats,
-    ) -> Result<(Vec<Operation>, CompletionMeta)> {
+    ) -> Result<(Vec<Operation>, Focus)> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Plan {
             order: Vec<usize>,
+            focus: String,
         }
         let meta = self
-            .request(id, Phase::Plan, candidates, context_flags, stats)
+            .request(id, Phase::Plan, candidates, goal, stats)
             .await?;
-        let Plan { order } = decode(&meta.content)?;
+        let Plan { order, focus } = decode(&meta.content)?;
+        let focus = match focus.as_str() {
+            "Evidence" => Focus::Evidence,
+            "Highlights" => Focus::Highlights,
+            _ => bail!("invalid focus"),
+        };
         permutation(order.iter().copied(), candidates.len())?;
         let ordered = order.into_iter().map(|i| candidates[i]).collect();
-        Ok((ordered, meta))
+        Ok((ordered, focus))
     }
 
     pub async fn compose_with_context(
         &self,
         id: Uuid,
         ops: &[Operation],
-        context_flags: &str,
+        goal: Goal,
+        focus: Focus,
         stats: &mut GatewayCallStats,
-    ) -> Result<(Composition, CompletionMeta)> {
-        let meta = self
-            .request(id, Phase::Compose, ops, context_flags, stats)
-            .await?;
-        let answer: Composition = decode(&meta.content)?;
-        permutation(answer.order.iter().copied(), ops.len())?;
-        Ok((answer, meta))
+    ) -> Result<Composition> {
+        let phase = Phase::compose(focus);
+        let meta = self.request(id, phase, ops, goal, stats).await?;
+        validate_answer(&meta.content, phase, ops)
     }
 
     pub async fn plan(&self, id: Uuid, candidates: &[Operation]) -> Result<Vec<Operation>> {
         Ok(self
-            .plan_with_context(id, candidates, "", &mut GatewayCallStats::default())
+            .plan_with_context(
+                id,
+                candidates,
+                Goal::Result,
+                &mut GatewayCallStats::default(),
+            )
             .await?
             .0)
     }
 
     pub async fn compose_answer(&self, id: Uuid, ops: &[Operation]) -> Result<Composition> {
-        Ok(self
-            .compose_with_context(id, ops, "", &mut GatewayCallStats::default())
-            .await?
-            .0)
+        self.compose_with_context(
+            id,
+            ops,
+            Goal::Result,
+            Focus::Evidence,
+            &mut GatewayCallStats::default(),
+        )
+        .await
     }
 
     pub async fn compose(&self, id: Uuid, ops: &[Operation]) -> Result<Vec<usize>> {
