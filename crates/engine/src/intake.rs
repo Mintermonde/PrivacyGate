@@ -27,9 +27,16 @@ pub fn prohibited(s: &str) -> bool {
 }
 
 fn intent(s: &str) -> Vec<Operation> {
+    static PAREN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\([^)]*\)").unwrap());
+    static REMAINING_DEBT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\bостал(?:ось|ся|ась|ись)\s+(?:оп|за|до)?плат|\bк\s+доплате\b").unwrap()
+    });
     let has = |parts: &[&str]| parts.iter().any(|p| s.contains(p));
     if prohibited(s) {
         return vec![];
+    }
+    if REMAINING_DEBT.is_match(s) {
+        return vec![Debt];
     }
     for (op, hit) in [
         (
@@ -142,23 +149,36 @@ fn intent(s: &str) -> Vec<Operation> {
             return vec![op];
         }
     }
-    let mut ops = Vec::new();
-    for (op, hit) in [
-        (
-            Revenue,
-            has(&["выруч", "оборот", "сумма реализац", "объем реализац"]),
-        ),
-        (Profit, has(&["прибыл"])),
-        (Margin, has(&["марж"])),
-        (Markup, has(&["нацен"])),
-        (
-            Average,
-            has(&["средн"]) && has(&["чек", "заказ", "продаж", "реализац"]),
-        ),
-    ] {
-        if hit {
-            ops.push(op)
+    let stripped = PAREN.replace_all(s, " ");
+    let metric_source = |source: &str| {
+        let mut out = Vec::new();
+        for (op, hit) in [
+            (
+                Revenue,
+                ["выруч", "оборот", "сумма реализац", "объем реализац"]
+                    .iter()
+                    .any(|p| source.contains(p)),
+            ),
+            (Profit, source.contains("прибыл")),
+            (Margin, source.contains("марж")),
+            (Markup, source.contains("нацен")),
+            (
+                Average,
+                source.contains("средн")
+                    && ["чек", "заказ", "продаж", "реализац"]
+                        .iter()
+                        .any(|p| source.contains(p)),
+            ),
+        ] {
+            if hit {
+                out.push(op);
+            }
         }
+        out
+    };
+    let mut ops = metric_source(&stripped);
+    if ops.is_empty() {
+        ops = metric_source(s);
     }
     if ops.is_empty() {
         if has(&[
@@ -199,6 +219,12 @@ fn intent(s: &str) -> Vec<Operation> {
 pub fn parse(raw: String, today: NaiveDate) -> Request {
     static LIMIT: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?:топ|первые|первых|top)[ -]?([0-9]{1,3})\b").unwrap());
+    static COUNT_TARGET: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"\b(?:количеств\w*|числ\w*|сколько)\b(?:\s+[а-я0-9-]+){0,3}\s+(?:заказ(?:ов|ы)|сообщени[йя]|обращени[йя]|писем)\b",
+        )
+        .unwrap()
+    });
     let text = raw
         .nfkc()
         .collect::<String>()
@@ -221,10 +247,11 @@ pub fn parse(raw: String, today: NaiveDate) -> Request {
         "сколько всего заказ",
     ]
     .iter()
-    .any(|p| text.contains(p));
+    .any(|p| text.contains(p))
+        || COUNT_TARGET.is_match(&text);
     Request {
         text,
-        raw: Sensitive(raw),
+        raw: Sensitive::new(raw),
         ops,
         today,
         periods: periods.unwrap_or_default(),
@@ -232,6 +259,7 @@ pub fn parse(raw: String, today: NaiveDate) -> Request {
         limit,
         count,
         clarify,
+        missing_entity: false,
         org: None,
         customer: None,
         employee: None,

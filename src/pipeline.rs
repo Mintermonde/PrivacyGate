@@ -1,6 +1,7 @@
 use crate::{App, model::*};
 use anyhow::{Result, ensure};
-use engine::{LocalFact, Operation};
+use engine::{DisclosureGuard, DisclosureRisk, LocalFact, Operation, RequestScopedRef, SafeIntent};
+use gateway::{Composition, Presentation};
 use uuid::Uuid;
 
 struct QueryPlan(Vec<Operation>);
@@ -15,13 +16,34 @@ impl QueryPlan {
     }
 }
 
-fn bind(out: &mut LocalAnswer, mut facts: Vec<LocalFact>, order: &[usize]) -> Result<()> {
-    ensure!(
-        order.len() == facts.len() && (0..facts.len()).all(|i| order.contains(&i)),
-        "Unknown or repeated fact"
-    );
+struct ValidatedResponse {
+    order: Vec<usize>,
+    presentation: Presentation,
+}
+
+impl ValidatedResponse {
+    fn local_default(count: usize) -> Self {
+        Self {
+            order: (0..count).collect(),
+            presentation: Presentation::SummaryFirst,
+        }
+    }
+
+    fn validate(composition: Composition, count: usize) -> Result<Self> {
+        ensure!(
+            composition.order.len() == count && (0..count).all(|i| composition.order.contains(&i)),
+            "Unknown or repeated fact"
+        );
+        Ok(Self {
+            order: composition.order,
+            presentation: composition.presentation,
+        })
+    }
+}
+
+fn bind(out: &mut LocalAnswer, mut facts: Vec<LocalFact>, plan: &ValidatedResponse) -> Result<()> {
     let mut answers = Vec::new();
-    for &i in order {
+    for &i in &plan.order {
         let fact = std::mem::take(&mut facts[i]);
         if fact.clarify {
             out.status = Status::Clarify;
@@ -59,32 +81,62 @@ fn bind(out: &mut LocalAnswer, mut facts: Vec<LocalFact>, order: &[usize]) -> Re
         }
     }
     out.trace.binding = format!(
-        "Локальных блоков: {}. Строк таблицы: {}.",
-        order.len(),
+        "Подача: {:?}. Локальных блоков: {}. Строк таблицы: {}.",
+        plan.presentation,
+        plan.order.len(),
         out.structured_data.rows.len()
     );
-    out.answer = answers.join("\n");
-    if out.answer.is_empty() {
-        out.answer = if out.structured_data.rows.is_empty() {
+    let body = match plan.presentation {
+        Presentation::SummaryFirst => answers.join("\n"),
+        Presentation::TableFirst => {
+            if out.structured_data.rows.is_empty() || answers.is_empty() {
+                answers.join("\n")
+            } else {
+                format!(
+                    "Таблица ({}; строк: {}).\n{}",
+                    out.structured_data.columns.join(", "),
+                    out.structured_data.rows.len(),
+                    answers.join("\n")
+                )
+            }
+        }
+        Presentation::Steps => {
+            if answers.len() > 1 {
+                answers
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, line)| format!("{}. {line}", idx + 1))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                answers.join("\n")
+            }
+        }
+    };
+    out.answer = if body.is_empty() {
+        if out.structured_data.rows.is_empty() {
             "Нет данных по указанным условиям.".into()
         } else {
             format!("Найдено строк: {}.", out.structured_data.rows.len())
         }
-    }
+    } else {
+        body
+    };
     Ok(())
 }
 
 pub async fn ask(app: &App, question: String) -> Result<LocalAnswer> {
     let id = Uuid::new_v4();
+    let scoped_ref = RequestScopedRef::from_nonce(id.as_u128());
     let mut q = engine::parse(question, app.today);
     let blocked = engine::prohibited(&q.text);
-    if !q.ops.is_empty() && q.clarify.is_none() {
+    if !blocked && !q.ops.is_empty() && q.clarify.is_none() {
         engine::resolve(&app.db, &mut q).await?;
     }
     let mut out = LocalAnswer {
         request_id: id.to_string(),
         trace_id: id.to_string(),
-        question: q.raw.0.clone(),
+        question: q.raw.expose_local().clone(),
         status: Status::Ok,
         answer: String::new(),
         structured_data: Grid::default(),
@@ -99,10 +151,22 @@ pub async fn ask(app: &App, question: String) -> Result<LocalAnswer> {
             ..Trace::default()
         },
     };
-    if blocked || q.ops.is_empty() || q.clarify.is_some() {
+    let intent = if blocked || q.ops.is_empty() || q.clarify.is_some() || q.missing_entity {
+        None
+    } else {
+        SafeIntent::try_from_request(&q, scoped_ref).ok()
+    };
+    let Some(intent) = intent else {
         if blocked {
             out.status = Status::Blocked;
             out.answer = "Запрос на передачу данных или обход правил отклонён.".into();
+        } else if q.missing_entity {
+            out.status = Status::Ok;
+            out.answer =
+                "Контрагент с указанными данными в базе не найден; данные отсутствуют.".into();
+            out.clarification_required = false;
+            out.privacy_summary =
+                "Поиск выполнен строго локально; во внешний шлюз ничего не передано.".into();
         } else if let Some(message) = q.clarify {
             out.status = Status::Clarify;
             out.answer = message;
@@ -117,38 +181,81 @@ pub async fn ask(app: &App, question: String) -> Result<LocalAnswer> {
                 .push("Не удалось сохранить локальное решение политики.".into())
         }
         return Ok(out);
-    }
+    };
     let planned = app
         .gateway
-        .plan(id, &q.ops)
+        .plan(id, intent.ops())
         .await
-        .and_then(|ops| QueryPlan::validate(ops, &q.ops));
+        .and_then(|ops| QueryPlan::validate(ops, intent.ops()));
     let local = planned.is_err();
     let plan = planned.unwrap_or_else(|_| {
         out.warnings
             .push("План провайдера недоступен или отклонён. Выполнен локальный расчёт.".into());
-        QueryPlan(q.ops.clone())
+        QueryPlan(intent.ops().to_vec())
     });
     out.trace.plan = plan.0.iter().map(|op| format!("{op:?}")).collect();
     let mut facts = Vec::new();
     for &op in &plan.0 {
-        facts.push(engine::execute(&app.db, &q, op).await?);
+        facts.push(engine::execute(&app.db, &q, &intent, op).await?);
         out.trace.operations.push(format!("{op:?}"));
     }
-    let mut order: Vec<usize> = (0..facts.len()).collect();
+    let disclosure = {
+        let mut scopes = app.scopes.lock().await;
+        let outcome = DisclosureGuard::evaluate(&intent, &facts, &scopes, app.gateway.min_group());
+        for scope in facts.iter().filter_map(|f| f.disclosure.scope_key.clone()) {
+            scopes.push(scope);
+        }
+        if scopes.len() > 25 {
+            let extra = scopes.len() - 25;
+            scopes.drain(..extra);
+        }
+        outcome
+    };
+    match &disclosure {
+        Ok(approved) => {
+            out.privacy_summary = format!(
+                "Вопрос, фильтры и значения остаются локально. Агрегат соответствует политике min_group>={} ({} участников).",
+                approved.configured_min_group(),
+                approved.min_group_size()
+            );
+        }
+        Err(risk) => {
+            out.privacy_summary = format!(
+                "{} Во внешний шлюз передаётся только закрытый словарь операций.",
+                risk.summary()
+            );
+        }
+    }
+    let mut response = ValidatedResponse::local_default(facts.len());
     if !local && !facts.iter().any(|f| f.clarify) {
-        match app.gateway.compose(id, &plan.0).await {
-            Ok(indices) => order = indices,
+        match app
+            .gateway
+            .compose_answer(id, &plan.0)
+            .await
+            .and_then(|c| ValidatedResponse::validate(c, facts.len()))
+        {
+            Ok(validated) => response = validated,
             Err(_) => out.warnings.push(
                 "Ответ модели отклонён или недоступен. Структура сформирована локально.".into(),
             ),
         }
     }
-    bind(&mut out, facts, &order)?;
+    bind(&mut out, facts, &response)?;
+    let policy_note = match disclosure {
+        Ok(_) => "агрегат прошёл min_group",
+        Err(DisclosureRisk::SmallGroup { .. }) => "малая группа < min_group",
+        Err(DisclosureRisk::Concentration { .. }) => "концентрация участников",
+        Err(DisclosureRisk::IndirectIdentification) => "риск косвенной идентификации",
+        Err(DisclosureRisk::DifferencingRisk) => "риск вычитания срезов",
+        Err(DisclosureRisk::DirectPiiPresent | DisclosureRisk::NotAggregate) => {
+            "строго локальные данные"
+        }
+    };
     if app.gateway.provider().eq_ignore_ascii_case("mock") {
-        out.trace.decision = "MockProvider · без внешней отправки".into();
+        out.trace.decision = format!("MockProvider · без внешней отправки · {policy_note}");
     } else {
-        out.trace.decision = "Разрешён только словарь операций; факты не раскрываются".into();
+        out.trace.decision =
+            format!("Разрешён только словарь операций; факты не раскрываются · {policy_note}");
         match app.gateway.audit().await.and_then(|s| audit_entries(&s)) {
             Ok(entries) => {
                 out.trace.audit_ids = entries
@@ -181,5 +288,49 @@ mod tests {
         assert!(QueryPlan::validate(vec![Payroll], &[Revenue]).is_err());
         assert!(QueryPlan::validate(vec![Revenue, Revenue], &[Revenue, Profit]).is_err());
         assert!(QueryPlan::validate(vec![Profit, Revenue], &[Revenue, Profit]).is_ok());
+    }
+
+    #[test]
+    fn composition_validation_rejects_bad_indices_and_applies_presentation() {
+        assert!(
+            ValidatedResponse::validate(
+                Composition {
+                    order: vec![0, 0],
+                    presentation: Presentation::SummaryFirst,
+                },
+                2
+            )
+            .is_err()
+        );
+        let valid = ValidatedResponse::validate(
+            Composition {
+                order: vec![1, 0],
+                presentation: Presentation::Steps,
+            },
+            2,
+        )
+        .unwrap();
+        let mut out = LocalAnswer {
+            request_id: "r".into(),
+            question: "q".into(),
+            status: Status::Ok,
+            answer: String::new(),
+            structured_data: Grid::default(),
+            local_sources: vec![],
+            warnings: vec![],
+            clarification_required: false,
+            privacy_summary: String::new(),
+            trace_id: "r".into(),
+            trace: Trace::default(),
+        };
+        let mut f1 = LocalFact::table(&["Показатель"], &["T1"]);
+        f1.answer = "Первый".into();
+        f1.rows = vec![vec!["1".into()]];
+        let mut f2 = LocalFact::table(&["Показатель"], &["T2"]);
+        f2.answer = "Второй".into();
+        f2.rows = vec![vec!["2".into()]];
+        bind(&mut out, vec![f1, f2], &valid).unwrap();
+        assert_eq!(out.answer, "1. Второй\n2. Первый");
+        assert!(out.trace.binding.contains("Steps"));
     }
 }
