@@ -1,6 +1,6 @@
-# Отчёт о проверках (Iteration 04)
+# Отчёт о проверках (Iteration 05)
 
-Дата проверки: 2026-12-15. Ветка: `iteration-04` (на базе `main` `912e094`).
+Дата проверки: 2026-12-15. Windows, ветка `iteration-05`, база `main` `9c5d8ff` с `94c02b7`. Изолированные серверы с нулём повторов. В отчёте только счётчики.
 
 ## 1. Сборка и статический анализ
 
@@ -15,9 +15,9 @@
 | Набор | Команда | Результат | Детали |
 |---|---|---|---|
 | Crate `engine` | `cargo test --workspace` (`engine`) | 23 / 23 PASS | Бизнес-логика, Entity Resolver, `DisclosureGuard`, `Sensitive<T>` |
-| Crate `gateway` | `cargo test --workspace` (`gateway`) | 13 / 13 PASS | Включая `registry_and_ssrf_url_validation`, `ValidatedPayload`, `proptest`, `wiremock` |
-| Crate `privacygate` | `cargo test --workspace` (`privacygate`) | 4 / 4 PASS | `pipeline`, `benchmark`, `private_routes_require_auth_and_loopback_host` |
-| Frontend Vitest | `npm --prefix frontend test` | 2 / 2 PASS | `tests/App.test.tsx` |
+| Crate `gateway` | `cargo test --workspace` (`gateway`) | 22 / 22 PASS | Синтетические HTTP-контракты всех 13 облачных профилей, включая custom; негативные проверки шлюза |
+| Crate `privacygate` | `cargo test --workspace` (`privacygate`) | 7 / 7 PASS | Предикаты, привязка, поля, ранжирование, доступ к API |
+| Frontend Vitest | `npm --prefix frontend test` | 3 / 3 PASS | Включая локальный ответ и переключение списка моделей |
 | Frontend Playwright E2E | `npm --prefix frontend run test:e2e` | 4 / 4 PASS | `tests/ui.spec.ts` (2 desktop + 2 mobile) |
 
 ## 3. Независимая приёмка Argus (`scripts/argus.mjs`)
@@ -25,9 +25,23 @@
 | Режим | Результат | Открытые | Независимые | Время |
 |---|---|---|---|---|
 | `--oracle` | PASS | 6 / 6 | 67 / 67 | — |
-| `--api` (`CLOUD_PROVIDER=mock`) | **73 / 73 PASS** | 6 / 6 | 67 / 67 | 3154 мс |
-| `--api` (`CLOUD_PROVIDER=ollama`, `qwen3:8b`, `127.0.0.1:11434`) | **73 / 73 PASS** | 6 / 6 | 67 / 67 | 582960 мс |
+| `--api --mock` (`MockProvider`) | **73 / 73 PASS** | 6 / 6 | 67 / 67 | 2446 мс |
+| `--api --strict` (`ollama`, `qwen3:8b`, `http://127.0.0.1:11434/v1`) | **73 / 73 PASS** | 6 / 6 | 67 / 67 | 126053 мс |
 
-- **Проверка Ollama на синтетике до прогона:** структурированный JSON Schema (`reasoning_effort: "none"`, 3096 мс, `prompt_tokens: 45, completion_tokens: 18`) и tool calling (646 мс, `finish_reason: "tool_calls"`) — PASS.
-- **Проверка `.private/audit.jsonl` после прогона Ollama:** 102 записи, все на `http://127.0.0.1:11434/v1/chat/completions`, кириллица (`hasCyrillic=false`), `@` (`hasAt=false`) и последовательности 4+ цифр в сообщениях (`has4Digits=false`) отсутствуют.
-- **Платные облачные провайдеры** (`OpenAI`, `OpenRouter`, `Vibecode.moe`, российские агрегаторы) проверены контрактными и SSRF-тестами; живые платные запросы без ключа не выполнялись.
+Команды: `cargo build`, `node --no-warnings scripts/argus.mjs --oracle`, затем `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/local-acceptance.ps1 mock` и тот же запуск с `ollama`. SQL и ожидаемые результаты Argus не менялись.
+
+| Набор | Ответы модели / симулятора / локальные | Попытки этапов | HTTP / получено | Проверено этапов | Ошибки / fallback | Полные пары аудита |
+|---|---:|---:|---:|---:|---:|---:|
+| Argus Mock | 0 / 71 / 2 | 142 | 0 / 0 | 142 | 0 / 0 | неприменимо |
+| Argus Ollama | 71 / 0 / 2 | 142 | 142 / 142 | 142 | 0 / 0 | 142 / 142 |
+| Benchmark Mock, 6/6 | 0 / 6 / 0 | 12 | 0 / 0 | 12 | 0 / 0 | неприменимо |
+| Benchmark Ollama, 6/6 | 6 / 0 / 0 | 12 | 12 / 12 | 12 | 0 / 0 | 12 / 12 |
+
+Два локальных случая — уточнение при неоднозначности и отсутствие контрагента. Число совпадений с чувствительными маркерами в benchmark Ollama — 0. Отсутствие трафика у Mock не считается измерением утечек.
+
+## 4. Регрессии и границы проверки
+
+- До исправления GET не учитывался, отмена клиента оставляла одинарную запись, ответ только с порядком и форматом принимался, benchmark пропускал перестановку полей и цифры внутри идентификатора. Соответствующие регрессионные тесты теперь проходят.
+- Проверены отказ предварительной записи для GET и POST, побайтовая сверка с HTTP-приёмником, раздельные попытки, ошибки и таймауты, отсутствие ключей, запрет редиректов и служебных адресов, серверное разрешение custom, синтетические ПДн и комбинации атрибутов, повтор ссылки и чужой предикат.
+- Первый прогон строгого клиента выявил ошибку его проверки служебного разделителя. После исправления полный прогон повторён с проверкой грамматики, одноразовых ссылок, хешей и связанных событий. Перехват пакетов вне приложения не выполнялся.
+- Реальное облако, биллинг и политики хранения не проверены. Для согласованного в будущем одиночного вызова подготовлен `scripts/cloud-smoke.ps1`; проверен синтаксис, платный запуск не выполнялся.
