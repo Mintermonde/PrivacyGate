@@ -127,10 +127,13 @@ function Answer({ result, inspect, source, fill }: Links & { result: Result; fil
         <p className="row"><ShieldCheck size={18} />{result.privacy_summary}</p>
         {result.llm && (
           <p className="text-xs">
-            LLM: <strong>{result.llm.provider}</strong> ({result.llm.model}) · задержка {result.llm.latency_ms} мс
+            <strong>{result.llm.source === "local" ? (result.llm.attempts ? "Локальное уточнение" : "Локальный ответ · LLM не требовалась")
+              : result.llm.fallback ? "Локальный fallback · ответ LLM не принят"
+              : result.llm.source === "model" ? "Ответ LLM · утверждения проверены"
+              : result.llm.source === "mock" ? "Симулятор · без LLM" : "Источник не зафиксирован"}</strong>
+            {result.llm.attempts > 0 && ` · ${result.llm.provider} (${result.llm.model}) · задержка ${result.llm.latency_ms} мс · проверено ${result.llm.validated}/${result.llm.attempts} · ошибок ${result.llm.failures}`}
             {result.llm.total_tokens > 0 && ` · токены: ${result.llm.prompt_tokens} вх / ${result.llm.completion_tokens} вых`}
             {` · сетевых запросов: ${result.llm.network_calls}`}
-            {result.llm.payload_verified ? " · payload проверен" : " · локальный fallback"}
           </p>
         )}
       </div>
