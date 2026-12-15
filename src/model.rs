@@ -34,6 +34,18 @@ pub enum Status {
     Partial,
 }
 
+#[derive(Default, Serialize, Deserialize, ToSchema)]
+pub struct LlmMetrics {
+    pub provider: String,
+    pub model: String,
+    pub latency_ms: u64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    pub network_calls: u64,
+    pub payload_verified: bool,
+}
+
 // Only this projection crosses the authenticated local HTTP boundary.
 #[derive(Serialize, Deserialize, ToSchema)]
 pub struct LocalAnswer {
@@ -48,6 +60,8 @@ pub struct LocalAnswer {
     pub privacy_summary: String,
     pub trace_id: String,
     pub trace: Trace,
+    #[serde(default)]
+    pub llm: LlmMetrics,
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]

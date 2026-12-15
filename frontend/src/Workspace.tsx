@@ -123,7 +123,17 @@ function Answer({ result, inspect, source, fill }: Links & { result: Result; fil
       {result.local_sources.map((name, i) => <Button key={i} size="compact" variant="link" onClick={() => source(name)}><Database />{name}</Button>)}
     </div>}
     <div className="row flex-wrap justify-between border-t pt-3">
-      <p className="row min-w-36 flex-1 text-[13px] text-muted"><ShieldCheck size={18} />{result.privacy_summary}</p>
+      <div className="grid gap-1 min-w-36 flex-1 text-[13px] text-muted">
+        <p className="row"><ShieldCheck size={18} />{result.privacy_summary}</p>
+        {result.llm && (
+          <p className="text-xs">
+            LLM: <strong>{result.llm.provider}</strong> ({result.llm.model}) · задержка {result.llm.latency_ms} мс
+            {result.llm.total_tokens > 0 && ` · токены: ${result.llm.prompt_tokens} вх / ${result.llm.completion_tokens} вых`}
+            {` · сетевых запросов: ${result.llm.network_calls}`}
+            {result.llm.payload_verified ? " · payload проверен" : " · локальный fallback"}
+          </p>
+        )}
+      </div>
       <Button variant="outline" onClick={() => inspect(result.request_id)}><ScanLine />Открыть инспектор</Button>
     </div>
   </Card>

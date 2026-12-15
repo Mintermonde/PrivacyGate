@@ -13,14 +13,24 @@ struct Scratch(PathBuf);
 
 impl Gateway {
     fn for_test(server: &MockServer, dir: &std::path::Path, retries: u8) -> Self {
-        let mut provider =
-            OpenAi::new("synthetic-test-key".into(), Duration::from_secs(2), retries).unwrap();
-        provider.endpoint = format!("{}/v1/chat/completions", server.uri());
+        let profile = find_profile("openai").unwrap();
+        let provider = OpenAiCompatible::for_mock_server(
+            profile,
+            "synthetic-test-key".into(),
+            Duration::from_secs(2),
+            retries,
+            format!("{}/v1/chat/completions", server.uri()),
+        )
+        .unwrap();
         Self {
-            provider: CloudProvider::OpenAi(provider),
-            model: Model::Mini,
+            provider: CloudProvider::Remote(provider),
+            model: "gpt-4.1-mini".into(),
             min_group: 5,
             journal: Journal(dir.into()),
+            timeout_secs: 2,
+            retries,
+            temperature_zero: false,
+            has_api_key: true,
         }
     }
 }
@@ -135,9 +145,13 @@ async fn mock_has_no_audit_file() {
     let dir = Scratch::new();
     let gateway = Gateway {
         provider: CloudProvider::Mock(MockProvider),
-        model: Model::Mini,
+        model: "mock-v1".into(),
         journal: Journal(dir.0.clone()),
         min_group: 5,
+        timeout_secs: 5,
+        retries: 0,
+        temperature_zero: false,
+        has_api_key: false,
     };
     let id = Uuid::new_v4();
     assert_eq!(gateway.plan(id, &[Revenue]).await.unwrap(), [Revenue]);
@@ -184,9 +198,15 @@ async fn timeout_is_a_single_logged_attempt() {
     let dir = Scratch::new();
     let server = MockServer::start().await;
     let mut gateway = Gateway::for_test(&server, &dir.0, 0);
-    if let CloudProvider::OpenAi(ref mut remote) = gateway.provider {
-        *remote = OpenAi::new("synthetic-test-key".into(), Duration::from_millis(150), 0).unwrap();
-        remote.endpoint = format!("{}/v1/chat/completions", server.uri());
+    if let CloudProvider::Remote(ref mut remote) = gateway.provider {
+        *remote = OpenAiCompatible::for_mock_server(
+            find_profile("openai").unwrap(),
+            "synthetic-test-key".into(),
+            Duration::from_millis(150),
+            0,
+            format!("{}/v1/chat/completions", server.uri()),
+        )
+        .unwrap();
     }
     Mock::given(method("POST"))
         .respond_with(completion(json!({"order":[0]})).set_delay(Duration::from_secs(1)))
@@ -202,9 +222,13 @@ async fn mock_and_policy_decisions_are_not_counted_as_network_attempts() {
     let dir = Scratch::new();
     let gateway = Gateway {
         provider: CloudProvider::Mock(MockProvider),
-        model: Model::Mini,
+        model: "mock-v1".into(),
         journal: Journal(dir.0.clone()),
         min_group: 5,
+        timeout_secs: 5,
+        retries: 0,
+        temperature_zero: false,
+        has_api_key: false,
     };
     assert_eq!(gateway.provider(), "mock");
     assert_eq!(gateway.min_group(), 5);
@@ -296,4 +320,41 @@ async fn wire_plan_is_prelogged_byte_for_byte_and_reorders_only_requested_tools(
     );
     assert!(!body.contains(&id.to_string()));
     assert!(!audit.contains("synthetic-test-key"));
+}
+
+#[test]
+fn registry_and_ssrf_url_validation() {
+    for id in [
+        "mock",
+        "ollama",
+        "openai",
+        "openrouter",
+        "vibecode",
+        "proxyapi",
+        "aitunnel",
+        "polza",
+        "routerai",
+        "gptunnel",
+        "genapi",
+        "vsegpt",
+        "llmlink",
+        "neurongate",
+        "custom",
+    ] {
+        assert!(find_profile(id).is_some(), "missing profile {id}");
+    }
+    let openai = find_profile("openai").unwrap();
+    assert!(provider::validate_base_url("https://api.openai.com/v1", openai, false).is_ok());
+    assert!(provider::validate_base_url("http://api.openai.com/v1", openai, false).is_err());
+    assert!(provider::validate_base_url("https://evil.example/v1", openai, false).is_err());
+
+    let ollama = find_profile("ollama").unwrap();
+    assert!(provider::validate_base_url("http://127.0.0.1:11434/v1", ollama, false).is_ok());
+    assert!(provider::validate_base_url("http://192.168.1.10:11434/v1", ollama, false).is_err());
+
+    let custom = find_profile("custom").unwrap();
+    assert!(provider::validate_base_url("https://llm.corp.example/v1", custom, false).is_err());
+    assert!(provider::validate_base_url("https://llm.corp.example/v1", custom, true).is_ok());
+    assert!(provider::validate_base_url("https://127.0.0.1/v1", custom, true).is_err());
+    assert!(provider::validate_base_url("https://10.0.0.1/v1", custom, true).is_err());
 }

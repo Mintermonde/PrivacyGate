@@ -2,7 +2,73 @@ import { createContext, useContext } from "react"
 import { useQuery } from "@tanstack/react-query"
 
 // Контракт v1: docs/API_CONTRACT.md
-export type Health = { provider: string; connected: boolean; reference_date: string }
+export type Health = { provider: string; model?: string; attempts?: number; connected: boolean; reference_date: string }
+export type LlmMetrics = {
+  provider: string
+  model: string
+  latency_ms: number
+  prompt_tokens: number
+  completion_tokens: number
+  total_tokens: number
+  network_calls: number
+  payload_verified: boolean
+}
+export type ProviderProfile = {
+  id: string
+  display_name: string
+  priority: string
+  base_url: string
+  allowed_hosts: string[]
+  allow_http_loopback: boolean
+  requires_api_key: boolean
+  auth_mode: "none" | "bearer"
+  supported_models: string[]
+  default_model: string
+  supports_tool_calling: boolean
+  supports_json_mode: boolean
+  supports_json_schema: boolean
+  reasoning_control: string
+  supports_usage: boolean
+  default_timeout_secs: number
+  max_timeout_secs: number
+  retention_policy: "local_only" | "zero_data_retention" | "opt_out_supported" | "unknown"
+  privacy_notes: string
+  compatibility_status: "verified" | "contract_tested" | "configured_unverified"
+  supports_models_endpoint: boolean
+}
+export type GatewayStatus = {
+  provider: string
+  display_name: string
+  model: string
+  base_url: string
+  timeout_secs: number
+  retries: number
+  temperature_zero: boolean
+  has_api_key: boolean
+  retention_policy: string
+  compatibility_status: string
+  attempts: number
+}
+export type ProvidersState = { active: GatewayStatus; registry: ProviderProfile[] }
+export type SelectProviderInput = {
+  provider_id: string
+  base_url?: string
+  model?: string
+  api_key?: string
+  timeout_secs?: number
+  retries?: number
+  temperature_zero?: boolean
+  custom_admin_approved?: boolean
+}
+export type ConnectionTestResult = {
+  ok: boolean
+  provider: string
+  model: string
+  latency_ms: number
+  prompt_tokens?: number | null
+  completion_tokens?: number | null
+  message: string
+}
 export type Policy = { version: string; description: string; min_group: number }
 export type Result = {
   request_id: string
@@ -15,6 +81,7 @@ export type Result = {
   clarification_required: boolean
   privacy_summary: string
   trace_id: string
+  llm?: LlmMetrics
   trace: {
     categories: string[]
     intent: string
@@ -113,6 +180,11 @@ export function createApi(token: string, expired: () => void) {
     stats: () => json<Source>("data/statistics"),
     report: () => json<Report | null>("benchmark/results"),
     run: () => json<Report>("benchmark/run", { method: "POST" }),
+    providers: () => json<ProvidersState>("providers"),
+    selectProvider: (body: SelectProviderInput) =>
+      json<GatewayStatus>("providers/select", { method: "POST", body: JSON.stringify(body) }),
+    testProvider: () => json<ConnectionTestResult>("providers/test", { method: "POST" }),
+    providerModels: () => json<{ models: string[] }>("providers/models"),
   }
 }
 

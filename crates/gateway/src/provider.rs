@@ -1,46 +1,229 @@
-use crate::{Journal, Phase, ValidatedPayload, decode};
+use crate::{
+    Journal, Phase, ValidatedPayload, decode,
+    registry::{AuthMode, ProviderProfile},
+};
 use anyhow::{Result, bail, ensure};
-use reqwest::{Client, Response, StatusCode};
+use reqwest::{Client, Response, StatusCode, Url};
 use secrecy::{ExposeSecret, SecretString};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
-const ENDPOINT: &str = "https://api.openai.com/v1/chat/completions";
 const RESPONSE_LIMIT: usize = 32 * 1024;
+const MODELS_LIMIT: usize = 512 * 1024;
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct CompletionMeta {
+    pub content: String,
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    pub total_tokens: Option<u64>,
+    pub latency_ms: u64,
+}
 
 pub(super) enum CloudProvider {
     Mock(MockProvider),
-    OpenAi(OpenAi),
+    Remote(OpenAiCompatible),
 }
 
 pub(super) struct MockProvider;
 
 impl MockProvider {
-    fn complete(&self, phase: Phase, count: usize) -> String {
+    fn complete(&self, phase: Phase, count: usize) -> CompletionMeta {
         let order: Vec<_> = (0..count).collect();
-        match phase {
+        let content = match phase {
             Phase::Plan => json!({"order":order}).to_string(),
             Phase::Compose => json!({"order":order, "presentation":"SummaryFirst"}).to_string(),
+        };
+        CompletionMeta {
+            content,
+            prompt_tokens: None,
+            completion_tokens: None,
+            total_tokens: None,
+            latency_ms: 0,
         }
     }
 }
 
-pub(super) struct OpenAi {
+pub(super) struct OpenAiCompatible {
+    pub(super) profile: &'static ProviderProfile,
     client: Client,
-    key: SecretString,
+    key: Option<SecretString>,
+    base_url: String,
     retries: u8,
     attempts: AtomicU64,
     #[cfg(test)]
     pub(super) endpoint: String,
 }
 
-impl OpenAi {
-    pub fn new(key: SecretString, timeout: Duration, retries: u8) -> Result<Self> {
+fn is_forbidden_cloud_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_forbidden_v4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_forbidden_v4(v4);
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00 // unique local fc00::/7
+                || (v6.segments()[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
+        }
+    }
+}
+
+fn is_forbidden_v4(v4: Ipv4Addr) -> bool {
+    let o = v4.octets();
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_broadcast()
+        || v4.is_documentation()
+        || v4.is_unspecified()
+        || v4.is_multicast()
+        || (o[0] == 100 && (o[1] & 0xc0) == 64) // CGNAT 100.64.0.0/10
+        || o[0] == 0
+}
+
+pub(super) fn validate_base_url(
+    raw: &str,
+    profile: &'static ProviderProfile,
+    custom_admin_approved: bool,
+) -> Result<(Url, String, u16)> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    ensure!(!trimmed.is_empty(), "empty provider base URL");
+    let url = Url::parse(trimmed).map_err(|_| anyhow::anyhow!("invalid provider base URL"))?;
+    ensure!(
+        url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "forbidden URL components"
+    );
+    let host = url
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("missing provider host"))?
+        .to_ascii_lowercase();
+    if profile.allow_http_loopback {
+        ensure!(url.scheme() == "http", "ollama must use local http");
+        ensure!(
+            profile.allowed_hosts.contains(&host.as_str()) || host == "[::1]",
+            "ollama allowed only on loopback"
+        );
+        let port = url.port().unwrap_or(11434);
+        return Ok((url, host, port));
+    }
+    ensure!(url.scheme() == "https", "cloud provider must use https");
+    if profile.id == "custom" {
+        ensure!(
+            custom_admin_approved,
+            "custom endpoint requires admin approval"
+        );
+        if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+            ensure!(!is_forbidden_cloud_ip(ip), "forbidden private IP");
+        }
+    } else {
+        ensure!(
+            profile.allowed_hosts.contains(&host.as_str()),
+            "destination host not in allowlist"
+        );
+    }
+    let port = url.port_or_known_default().unwrap_or(443);
+    Ok((url, host, port))
+}
+
+async fn resolve_validated(host: &str, port: u16, allow_loopback: bool) -> Result<Vec<SocketAddr>> {
+    let clean_host = host.trim_matches(['[', ']']);
+    if let Ok(ip) = clean_host.parse::<IpAddr>() {
+        if allow_loopback {
+            ensure!(ip.is_loopback(), "loopback IP required");
+        } else {
+            ensure!(!is_forbidden_cloud_ip(ip), "forbidden cloud IP");
+        }
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let mut addrs = Vec::new();
+    for addr in tokio::net::lookup_host((clean_host, port))
+        .await
+        .map_err(|_| anyhow::anyhow!("DNS resolution failed"))?
+    {
+        if allow_loopback {
+            ensure!(addr.ip().is_loopback(), "non-loopback DNS resolution");
+        } else {
+            ensure!(
+                !is_forbidden_cloud_ip(addr.ip()),
+                "forbidden private/loopback DNS resolution"
+            );
+        }
+        addrs.push(addr);
+    }
+    ensure!(!addrs.is_empty(), "empty DNS resolution");
+    Ok(addrs)
+}
+
+impl OpenAiCompatible {
+    pub async fn new(
+        profile: &'static ProviderProfile,
+        base_url: &str,
+        key: Option<SecretString>,
+        timeout: Duration,
+        retries: u8,
+        custom_admin_approved: bool,
+    ) -> Result<Self> {
+        let validated_key = match profile.auth_mode {
+            AuthMode::None => None,
+            AuthMode::Bearer => {
+                let k = key.ok_or_else(|| anyhow::anyhow!("API key required"))?;
+                let secret = k.expose_secret();
+                ensure!(
+                    (8..=512).contains(&secret.len())
+                        && secret.bytes().all(|b| b.is_ascii_graphic()),
+                    "invalid API key"
+                );
+                Some(k)
+            }
+        };
+        let (url, host, port) = validate_base_url(base_url, profile, custom_admin_approved)?;
+        let addrs = resolve_validated(&host, port, profile.allow_http_loopback).await?;
+        let mut builder = Client::builder()
+            .no_proxy()
+            .http1_only()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .timeout(timeout);
+        let clean_host = host.trim_matches(['[', ']']);
+        if clean_host.parse::<IpAddr>().is_err() {
+            builder = builder.resolve_to_addrs(clean_host, &addrs);
+        }
+        let client = builder.build()?;
+        let base_str = url.as_str().trim_end_matches('/').to_owned();
+        #[cfg(test)]
+        let endpoint = format!("{base_str}/chat/completions");
+        Ok(Self {
+            profile,
+            client,
+            key: validated_key,
+            base_url: base_str,
+            retries,
+            attempts: AtomicU64::new(0),
+            #[cfg(test)]
+            endpoint,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn for_mock_server(
+        profile: &'static ProviderProfile,
+        key: SecretString,
+        timeout: Duration,
+        retries: u8,
+        endpoint: String,
+    ) -> Result<Self> {
         let secret = key.expose_secret();
         ensure!(
             (8..=512).contains(&secret.len()) && secret.bytes().all(|b| b.is_ascii_graphic()),
@@ -53,21 +236,65 @@ impl OpenAi {
             .retry(reqwest::retry::never())
             .timeout(timeout)
             .build()?;
+        let base_url = endpoint
+            .strip_suffix("/chat/completions")
+            .unwrap_or(&endpoint)
+            .to_owned();
         Ok(Self {
+            profile,
             client,
-            key,
+            key: Some(key),
+            base_url,
             retries,
             attempts: AtomicU64::new(0),
-            #[cfg(test)]
-            endpoint: ENDPOINT.into(),
+            endpoint,
         })
     }
 
-    fn destination(&self) -> &str {
+    fn chat_destination(&self) -> String {
         #[cfg(test)]
-        return &self.endpoint;
+        return self.endpoint.clone();
         #[cfg(not(test))]
-        ENDPOINT
+        format!("{}/chat/completions", self.base_url)
+    }
+
+    fn models_destination(&self) -> String {
+        format!("{}/models", self.base_url)
+    }
+
+    pub async fn list_models(&self) -> Result<Vec<String>> {
+        if !self.profile.supports_models_endpoint {
+            return Ok(self
+                .profile
+                .supported_models
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect());
+        }
+        let mut req = self.client.get(self.models_destination());
+        if let Some(ref key) = self.key {
+            req = req.bearer_auth(key.expose_secret());
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|_| anyhow::anyhow!("models endpoint unreachable"))?;
+        ensure!(
+            resp.status() == StatusCode::OK,
+            "models endpoint rejected request"
+        );
+        let bytes = read_limited(resp, MODELS_LIMIT).await?;
+        #[derive(Deserialize)]
+        struct ModelsList {
+            data: Vec<ModelEntry>,
+        }
+        #[derive(Deserialize)]
+        struct ModelEntry {
+            id: String,
+        }
+        let list: ModelsList =
+            serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid models list"))?;
+        Ok(list.data.into_iter().map(|m| m.id).collect())
     }
 }
 
@@ -75,14 +302,35 @@ impl CloudProvider {
     pub fn attempts(&self) -> u64 {
         match self {
             Self::Mock(_) => 0,
-            Self::OpenAi(remote) => remote.attempts.load(Ordering::Relaxed),
+            Self::Remote(remote) => remote.attempts.load(Ordering::Relaxed),
         }
     }
 
     pub fn name(&self) -> &'static str {
         match self {
             Self::Mock(_) => "mock",
-            Self::OpenAi(_) => "openai",
+            Self::Remote(remote) => remote.profile.id,
+        }
+    }
+
+    pub fn profile(&self) -> &'static ProviderProfile {
+        match self {
+            Self::Mock(_) => crate::registry::find_profile("mock").unwrap(),
+            Self::Remote(remote) => remote.profile,
+        }
+    }
+
+    pub fn base_url(&self) -> &str {
+        match self {
+            Self::Mock(_) => "mock://local",
+            Self::Remote(remote) => &remote.base_url,
+        }
+    }
+
+    pub async fn list_models(&self) -> Result<Vec<String>> {
+        match self {
+            Self::Mock(_) => Ok(vec!["mock-v1".into()]),
+            Self::Remote(remote) => remote.list_models().await,
         }
     }
 
@@ -93,32 +341,45 @@ impl CloudProvider {
         body: &ValidatedPayload,
         phase: Phase,
         count: usize,
-    ) -> Result<String> {
+    ) -> Result<CompletionMeta> {
         let remote = match self {
             Self::Mock(mock) => return Ok(mock.complete(phase, count)),
-            Self::OpenAi(remote) => remote,
+            Self::Remote(remote) => remote,
         };
-        let key = remote.key.expose_secret();
-        if body.text().contains(key) {
+        if let Some(ref key) = remote.key
+            && body.text().contains(key.expose_secret())
+        {
             journal.blocked(id).await?;
             bail!("forbidden payload");
         }
-        let destination = remote.destination();
+        let destination = remote.chat_destination();
         for attempt in 0..=remote.retries {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_millis(250 * u64::from(attempt))).await;
             }
-            let request = remote
+            let mut request = remote
                 .client
-                .post(destination)
-                .bearer_auth(key)
+                .post(&destination)
                 .header("Content-Type", "application/json")
                 .body(body.text().to_owned());
-            journal.record(id, self.name(), destination, body).await?;
+            if let Some(ref key) = remote.key {
+                request = request.bearer_auth(key.expose_secret());
+            }
+            if remote.profile.id == "openrouter" {
+                request = request
+                    .header("HTTP-Referer", "http://127.0.0.1:8787")
+                    .header("X-Title", "PrivacyGate");
+            }
+            journal.record(id, self.name(), &destination, body).await?;
             remote.attempts.fetch_add(1, Ordering::Relaxed);
+            let started = Instant::now();
             let result = request.send().await;
             match result {
-                Ok(response) if response.status() == StatusCode::OK => return read(response).await,
+                Ok(response) if response.status() == StatusCode::OK => {
+                    let mut meta = read_completion(response).await?;
+                    meta.latency_ms = started.elapsed().as_millis() as u64;
+                    return Ok(meta);
+                }
                 Ok(response)
                     if response.status().is_server_error()
                         || matches!(
@@ -139,6 +400,13 @@ impl CloudProvider {
 #[derive(Deserialize)]
 struct CloudResponse {
     choices: [Choice; 1],
+    usage: Option<Usage>,
+}
+#[derive(Deserialize)]
+struct Usage {
+    prompt_tokens: Option<u64>,
+    completion_tokens: Option<u64>,
+    total_tokens: Option<u64>,
 }
 #[derive(Deserialize)]
 struct Choice {
@@ -154,21 +422,26 @@ struct Message {
     function_call: Option<serde_json::Value>,
 }
 
-async fn read(mut response: Response) -> Result<String> {
+async fn read_limited(mut response: Response, limit: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     while let Some(chunk) = response
         .chunk()
         .await
         .map_err(|_| anyhow::anyhow!("provider read failed"))?
     {
-        ensure!(
-            bytes.len() + chunk.len() <= RESPONSE_LIMIT,
-            "response too large"
-        );
+        ensure!(bytes.len() + chunk.len() <= limit, "response too large");
         bytes.extend_from_slice(&chunk);
     }
+    Ok(bytes)
+}
+
+async fn read_completion(response: Response) -> Result<CompletionMeta> {
+    let bytes = read_limited(response, RESPONSE_LIMIT).await?;
     let text = std::str::from_utf8(&bytes).map_err(|_| anyhow::anyhow!("invalid response"))?;
-    let CloudResponse { choices: [choice] } = decode(text)?;
+    let CloudResponse {
+        choices: [choice],
+        usage,
+    } = decode(text)?;
     let msg = choice.message;
     ensure!(
         choice.finish_reason == "stop"
@@ -178,5 +451,14 @@ async fn read(mut response: Response) -> Result<String> {
             && msg.function_call.is_none(),
         "invalid completion"
     );
-    Ok(msg.content)
+    Ok(CompletionMeta {
+        content: msg.content,
+        prompt_tokens: usage.as_ref().and_then(|u| u.prompt_tokens),
+        completion_tokens: usage.as_ref().and_then(|u| u.completion_tokens),
+        total_tokens: usage.as_ref().and_then(|u| u.total_tokens),
+        latency_ms: 0,
+    })
 }
+
+#[allow(dead_code)]
+fn _ipv6_unused(_: Ipv6Addr) {}
