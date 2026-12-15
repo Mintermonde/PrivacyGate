@@ -11,5 +11,6 @@
 4. **Промежуточная приёмка и восстановление контекста (выполнено):**
    - Проведена инвентаризация всех созданных и неотслеживаемых файлов.
    - Выполнены проверки Rust (`fmt`, `clippy`, `test`), frontend (`vitest`, `tsc`/`vite build`, `playwright`), секретов/ПДн и сквозного прогона `argus.mjs --api` с `MockProvider`.
-   - Зафиксированы конкретные дефекты сборки/тестов (2 падающих unit-теста, 1 предупреждение Clippy, diff `rustfmt`, 28/73 провалов на `argus.mjs --api`) и пробелы документации (`docs/PRIVACY_EXPLANATION.md`, `README.md`).
    - Безопасные файлы зафиксированы в Git и отправлены в ветку `iteration-01`.
+5. **Iteration 02 (слито в `main`):** устранены ошибки `fmt`, `clippy`, падавшие unit-тесты, добавлен модуль `privacy` в `engine`, точность Argus доведена до `70/73`.
+6. **Iteration 03 (выполнено):** воспроизведены и устранены 3 оставшиеся ошибки Argus (`open-13`, `debt-top`, `order-debt`) в `crates/engine/src/customers.rs` и `crates/engine/src/intake.rs`. Достигнуто `73/73` (`open=6/6`, `independent=67/67`), `39/39` Rust unit-тестов, `fmt`/`clippy`/`frontend` (build, Vitest 2/2, Playwright 4/4) — PASS.

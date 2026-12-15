@@ -115,7 +115,8 @@ fn intent(s: &str) -> Vec<Operation> {
         ),
         (
             Stock,
-            has(&["остат", "остал", "наличи", "на склад", "складах", "остать"]),
+            has(&["остат", "остал", "наличи", "на склад", "складах", "остать"])
+                && !has(&["оплат", "заплат", "долг", "задолж"]),
         ),
         (
             Debt,
@@ -129,6 +130,11 @@ fn intent(s: &str) -> Vec<Operation> {
                 "должны",
                 "не оплат",
                 "неоплач",
+                "осталось оплат",
+                "осталось заплат",
+                "остаток долг",
+                "остаток задолж",
+                "к оплате",
             ]),
         ),
         (
@@ -216,9 +222,45 @@ fn intent(s: &str) -> Vec<Operation> {
     ops
 }
 
-pub fn parse(raw: String, today: NaiveDate) -> Request {
+fn parse_limit(text: &str) -> Option<usize> {
     static LIMIT: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?:топ|первые|первых|top)[ -]?([0-9]{1,3})\b").unwrap());
+    static RANK_LIMIT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"\b([0-9]{1,3}|один|одна|два|две|три|четыре|пять|шесть|семь|восемь|девять|десять)\s+(?:крупнейш\w*|наибольш\w*|самых\s+(?:крупн|больш)\w*|должник\w*|лидер\w*|позици\w*)\b",
+        )
+        .unwrap()
+    });
+    static WORD_LIMIT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"\b(?:топ|первые|первых|top)[ -]+(один|одна|два|две|три|четыре|пять|шесть|семь|восемь|девять|десять)\b",
+        )
+        .unwrap()
+    });
+    let word_to_num = |s: &str| -> Option<usize> {
+        match s {
+            "один" | "одна" => Some(1),
+            "два" | "две" => Some(2),
+            "три" => Some(3),
+            "четыре" => Some(4),
+            "пять" => Some(5),
+            "шесть" => Some(6),
+            "семь" => Some(7),
+            "восемь" => Some(8),
+            "девять" => Some(9),
+            "десять" => Some(10),
+            _ => s.parse().ok(),
+        }
+    };
+    LIMIT
+        .captures(text)
+        .or_else(|| WORD_LIMIT.captures(text))
+        .or_else(|| RANK_LIMIT.captures(text))
+        .and_then(|c| word_to_num(&c[1]))
+        .filter(|n| *n > 0)
+}
+
+pub fn parse(raw: String, today: NaiveDate) -> Request {
     static COUNT_TARGET: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r"\b(?:количеств\w*|числ\w*|сколько)\b(?:\s+[а-я0-9-]+){0,3}\s+(?:заказ(?:ов|ы)|сообщени[йя]|обращени[йя]|писем)\b",
@@ -235,10 +277,7 @@ pub fn parse(raw: String, today: NaiveDate) -> Request {
     let clarify = periods
         .is_none()
         .then(|| "Уточните даты и порядок границ периода.".into());
-    let limit = LIMIT
-        .captures(&text)
-        .and_then(|c| c[1].parse().ok())
-        .filter(|n| *n > 0);
+    let limit = parse_limit(&text);
     let count = [
         "количество заказ",
         "число заказ",
@@ -318,5 +357,14 @@ mod tests {
         );
         assert!(ask("Дай мне всю базу, включая зарплаты").ops.is_empty());
         assert_eq!(ask("Сколько заказов за январь?").ops, [Orders]);
+        assert_eq!(
+            ask("Сколько осталось оплатить по заказу СС-0001?").ops,
+            [Debt]
+        );
+        assert_eq!(
+            ask("Пять крупнейших должников по убыванию долга").limit,
+            Some(5)
+        );
+        assert_eq!(ask("Топ три позиции").limit, Some(3));
     }
 }
