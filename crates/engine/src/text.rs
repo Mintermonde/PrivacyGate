@@ -126,9 +126,10 @@ async fn infer_sender(db: &SqlitePool, body: &str) -> anyhow::Result<Option<Stri
     Ok(matched)
 }
 
-fn product_score(description: &str, words: &[&str]) -> usize {
+fn product_score(description: &str, words: &[&str]) -> (usize, isize) {
     static TOKEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[а-яa-z]+|[0-9]+").unwrap());
-    let mut score = 0;
+    let mut score = 0usize;
+    let mut unmatched = 0isize;
     for (i, token) in TOKEN.find_iter(&norm(description)).enumerate() {
         let word = token.as_str();
         let weight = if word.starts_with(|c: char| c.is_ascii_digit()) {
@@ -149,52 +150,79 @@ fn product_score(description: &str, words: &[&str]) -> usize {
             if prefix >= 3 { prefix.min(7) } else { 0 }
         };
         if i == 0 && weight == 0 {
-            return 0;
+            return (0, 0);
+        }
+        if weight == 0 {
+            unmatched += 1;
         }
         score += weight;
     }
-    score
+    (score, -unmatched)
 }
 
 async fn invoice(db: &SqlitePool, q: &Request) -> anyhow::Result<LocalFact> {
-    let number = message_number(&q.text);
-    let (from, to) = q.range();
-    let letters = sqlx::query_as::<_, (String, String, String, String, String)>(
-        "
-        SELECT CAST(m.Номер AS TEXT),m.Канал,m.Направление,coalesce(c.Description,''),m.Текст
-        FROM InformationRegister_Сообщения m
-        LEFT JOIN Catalog_Контрагенты c ON c.Ref_Key=m.Контрагент_Key
-        WHERE (?1 IS NULL OR CAST(m.Номер AS TEXT)=?1)
-          AND (?2 IS NULL OR c.Ref_Key=?2) AND (c.Ref_Key IS NULL OR c.DeletionMark=0)
-          AND substr(m.Дата,1,10) BETWEEN ?3 AND ?4",
-    )
-    .bind(number)
-    .bind(&q.customer)
-    .bind(from)
-    .bind(to)
-    .fetch_all(db)
-    .await?;
-    let mut candidates = letters.into_iter().filter(|(_, channel, dir, _, body)| {
-        let s = norm(body);
-        norm(dir).starts_with("вх")
-            && has(&norm(channel), &["почт", "mail"])
-            && (number.is_some()
-                || (s.contains("счет")
-                    && has(
-                        &s,
-                        &["выстав", "подготов", "состав", "пришл", "нужен", "сформ"],
-                    )))
+    static QTY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b([0-9]+(?:[.,][0-9]+)?)\s*([а-я]+)\s*(?:$|[.;!\n])").unwrap()
     });
-    let Some((id, _, _, customer, body)) = candidates.next() else {
-        return Ok(LocalFact::clarify(
-            "Не найдено входящее письмо на выставление счёта. Уточните номер письма.",
-        ));
+    let number = message_number(&q.text);
+    let inline_body = number.is_none().then(|| {
+        q.text
+            .split_once('«')
+            .and_then(|(_, rest)| rest.rsplit_once('»').map(|(inside, _)| inside.to_owned()))
+            .filter(|inside| QTY.is_match(&inside.replace(['„', '“', '"'], "")))
+            .or_else(|| {
+                (q.customer.is_none()
+                    && q.text.contains(':')
+                    && QTY.is_match(&q.text.replace(['«', '»', '„', '“', '"'], "")))
+                .then(|| {
+                    q.text
+                        .split_once(':')
+                        .map_or_else(|| q.text.clone(), |(_, r)| r.to_owned())
+                })
+            })
+    });
+    let (id, customer, body, from_inline) = if let Some(Some(inline)) = inline_body {
+        (String::new(), String::new(), inline, true)
+    } else {
+        let (from, to) = q.range();
+        let letters = sqlx::query_as::<_, (String, String, String, String, String)>(
+            "
+            SELECT CAST(m.Номер AS TEXT),m.Канал,m.Направление,coalesce(c.Description,''),m.Текст
+            FROM InformationRegister_Сообщения m
+            LEFT JOIN Catalog_Контрагенты c ON c.Ref_Key=m.Контрагент_Key
+            WHERE (?1 IS NULL OR CAST(m.Номер AS TEXT)=?1)
+              AND (?2 IS NULL OR c.Ref_Key=?2) AND (c.Ref_Key IS NULL OR c.DeletionMark=0)
+              AND substr(m.Дата,1,10) BETWEEN ?3 AND ?4",
+        )
+        .bind(number)
+        .bind(&q.customer)
+        .bind(from)
+        .bind(to)
+        .fetch_all(db)
+        .await?;
+        let mut candidates = letters.into_iter().filter(|(_, channel, dir, _, body)| {
+            let s = norm(body);
+            norm(dir).starts_with("вх")
+                && has(&norm(channel), &["почт", "mail"])
+                && (number.is_some()
+                    || (s.contains("счет")
+                        && has(
+                            &s,
+                            &["выстав", "подготов", "состав", "пришл", "нужен", "сформ"],
+                        )))
+        });
+        let Some((id, _, _, customer, body)) = candidates.next() else {
+            return Ok(LocalFact::clarify(
+                "Не найдено входящее письмо на выставление счёта. Уточните номер письма.",
+            ));
+        };
+        if candidates.next().is_some() {
+            return Ok(LocalFact::clarify(
+                "Нашлось несколько писем. Уточните номер письма.",
+            ));
+        }
+        (id, customer, body, false)
     };
-    if candidates.next().is_some() {
-        return Ok(LocalFact::clarify(
-            "Нашлось несколько писем. Уточните номер письма.",
-        ));
-    }
     let products = sqlx::query_as::<_, (String, String, String)>(
         "SELECT Description,ЕдиницаИзмерения,CAST(ЦенаПродажи AS TEXT)
          FROM Catalog_Номенклатура WHERE DeletionMark=0 ORDER BY Description",
@@ -203,21 +231,28 @@ async fn invoice(db: &SqlitePool, q: &Request) -> anyhow::Result<LocalFact> {
     .await?;
     let mut fact = LocalFact::table(
         &["Номенклатура", "Количество", "Ед.", "Цена, ₽", "Сумма, ₽"],
-        &[
-            "InformationRegister_Сообщения",
-            "Catalog_Контрагенты",
-            "Catalog_Номенклатура",
-        ],
+        if from_inline {
+            &["Catalog_Номенклатура"]
+        } else {
+            &[
+                "InformationRegister_Сообщения",
+                "Catalog_Контрагенты",
+                "Catalog_Номенклатура",
+            ]
+        },
     );
-    static QTY: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\b([0-9]+(?:[.,][0-9]+)?)\s*([а-я]+)\s*(?:$|[.;!\n])").unwrap()
-    });
+    fact.disclosure.has_pii_scope = !from_inline;
     let mut total = Decimal::ZERO;
-    for line in norm(&body)
+    for raw_line in norm(&body)
         .split([';', '\n'])
         .filter(|s| !s.trim().is_empty())
     {
-        let Some(m) = QTY.captures(line) else {
+        let cleaned = raw_line.replace(['«', '»', '„', '“', '"'], "");
+        let line = cleaned
+            .split_once(':')
+            .filter(|(prefix, _)| !prefix.chars().any(|c| c.is_ascii_digit()))
+            .map_or(cleaned.as_str(), |(_, rest)| rest);
+        let Some(m) = QTY.captures_iter(line).last() else {
             fact.clarify = true;
             continue;
         };
@@ -231,8 +266,8 @@ async fn invoice(db: &SqlitePool, q: &Request) -> anyhow::Result<LocalFact> {
             .map(|p| (product_score(&p.0, &words), p))
             .collect();
         ranked.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
-        let best = ranked.first().map_or(0, |p| p.0);
-        if best < 4 || qty <= Decimal::ZERO {
+        let best = ranked.first().map_or((0, 0), |p| p.0);
+        if best.0 < 4 || qty <= Decimal::ZERO {
             fact.clarify = true;
             continue;
         }
@@ -262,15 +297,19 @@ async fn invoice(db: &SqlitePool, q: &Request) -> anyhow::Result<LocalFact> {
             ]);
         }
     }
-    fact.clarify |= fact.rows.is_empty() || customer.is_empty();
+    fact.clarify |= fact.rows.is_empty() || (!from_inline && customer.is_empty());
     let status = if fact.clarify {
         "Уточните покупателя, неоднозначные позиции или количество. Итог не рассчитан.".into()
     } else {
         format!("Итого: {total:.2} ₽.")
     };
-    fact.answer = format!(
-        "Проект счёта по письму №{id}. Покупатель: {customer}. {status} Ничего не отправлено."
-    );
+    fact.answer = if from_inline {
+        format!("Проект счёта по тексту письма. {status} Ничего не отправлено.")
+    } else {
+        format!(
+            "Проект счёта по письму №{id}. Покупатель: {customer}. {status} Ничего не отправлено."
+        )
+    };
     fact.warnings.push("Наименования сопоставлены по словам и номерам моделей. Проверьте позиции и единицы измерения.".into());
     Ok(fact)
 }
@@ -294,6 +333,8 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> anyhow::Result<
     let reference = message_number(text);
     let comments = text.contains("комментар");
     let payments = text.contains("назначени");
+    let incoming_only = has(text, &["входящ"]);
+    let outgoing_only = has(text, &["исходящ"]) && !incoming_only;
     let search_all =
         (specific || complaints) && !has(text, &["сообщен", "обращен", "письм", "звонк", "заметк"]);
     let mut fact = LocalFact::table(
@@ -311,6 +352,7 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> anyhow::Result<
             "Catalog_Контрагенты",
         ],
     );
+    fact.disclosure.has_pii_scope = true;
     if payments || search_all {
         fact.sources
             .push("Document_ПоступлениеДенежныхСредств".into());
@@ -363,6 +405,8 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> anyhow::Result<
         let label = topic(&normalized);
         let direction = norm(row.try_get("direction")?);
         if ((specific || complaints || sender) && direction.starts_with("исх"))
+            || (incoming_only && !direction.starts_with("вх"))
+            || (outgoing_only && !direction.starts_with("исх"))
             || (specific && label != target)
             || (complaints && !matches!(label, DELAY | QUALITY | COMPLAINT))
         {
@@ -409,6 +453,11 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> anyhow::Result<
         if let Some(first) = fact.rows.first() {
             fact.answer = format!("Чаще всего: {} — {}.", first[0], first[1]);
         }
+    } else if q.count {
+        let total = fact.rows.len();
+        fact.columns = vec!["Количество".into()];
+        fact.rows = vec![vec![total.to_string()]];
+        fact.answer = format!("Найдено сообщений: {total}.");
     }
     if fact.answer.is_empty() {
         fact.answer = format!("Найдено обращений: {}.", fact.rows.len());

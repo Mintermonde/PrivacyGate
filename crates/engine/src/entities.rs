@@ -59,16 +59,22 @@ fn inflected(base: &str, word: &str) -> bool {
         return true;
     }
     let (root, endings): (_, &[_]) = match base.chars().last() {
+        Some('а') if base.ends_with("ая") => {
+            (&base[..base.len() - 4], &["ая", "ой", "ою", "ую"])
+        }
         Some('а') => (
             base.trim_end_matches('а'),
             &["ы", "и", "е", "у", "ой", "ою"],
         ),
+        Some('я') if base.ends_with("яя") => {
+            (&base[..base.len() - 4], &["яя", "ей", "ею", "юю"])
+        }
         Some('я') => (base.trim_end_matches('я'), &["и", "е", "ю", "ей"]),
         Some('й') if base.ends_with("ий") || base.ends_with("ый") || base.ends_with("ой") => {
             (
                 &base[..base.len() - 4],
                 &[
-                    "ого", "его", "ому", "ему", "ом", "ем", "им", "ым", "я", "ю", "е",
+                    "ого", "его", "ому", "ему", "ом", "ем", "им", "ым", "я", "ю", "е", "и",
                 ],
             )
         }
@@ -163,25 +169,110 @@ fn phone(text: &str) -> String {
 }
 
 // Keep explicit name tokens (including initials), not words describing the report.
-fn person_words(text: &str) -> Vec<String> {
+fn is_skip_word(w: &str) -> bool {
     let skip = re!(r"(?x)^(?:
-        \d+|[iv]+|no|в|во|у|к|ко|о|об|от|на|по|с|со|за|до|и|из|для|а|или|ли|без|при|мне|нас|мы|нам|его|ее|их|он|она|ему|ей|г|
-        кто|что|кем|чей|как|где|когда|сколько|кого|кому|чем|какой|какая|какое|какие|каков|какова|каково|каковы|такой|такая|дай|выведи|покажи|найди|укажи|нужен|есть|сделай|составь|подготовь|собери|акт|фот|фонд|ндфл|фио|инн|снилс|email|mail|тел|руб|
+        \d+|[iv]+|no|в|во|у|к|ко|о|об|обо|от|на|по|с|со|за|до|и|из|для|а|или|ли|не|ни|же|бы|без|при|про|над|под|между|через|около|после|перед|кроме|мне|нас|мы|нам|его|ее|их|он|она|ему|ей|г|
+        кто|что|кем|чей|чье|чья|чьи|чьего|как|где|когда|сколько|кого|кому|чем|какой|какая|какое|какие|каких|какого|какому|каком|каким|какими|каков|какова|каково|каковы|такой|такая|такое|такие|
+        дай|выведи|покажи|найди|укажи|перечисл\w*|назов\w*|подскаж\w*|сообщ\w*|уточн\w*|рассчита\w*|подсчита\w*|посчита\w*|определ\w*|сформир\w*|провер\w*|отправл\w*|зовут|называ\w*|
+        нужен|нужна|нужно|нужны|есть|сделай|составь|подготовь|собери|акт|фот|фонд|ндфл|фио|инн|снилс|email|mail|тел|руб\w*|копе\w*|
         долг(?:а|у|ом|е|и|ам|ами|ах)?|должен|должна|должны|должно|
+        один|одна|одно|одной|одним|два|две|три|четыре|пять|шесть|семь|восемь|девять|десять|
+        весь|вся|все|всё|всю|всех|всем|всеми|этом|этой|этот|эта|эти|этих|этого|
         март(?:а|у|ом|е)?|ма[йяею]|год(?:а|у|ом|е|ы|ов|ам|ами|ах)?|рук(?:а|и|у|е|ой|ам|ами|ах)?|топ(?:а|у|ом|е|ы|ов)?|top|
         (?:январ|феврал|апрел|июн|июл|август|сентябр|октябр|ноябр|декабр|месяц|квартал|недел|дн|день|дат|рождени|сегодня|вчера|завтра|прошл|предыдущ|следующ|текущ|ближайш|последн|период|начал|конец|перв|втор|трет|четверт|
-        как[аоиу]|вс[еюя]|кажд|наш|нужн|спис[ко]|сравн|сумм|общ|итог|информац|сведени|данн|сводк|расскаж|пожалуйста|найт|тако|документ|связа|принадлеж|номер|имен|фамил|карточ|поздрав|
-        заработ|зарплат|зп|оклад|труд|сотрудни|работа|работни|менеджер|должност|получ|выплат|начисл|удерж|налог|
-        покупа|клиент|контрагент|компани|организац|юрлиц|юридич|физлиц|физич|частн|лиц|адрес|почт|электрон|контакт|телефон|мобильн|
-        заказ|истори|покупк|бы[лт]|сдела|оформ|количеств|число|крупн|максимал|наибольш|сам(?:ого|ому|ым|ых|ыми|ую|ой|ое|ая|ый|ые)?$|больш|дорог|чек|средн|реализац|выруч|оборот|прибыл|продаж|марж|нацен|валов|
-        обращени|сообщени|жалоб|переписк|комментар|должн|задолж|дебитор|платеж|платил|оплат|переплат|неоплач|сверк|взаиморасчет|напомин|напомн|проект|текст|письм|проведен|статус)\w*
+        как[аоиу]|кажд|наш|нужн|спис[ко]|сравн|сумм|общ|итог|информац|сведени|данн|сводк|расскаж|пожалуйста|найт|тако|документ|связа|привяз|принадлеж|номер|имен|фамил|карточ|поздрав|
+        строк|убыван|возрастан|порядк|точн|размер|денег|деньг|средств|полн|входящ|исходящ|прям|доставк|позиц|цен|товар|услуг|наименован|назван|отчет|справк|
+        остал(?:ось|ся|ась|ись)|остат(?:ок|ка|ки|ков|ку|ком|ках)|выда|погас|заплат|проси|поменя|измен|смен|
+        заработ|зарплат|зп|оклад|труд|сотрудни|работ|менеджер|должност|получ|выплат|начисл|удерж|налог|
+        покупа|клиент|контрагент|компани|организац|юрлиц|юридич|физлиц|физич|частн|адрес|почт|электрон|контакт|телефон|мобильн|
+        заказ|истори|покупк|бы[лт]|сдела|оформ|количеств|число|крупн|максимал|наибольш|минимал|сам(?:ого|ому|ым|ых|ыми|ую|ой|ое|ая|ый|ые)?$|больш|дорог|чек|средн|реализац|выруч|оборот|прибыл|продаж|марж|нацен|валов|
+        обращени|сообщени|жалоб|переписк|комментар|должн|задолж|дебитор|платеж|платил|оплат|переплат|аванс|неоплач|сверк|взаиморасчет|напомин|напомн|проект|текст|письм|проведен|статус)\w*|
+        лиц[оауе]?|лицом
     )$");
-    let text = re!(r"\b([а-вд-я])\.").replace_all(text, "иниц$1 ");
+    skip.is_match(w)
+}
+
+fn person_words(text: &str) -> Vec<String> {
+    let text = re!(r"\b(20\d\d)\s+г\.").replace_all(text, "$1");
+    let text = re!(r"\b([а-я])\.").replace_all(&text, "иниц$1 ");
     words(&text)
         .into_iter()
-        .filter(|w| !skip.is_match(w))
+        .filter(|w| !is_skip_word(w))
         .map(|w| w.strip_prefix("иниц").unwrap_or(&w).to_owned())
         .collect()
+}
+
+fn mid_sentence_capitalized_spans(raw: &str) -> Vec<Vec<String>> {
+    let raw_norm = raw
+        .nfkc()
+        .collect::<String>()
+        .replace('Ё', "Е")
+        .replace('ё', "е");
+    let mut spans: Vec<Vec<String>> = Vec::new();
+    let mut current: Vec<String> = Vec::new();
+    let mut sentence_start = true;
+    for chunk in raw_norm.split_inclusive(|c: char| !c.is_alphanumeric()) {
+        let word: String = chunk.chars().filter(|c| c.is_alphanumeric()).collect();
+        let delim: String = chunk.chars().filter(|c| !c.is_alphanumeric()).collect();
+        if !word.is_empty() {
+            let first_upper = word.chars().next().is_some_and(char::is_uppercase);
+            let all_upper = word.chars().count() > 1 && word.chars().all(char::is_uppercase);
+            let is_initial = word.chars().count() == 1 && first_upper && delim.starts_with('.');
+            let lower = normalized(&word);
+            if !sentence_start
+                && !all_upper
+                && (first_upper || is_initial)
+                && (is_initial || !is_skip_word(&lower))
+            {
+                current.push(words(&lower).into_iter().next().unwrap_or(lower));
+            } else if !current.is_empty() {
+                spans.push(std::mem::take(&mut current));
+            }
+            sentence_start = false;
+        }
+        let ends_sentence = delim
+            .trim_matches('.')
+            .chars()
+            .any(|c| matches!(c, '!' | '?' | '\n'))
+            || (delim.contains('.') && !(word.chars().count() == 1 && delim.starts_with('.')));
+        if ends_sentence {
+            if !current.is_empty() {
+                spans.push(std::mem::take(&mut current));
+            }
+            sentence_start = true;
+        }
+    }
+    if !current.is_empty() {
+        spans.push(current);
+    }
+    spans
+}
+
+fn explicit_entity_cue(text: &str) -> bool {
+    let toks: Vec<_> = words(text);
+    toks.windows(2).any(|w| {
+        (matches!(
+            w[0].as_str(),
+            "клиента"
+                | "клиенту"
+                | "контрагента"
+                | "контрагенту"
+                | "покупателя"
+                | "сотрудника"
+                | "сотруднику"
+                | "работника"
+                | "работнику"
+                | "телефон"
+                | "телефона"
+                | "почта"
+                | "почты"
+                | "фамилии"
+                | "зарплата"
+                | "оклад"
+        ) && !is_skip_word(&w[1]))
+            || (!is_skip_word(&w[0])
+                && matches!(w[1].as_str(), "сотрудника" | "клиента" | "контрагента"))
+    })
 }
 
 async fn people(db: &SqlitePool, q: &mut Request, text: &str) -> anyhow::Result<()> {
@@ -233,13 +324,25 @@ async fn people(db: &SqlitePool, q: &mut Request, text: &str) -> anyhow::Result<
         Option<String>,
         Option<String>,
     );
+    let cap_spans = mid_sentence_capitalized_spans(q.raw.expose_local());
+    let has_initial =
+        re!(r"\b[а-я]\.").is_match(&re!(r"\b(20\d\d)\s+г\.").replace_all(&rest, "$1"));
+    let entity_clue = !phones.is_empty()
+        || !emails.is_empty()
+        || !ids.is_empty()
+        || legal
+        || has_initial
+        || !cap_spans.is_empty()
+        || explicit_entity_cue(&rest);
     let rows = sqlx::query_as::<_, Row>(sql).fetch_all(db).await?;
-    let matches = rows
-        .into_iter()
+    let mut matches: Vec<String> = rows
+        .iter()
         .filter_map(|(key, desc, contact, tel, mail, tax, snils)| {
             let name_ok = (names.is_empty() && !legal)
-                || name_matches(&names, &desc)
-                || contact.is_some_and(|name| name_matches(&names, &name));
+                || name_matches(&names, desc)
+                || contact
+                    .as_deref()
+                    .is_some_and(|name| name_matches(&names, name));
             (name_ok
                 && phones
                     .iter()
@@ -247,18 +350,56 @@ async fn people(db: &SqlitePool, q: &mut Request, text: &str) -> anyhow::Result<
                 && emails
                     .iter()
                     .all(|e| mail.as_ref().is_some_and(|s| normalized(s.trim()) == *e))
-                && ids.iter().all(|id| {
-                    [&tax, &snils]
-                        .into_iter()
-                        .flatten()
-                        .any(|s| digits(s) == *id)
-                }))
-            .then_some(key)
-        });
+                && ids
+                    .iter()
+                    .all(|id| [tax, snils].into_iter().flatten().any(|s| digits(s) == *id)))
+            .then(|| key.clone())
+        })
+        .collect();
+    if matches.is_empty() && !names.is_empty() && !cap_spans.is_empty() {
+        for span in &cap_spans {
+            let span_matches: Vec<String> = rows
+                .iter()
+                .filter_map(|(key, desc, contact, tel, mail, tax, snils)| {
+                    let name_ok = name_matches(span, desc)
+                        || contact
+                            .as_deref()
+                            .is_some_and(|name| name_matches(span, name));
+                    (name_ok
+                        && phones
+                            .iter()
+                            .all(|p| tel.as_ref().is_some_and(|s| phone(s) == *p))
+                        && emails
+                            .iter()
+                            .all(|e| mail.as_ref().is_some_and(|s| normalized(s.trim()) == *e))
+                        && ids
+                            .iter()
+                            .all(|id| [tax, snils].into_iter().flatten().any(|s| digits(s) == *id)))
+                    .then(|| key.clone())
+                })
+                .collect();
+            if !span_matches.is_empty() {
+                matches = span_matches;
+                break;
+            }
+        }
+    }
+    if matches.is_empty() && !entity_clue {
+        return Ok(());
+    }
+    let none_found = matches.is_empty();
     if employee {
-        q.employee = pick(matches, true, "сотрудника", q);
+        q.employee = pick(matches.into_iter(), true, "сотрудника", q);
     } else {
-        q.customer = pick(matches, true, "контрагента", q);
+        q.customer = pick(matches.into_iter(), true, "контрагента", q);
+        if none_found
+            && phones.is_empty()
+            && emails.is_empty()
+            && ids.is_empty()
+            && !names.is_empty()
+        {
+            q.missing_entity = true;
+        }
     }
     Ok(())
 }
@@ -454,7 +595,12 @@ pub async fn resolve(db: &SqlitePool, q: &mut Request) -> anyhow::Result<()> {
             op,
             Orders | Largest | Debt | Reconciliation | Reminder | Payroll | Contacts | Birthdays
         )
-    }) || re!(r"\b(?:клиент[ау]?|контрагент[ау]?|покупател[ьяю])\b").is_match(&text)
+    }) || (q.ops.contains(&Messages)
+        && (!mid_sentence_capitalized_spans(q.raw.expose_local()).is_empty()
+            || explicit_entity_cue(&text)
+            || re!(r"@|\b(?:[78][\s().-]*)?(?:[0-9][\s().-]*){9}[0-9]\b").is_match(&text)))
+        || (!q.ops.contains(&Messages)
+            && re!(r"\b(?:клиент[ау]?|контрагент[ау]?|покупател[ьяю])\b").is_match(&text))
     {
         let text = if q.org.is_some() {
             tokens.join(" ")
@@ -504,7 +650,7 @@ mod tests {
     async fn ask(db: &SqlitePool, op: Operation, text: &str) -> Request {
         let mut q = Request {
             text: text.to_lowercase().replace('ё', "е"),
-            raw: Sensitive(text.to_string()),
+            raw: Sensitive::new(text.to_string()),
             ops: vec![op],
             categories: vec![],
             today: Default::default(),
@@ -519,6 +665,7 @@ mod tests {
             limit: None,
             count: false,
             clarify: None,
+            missing_entity: false,
         };
         resolve(db, &mut q).await.unwrap();
         q

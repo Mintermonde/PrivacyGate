@@ -33,6 +33,7 @@ struct App {
     dataset: PathBuf,
     schema: data::Schema,
     report: RwLock<Option<benchmark::Report>>,
+    scopes: tokio::sync::Mutex<Vec<engine::ScopeFingerprint>>,
 }
 type Shared = Arc<App>;
 type Api<T> = Result<Json<T>, StatusCode>;
@@ -270,6 +271,7 @@ async fn main() -> Result<()> {
         dataset,
         history: data::history_db().await?,
         report: RwLock::new(None),
+        scopes: tokio::sync::Mutex::new(Vec::new()),
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:8787").await?;
     let token = match env::var("PRIVACYGATE_TOKEN") {

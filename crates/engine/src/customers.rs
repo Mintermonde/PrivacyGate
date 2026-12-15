@@ -38,10 +38,21 @@ fn customer_kind(q: &Request) -> &'static str {
     }
 }
 
-fn count(fact: &mut LocalFact, label: &str, n: usize) {
+fn count(fact: &mut LocalFact, op: Operation, q: &Request, label: &str, n: usize) {
     fact.answer = format!("{label}: {n}.");
     fact.columns = vec![label.into()];
     fact.rows = vec![vec![n.to_string()]];
+    fact.disclosure = crate::DisclosureMeta {
+        is_aggregate: true,
+        min_group_size: n,
+        max_contributor_share: None,
+        has_narrow_filter: q.org.is_some()
+            || q.customer.is_some()
+            || q.employee.is_some()
+            || q.order.is_some(),
+        has_pii_scope: q.customer.is_some() || q.employee.is_some() || q.order.is_some(),
+        scope_key: Some(crate::ScopeFingerprint::new(op, q)),
+    };
 }
 
 fn add(sum: &mut Decimal, amount: Decimal) -> Result<()> {
@@ -77,8 +88,15 @@ async fn orders(db: &SqlitePool, q: &Request, largest: bool) -> Result<LocalFact
         &["Заказ", "Дата", "Контрагент", "Статус", "Сумма"],
         &[ORDERS, CUSTOMERS],
     );
+    fact.disclosure.has_pii_scope = true;
     if q.count && !largest {
-        count(&mut fact, "Проведено заказов", rows.len());
+        count(
+            &mut fact,
+            Operation::Orders,
+            q,
+            "Проведено заказов",
+            rows.len(),
+        );
         return Ok(fact);
     }
     if rows.is_empty() {
@@ -240,7 +258,9 @@ async fn ledger(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFact
         ORDER BY d.Date,d.payment,d.Number")
         .bind(to).bind(&q.org).bind(&q.customer).bind(&q.order).bind(customer_kind(q))
         .fetch_all(db).await?;
-    let act = matches!(op, Operation::Reconciliation | Operation::Orders);
+    let act = op == Operation::Orders
+        || (op == Operation::Reconciliation
+            && !contains(q, &["одной строкой", "только итог", "итог реализац"]));
     let mut fact = LocalFact::table(
         if act {
             &["Дата", "Документ", "Номер", "Заказ", "Сумма", "Сальдо"]
@@ -255,6 +275,7 @@ async fn ledger(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFact
         },
         &[SALES, RECEIPTS, CUSTOMERS, ORDERS],
     );
+    fact.disclosure.has_pii_scope = true;
     let mut balances = BTreeMap::<String, Balance>::new();
     for r in rows {
         let b = balances.entry(r.try_get("Ref_Key")?).or_default();
@@ -313,6 +334,8 @@ async fn ledger(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFact
     if !specific && q.count {
         count(
             &mut fact,
+            op,
+            q,
             if credit {
                 "С переплатой"
             } else {
@@ -331,17 +354,22 @@ async fn ledger(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFact
         return Ok(fact);
     }
     let phones = contains(q, &["телефон", "контакт", "позвон"]);
+    let credit_view = !act && credit && selected.iter().all(|b| b.net <= Decimal::ZERO);
     if !act {
+        if credit_view {
+            fact.columns[4] = "Переплата".into();
+        }
         if phones {
             fact.columns.push("Телефон".into());
         }
         for b in selected.iter().take(q.limit.unwrap_or(selected.len())) {
+            let amount = if credit_view { b.net.abs() } else { b.net };
             let mut row = vec![
                 b.name.clone(),
                 format!("{:.2}", b.opening),
                 format!("{:.2}", b.sales),
                 format!("{:.2}", b.paid),
-                format!("{:.2}", b.net),
+                format!("{:.2}", amount),
             ];
             if phones {
                 row.push(b.phone.clone());
@@ -463,6 +491,7 @@ async fn directory(db: &SqlitePool, q: &Request, birthdays: bool) -> Result<Loca
         },
         &[],
     );
+    fact.disclosure.has_pii_scope = true;
     if salary {
         fact.columns.push("Оклад".into());
     }
@@ -561,7 +590,17 @@ async fn directory(db: &SqlitePool, q: &Request, birthdays: bool) -> Result<Loca
     }
     if q.count {
         let n = fact.rows.len();
-        count(&mut fact, "Всего", n);
+        count(
+            &mut fact,
+            if birthdays {
+                Operation::Birthdays
+            } else {
+                Operation::Contacts
+            },
+            q,
+            "Всего",
+            n,
+        );
     } else {
         if let Some(n) = q.limit {
             fact.rows.truncate(n);
@@ -584,7 +623,22 @@ async fn duplicates(db: &SqlitePool, q: &Request) -> Result<LocalFact> {
     )
     .fetch_all(db)
     .await?;
-    let mut fact = LocalFact::table(&["Карточка 1", "Карточка 2", "Совпадение"], &[CUSTOMERS]);
+    let by_card = contains(
+        q,
+        &[
+            "по строке на карточ",
+            "на каждую карточ",
+            "список карточек",
+            "название и телефон",
+        ],
+    );
+    let phone_only = contains(q, &["совпадающему телефон", "одинаковому телефон"]);
+    let mut fact = if by_card {
+        LocalFact::table(&["Контрагент", "Телефон", "Совпадение"], &[CUSTOMERS])
+    } else {
+        LocalFact::table(&["Карточка 1", "Карточка 2", "Совпадение"], &[CUSTOMERS])
+    };
+    fact.disclosure.has_pii_scope = true;
     let mut index = BTreeMap::<_, Vec<usize>>::new();
     let mut pairs = BTreeMap::<_, Vec<_>>::new();
     for (i, r) in rows.iter().enumerate() {
@@ -596,14 +650,17 @@ async fn duplicates(db: &SqlitePool, q: &Request) -> Result<LocalFact> {
         if phone.len() == 11 && phone.starts_with(['7', '8']) {
             phone.remove(0);
         }
-        for (field, key) in [
-            ("телефон", phone),
-            (
-                "почта",
-                r.try_get::<&str, _>("email")?.trim().to_lowercase(),
-            ),
-            ("ИНН", r.try_get::<&str, _>("tax_id")?.trim().to_owned()),
-        ] {
+        let email = if phone_only {
+            String::new()
+        } else {
+            r.try_get::<&str, _>("email")?.trim().to_lowercase()
+        };
+        let tax_id = if phone_only {
+            String::new()
+        } else {
+            r.try_get::<&str, _>("tax_id")?.trim().to_owned()
+        };
+        for (field, key) in [("телефон", phone), ("почта", email), ("ИНН", tax_id)] {
             if key.is_empty() {
                 continue;
             }
@@ -614,23 +671,54 @@ async fn duplicates(db: &SqlitePool, q: &Request) -> Result<LocalFact> {
             previous.push(i);
         }
     }
-    for ((a, b), reasons) in pairs {
-        if let Some(key) = &q.customer
-            && rows[a].try_get::<&str, _>("Ref_Key")? != key
-            && rows[b].try_get::<&str, _>("Ref_Key")? != key
-        {
-            continue;
+    if by_card {
+        let mut cards = BTreeMap::<usize, Vec<&'static str>>::new();
+        for ((a, b), reasons) in pairs {
+            if let Some(key) = &q.customer
+                && rows[a].try_get::<&str, _>("Ref_Key")? != key
+                && rows[b].try_get::<&str, _>("Ref_Key")? != key
+            {
+                continue;
+            }
+            for idx in [a, b] {
+                let entry = cards.entry(idx).or_default();
+                for &reason in &reasons {
+                    if !entry.contains(&reason) {
+                        entry.push(reason);
+                    }
+                }
+            }
         }
-        fact.rows.push(vec![
-            rows[a].try_get("Description")?,
-            rows[b].try_get("Description")?,
-            reasons.join(", "),
-        ]);
+        for (idx, reasons) in cards {
+            fact.rows.push(vec![
+                rows[idx].try_get("Description")?,
+                rows[idx].try_get("phone")?,
+                reasons.join(", "),
+            ]);
+        }
+        fact.answer = format!(
+            "Возможные дубли: {} карточек. Проверьте вручную перед объединением.",
+            fact.rows.len()
+        );
+    } else {
+        for ((a, b), reasons) in pairs {
+            if let Some(key) = &q.customer
+                && rows[a].try_get::<&str, _>("Ref_Key")? != key
+                && rows[b].try_get::<&str, _>("Ref_Key")? != key
+            {
+                continue;
+            }
+            fact.rows.push(vec![
+                rows[a].try_get("Description")?,
+                rows[b].try_get("Description")?,
+                reasons.join(", "),
+            ]);
+        }
+        fact.answer = format!(
+            "Возможные дубли: {} пар. Проверьте вручную перед объединением.",
+            fact.rows.len()
+        );
     }
-    fact.answer = format!(
-        "Возможные дубли: {} пар. Проверьте вручную перед объединением.",
-        fact.rows.len()
-    );
     if let Some(n) = q.limit {
         fact.rows.truncate(n);
     }
@@ -645,7 +733,7 @@ mod tests {
     fn request(text: &str) -> Request {
         Request {
             text: text.into(),
-            raw: Sensitive(text.into()),
+            raw: Sensitive::new(text.into()),
             ops: vec![],
             categories: vec![],
             today: "2030-12-30".parse().unwrap(),
@@ -660,6 +748,7 @@ mod tests {
             limit: None,
             count: false,
             clarify: None,
+            missing_entity: false,
         }
     }
 

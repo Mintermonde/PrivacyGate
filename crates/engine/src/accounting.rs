@@ -1,5 +1,6 @@
 use crate::{LocalFact, Operation, Operation::*, Request};
 use anyhow::Result;
+use chrono::{Datelike, NaiveDate};
 use rust_decimal::{Decimal, RoundingStrategy};
 use sqlx::{Row, SqlitePool, sqlite::SqliteRow};
 use std::collections::{BTreeMap, HashSet};
@@ -82,6 +83,7 @@ struct Totals {
     cost: Decimal,
     quantity: Decimal,
     documents: HashSet<String>,
+    parties: BTreeMap<String, Decimal>,
 }
 
 fn has(q: &Request, terms: &[&str]) -> bool {
@@ -110,7 +112,8 @@ fn bucket(q: &Request, op: Operation) -> &'static str {
         "substr(r.Date,1,4)||'-Q'||((CAST(substr(r.Date,6,2) AS INTEGER)+2)/3)"
     } else if has(q, &["по годам", "ежегод"]) {
         "substr(r.Date,1,4)"
-    } else if has(q, &["по месяц", "помесяч", "ежемесяч"]) || (op == Trend && q.periods.len() <= 1)
+    } else if has(q, &["по месяц", "помесяч", "ежемесяч", "на месяц"])
+        || (op == Trend && q.periods.len() <= 1)
     {
         "substr(r.Date,1,7)"
     } else {
@@ -121,6 +124,15 @@ fn bucket(q: &Request, op: Operation) -> &'static str {
 fn period_label(q: &Request, from: &str, to: &str) -> String {
     if q.periods.is_empty() {
         "Всё время".into()
+    } else if let (Ok(a), Ok(b)) = (
+        NaiveDate::parse_from_str(from, "%Y-%m-%d"),
+        NaiveDate::parse_from_str(to, "%Y-%m-%d"),
+    ) && a.day() == 1
+        && a.year() == b.year()
+        && a.month() == b.month()
+        && b.succ_opt().is_some_and(|next| next.month() != a.month())
+    {
+        format!("{:04}-{:02}", a.year(), a.month())
     } else {
         format!("{from} — {to}")
     }
@@ -169,8 +181,16 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFac
     };
     let by_qty = has(
         q,
-        &["количеств", "штук", "единиц", "ходов", "популярн", "чаще"],
-    );
+        &[
+            "по количеств",
+            "по штук",
+            "по единиц",
+            "ходов",
+            "популярн",
+            "чаще",
+        ],
+    ) || (has(q, &["количеств", "штук", "единиц"])
+        && !has(q, &["по сумм", "по выруч", "по стоимост"]));
     let (dimension, key, name, catalog) = if by_org(q) {
         (
             "Организация",
@@ -267,11 +287,12 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFac
         joins.push_str(&format!(" LEFT JOIN {catalog} d ON d.Ref_Key={key}"));
         predicates.push_str(&active(db, catalog, "d").await?);
     }
-    let sql = format!("SELECT CAST(r.Ref_Key AS TEXT) doc, {bucket} period,
+    let sql = format!("SELECT CAST(r.Ref_Key AS TEXT) doc, CAST(r.Контрагент_Key AS TEXT) party, {bucket} period,
         CAST({key} AS TEXT) id, COALESCE(CAST({name} AS TEXT),'Не указан') label, {fields}
         FROM {REALIZATIONS} r {joins} WHERE substr(r.Date,1,10) BETWEEN ?1 AND ?2
         AND (?3 IS NULL OR r.Организация_Key=?3) AND (?4 IS NULL OR r.Контрагент_Key=?4) {predicates}");
     let mut previous = BTreeMap::new();
+    let mut group_parties = Vec::new();
     for (from, to) in periods(q) {
         let mut query = sqlx::query(&sql)
             .bind(from)
@@ -295,7 +316,10 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFac
                 row.try_get("id")?,
             );
             let total = totals.entry(key).or_default();
-            total.amount += number(&row, "amount")?;
+            let row_amount = number(&row, "amount")?;
+            total.amount += row_amount;
+            let party: String = row.try_get("party")?;
+            *total.parties.entry(party).or_default() += row_amount.abs();
             if op == Average {
                 total.documents.insert(row.try_get("doc")?);
             }
@@ -337,6 +361,7 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFac
                     _ => "—".into(),
                 });
             }
+            group_parties.push(total.parties);
             ranked.push((
                 if op == Sales && by_qty {
                     Some(total.quantity)
@@ -354,6 +379,18 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFac
         }
         fact.rows.extend(ranked.into_iter().map(|(_, cells)| cells));
     }
+    let has_pii_scope = q.customer.is_some()
+        || q.employee.is_some()
+        || q.order.is_some()
+        || matches!(dimension, "Контрагент" | "Менеджер");
+    let has_narrow_filter = q.org.is_some()
+        || q.customer.is_some()
+        || q.employee.is_some()
+        || q.order.is_some()
+        || q.product.is_some()
+        || q.periods.iter().any(|(a, b)| a == b);
+    fact.disclosure =
+        crate::aggregate_disclosure(op, q, &group_parties, has_pii_scope, has_narrow_filter);
     summary(&mut fact, definition);
     Ok(fact)
 }
@@ -405,15 +442,17 @@ async fn payroll(db: &SqlitePool, q: &Request) -> Result<LocalFact> {
         fact.columns.push(format!("Изменение ({})", titles[metric]));
     }
     let sql = format!(
-        "SELECT {bucket} period, {group}, CAST(r.Начислено AS TEXT) gross,
+        "SELECT {bucket} period, {group}, CAST(r.Сотрудник_Key AS TEXT) party, CAST(r.Начислено AS TEXT) gross,
         CAST(r.НДФЛ AS TEXT) tax, CAST(r.КВыплате AS TEXT) net FROM {PAYROLL} r {join}
         WHERE substr(r.Период,1,10) BETWEEN ?1 AND ?2 AND (?3 IS NULL OR r.Организация_Key=?3)
         AND (?4 IS NULL OR r.Сотрудник_Key=?4) {}",
         active(db, PAYROLL, "r").await?
     );
     let mut previous = BTreeMap::new();
+    let mut group_parties = Vec::new();
     for (from, to) in periods(q) {
-        let mut totals = BTreeMap::<(String, String, String), [Decimal; 3]>::new();
+        let mut totals =
+            BTreeMap::<(String, String, String), ([Decimal; 3], BTreeMap<String, Decimal>)>::new();
         let rows = sqlx::query(&sql)
             .bind(from)
             .bind(to)
@@ -427,13 +466,16 @@ async fn payroll(db: &SqlitePool, q: &Request) -> Result<LocalFact> {
                 row.try_get("label")?,
                 row.try_get("id")?,
             );
-            let total = totals.entry(key).or_default();
-            for (dest, field) in total.iter_mut().zip(["gross", "tax", "net"]) {
-                *dest += number(&row, field)?;
-            }
+            let (total, parties) = totals.entry(key).or_default();
+            let row_gross = number(&row, "gross")?;
+            total[0] += row_gross;
+            total[1] += number(&row, "tax")?;
+            total[2] += number(&row, "net")?;
+            let party: String = row.try_get("party")?;
+            *parties.entry(party).or_default() += row_gross.abs();
         }
         let mut ranked = Vec::new();
-        for ((period, label, id), total) in totals {
+        for ((period, label, id), (total, parties)) in totals {
             let mut cells = vec![if period.is_empty() {
                 period_label(q, from, to)
             } else {
@@ -451,6 +493,7 @@ async fn payroll(db: &SqlitePool, q: &Request) -> Result<LocalFact> {
                         .map_or_else(|| "—".into(), |before| change(before, value)),
                 );
             }
+            group_parties.push(parties);
             ranked.push((value, cells));
         }
         ranked.sort_by(|a, b| a.1[0].cmp(&b.1[0]).then(b.0.cmp(&a.0)));
@@ -459,6 +502,13 @@ async fn payroll(db: &SqlitePool, q: &Request) -> Result<LocalFact> {
         }
         fact.rows.extend(ranked.into_iter().map(|(_, cells)| cells));
     }
+    fact.disclosure = crate::aggregate_disclosure(
+        Payroll,
+        q,
+        &group_parties,
+        q.employee.is_some() || by_employee,
+        q.org.is_some() || q.employee.is_some(),
+    );
     summary(
         &mut fact,
         "Фактические начисления по периоду начисления. ФОТ — сумма начисленного до НДФЛ.",
@@ -578,6 +628,21 @@ async fn inventory(db: &SqlitePool, q: &Request, shortage: bool) -> Result<Local
         }
         fact.rows.extend(rows.into_iter().map(|(_, cells)| cells));
     }
+    fact.disclosure = crate::DisclosureMeta {
+        is_aggregate: true,
+        min_group_size: fact.rows.len(),
+        max_contributor_share: None,
+        has_narrow_filter: q.warehouse.is_some()
+            || q.product.is_some()
+            || q.org.is_some()
+            || q.customer.is_some()
+            || q.order.is_some(),
+        has_pii_scope: q.customer.is_some() || q.order.is_some(),
+        scope_key: Some(crate::ScopeFingerprint::new(
+            if shortage { Shortage } else { Stock },
+            q,
+        )),
+    };
     summary(&mut fact, &definition);
     Ok(fact)
 }
@@ -589,7 +654,7 @@ mod tests {
     fn request(text: &str) -> Request {
         Request {
             text: text.into(),
-            raw: crate::Sensitive(text.into()),
+            raw: crate::Sensitive::new(text.into()),
             ops: vec![],
             categories: vec![],
             today: "2025-02-01".parse().unwrap(),
@@ -604,6 +669,7 @@ mod tests {
             limit: None,
             count: false,
             clarify: None,
+            missing_entity: false,
         }
     }
 

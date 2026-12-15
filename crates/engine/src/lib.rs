@@ -1,20 +1,31 @@
 #![forbid(unsafe_code)]
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
+use std::fmt;
 mod dates;
 mod intake;
 pub use intake::{parse, prohibited};
 mod accounting;
 mod customers;
 mod entities;
+mod privacy;
 mod text;
 pub use entities::resolve;
+pub use privacy::{
+    ApprovedAggregate, DisclosureGuard, DisclosureMeta, DisclosureRisk, RawCorporateData,
+    RawUserQuery, RequestScopedRef, SafeIntent, ScopeFingerprint, Sensitive, aggregate_disclosure,
+};
 use sqlx::SqlitePool;
 
-pub async fn execute(db: &SqlitePool, q: &Request, op: Operation) -> anyhow::Result<LocalFact> {
+pub async fn execute(
+    db: &SqlitePool,
+    q: &Request,
+    intent: &SafeIntent,
+    op: Operation,
+) -> anyhow::Result<LocalFact> {
     use Operation::*;
     anyhow::ensure!(
-        q.ops.contains(&op) && q.clarify.is_none(),
+        intent.ops().contains(&op) && q.ops.contains(&op) && q.clarify.is_none(),
         "unapproved operation"
     );
     match op {
@@ -51,9 +62,6 @@ pub enum Operation {
     Invoice,
 }
 
-pub struct Sensitive<T>(pub T);
-pub type RawUserQuery = Sensitive<String>;
-
 pub struct Request {
     pub text: String, // normalized lowercase
     pub raw: RawUserQuery,
@@ -71,6 +79,7 @@ pub struct Request {
     pub limit: Option<usize>,
     pub count: bool,
     pub clarify: Option<String>,
+    pub missing_entity: bool,
 }
 
 #[derive(Default)]
@@ -81,6 +90,19 @@ pub struct LocalFact {
     pub sources: Vec<String>,
     pub warnings: Vec<String>,
     pub clarify: bool,
+    pub disclosure: DisclosureMeta,
+}
+
+impl fmt::Debug for LocalFact {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LocalFact")
+            .field("columns", &self.columns)
+            .field("row_count", &self.rows.len())
+            .field("sources", &self.sources)
+            .field("clarify", &self.clarify)
+            .field("disclosure", &self.disclosure)
+            .finish()
+    }
 }
 
 impl LocalFact {
