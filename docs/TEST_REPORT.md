@@ -1,6 +1,6 @@
-# Отчёт о проверках (Iteration 03)
+# Отчёт о проверках (Iteration 04)
 
-Дата проверки: 2026-12-15. Ветка: `iteration-03` (на базе `main` `c4f46f5`).
+Дата проверки: 2026-12-15. Ветка: `iteration-04` (на базе `main` `912e094`).
 
 ## 1. Сборка и статический анализ
 
@@ -14,24 +14,20 @@
 
 | Набор | Команда | Результат | Детали |
 |---|---|---|---|
-| Crate `engine` | `cargo test --workspace` (`engine`) | 23 / 23 PASS | Включая `privacy::tests::*` и новые проверки в `intake::tests::separate_tasks_from_mentions` |
-| Crate `gateway` | `cargo test --workspace` (`gateway`) | 12 / 12 PASS | Все тесты шлюза, firewall и журнала проходят |
+| Crate `engine` | `cargo test --workspace` (`engine`) | 23 / 23 PASS | Бизнес-логика, Entity Resolver, `DisclosureGuard`, `Sensitive<T>` |
+| Crate `gateway` | `cargo test --workspace` (`gateway`) | 13 / 13 PASS | Включая `registry_and_ssrf_url_validation`, `ValidatedPayload`, `proptest`, `wiremock` |
 | Crate `privacygate` | `cargo test --workspace` (`privacygate`) | 4 / 4 PASS | `pipeline`, `benchmark`, `private_routes_require_auth_and_loopback_host` |
 | Frontend Vitest | `npm --prefix frontend test` | 2 / 2 PASS | `tests/App.test.tsx` |
 | Frontend Playwright E2E | `npm --prefix frontend run test:e2e` | 4 / 4 PASS | `tests/ui.spec.ts` (2 desktop + 2 mobile) |
 
 ## 3. Независимая приёмка Argus (`scripts/argus.mjs`)
 
-- **Оракул (`node --no-warnings scripts/argus.mjs --oracle`):** PASS (`open=6`, `independent=67`).
-- **Сквозной прогон API (`node --no-warnings scripts/argus.mjs --api`, `CLOUD_PROVIDER=mock`):**
-  - Открытые эталоны: **6 / 6 PASS** (`open-01`, `open-03`, `open-13`, `open-18`, `open-22`, `open-25`).
-  - Дополнительные вопросы: **67 / 67 PASS** (`passed: 73`, `failed: 0`, `partial: 0`, `unsupported: 0`, `blocked: 0`, `errors: 0`, `elapsed_ms: 2238`).
-  - Исправленные причины 3 прежних провалов:
-    1. `open-13` (`fields`): в `crates/engine/src/customers.rs::customer_kind` добавлено распознавание формулировок организаций-покупателей (`фирм`, `организац` + `покупател`/`клиент`, а также `заказ/от/у/среди организац` при `q.org.is_none()`), чтобы `Ю%` не смешивался с физлицами и ИП.
-    2. `debt-top` (`cardinality`): в `crates/engine/src/intake.rs::parse_limit` добавлен разбор числительных словами (`один`–`десять`) перед ранжирующими словами (`крупнейших`, `должников` и т.п.).
-    3. `order-debt` (`cardinality`): в `crates/engine/src/intake.rs::intent` запросы об остатке оплаты (`осталось оплатить`, `к оплате`, `остаток долга/задолженности`) направляются в `Debt` вместо `Stock`.
+| Режим | Результат | Открытые | Независимые | Время |
+|---|---|---|---|---|
+| `--oracle` | PASS | 6 / 6 | 67 / 67 | — |
+| `--api` (`CLOUD_PROVIDER=mock`) | **73 / 73 PASS** | 6 / 6 | 67 / 67 | 3154 мс |
+| `--api` (`CLOUD_PROVIDER=ollama`, `qwen3:8b`, `127.0.0.1:11434`) | **73 / 73 PASS** | 6 / 6 | 67 / 67 | 582960 мс |
 
-## 4. Аудит безопасности
-
-- `git diff` проверен: изменения затрагивают только `crates/engine/src/customers.rs`, `crates/engine/src/intake.rs` и документацию, секреты и данные заказчика отсутствуют.
-- Интеграция с реальным облачным API (`CLOUD_PROVIDER=openai`) не запускалась (ключ не предоставлен).
+- **Проверка Ollama на синтетике до прогона:** структурированный JSON Schema (`reasoning_effort: "none"`, 3096 мс, `prompt_tokens: 45, completion_tokens: 18`) и tool calling (646 мс, `finish_reason: "tool_calls"`) — PASS.
+- **Проверка `.private/audit.jsonl` после прогона Ollama:** 102 записи, все на `http://127.0.0.1:11434/v1/chat/completions`, кириллица (`hasCyrillic=false`), `@` (`hasAt=false`) и последовательности 4+ цифр в сообщениях (`has4Digits=false`) отсутствуют.
+- **Платные облачные провайдеры** (`OpenAI`, `OpenRouter`, `Vibecode.moe`, российские агрегаторы) проверены контрактными и SSRF-тестами; живые платные запросы без ключа не выполнялись.

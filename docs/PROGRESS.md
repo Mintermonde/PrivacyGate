@@ -13,4 +13,10 @@
    - Выполнены проверки Rust (`fmt`, `clippy`, `test`), frontend (`vitest`, `tsc`/`vite build`, `playwright`), секретов/ПДн и сквозного прогона `argus.mjs --api` с `MockProvider`.
    - Безопасные файлы зафиксированы в Git и отправлены в ветку `iteration-01`.
 5. **Iteration 02 (слито в `main`):** устранены ошибки `fmt`, `clippy`, падавшие unit-тесты, добавлен модуль `privacy` в `engine`, точность Argus доведена до `70/73`.
-6. **Iteration 03 (выполнено):** воспроизведены и устранены 3 оставшиеся ошибки Argus (`open-13`, `debt-top`, `order-debt`) в `crates/engine/src/customers.rs` и `crates/engine/src/intake.rs`. Достигнуто `73/73` (`open=6/6`, `independent=67/67`), `39/39` Rust unit-тестов, `fmt`/`clippy`/`frontend` (build, Vitest 2/2, Playwright 4/4) — PASS.
+6. **Iteration 03 (слито в `main`):** воспроизведены и устранены 3 оставшиеся ошибки Argus (`open-13`, `debt-top`, `order-debt`), достигнуто `73/73` в режиме `MockProvider`.
+7. **Iteration 04 (выполнено):**
+   - Реализован `Provider Registry` (`crates/gateway/src/registry.rs`) для 15 провайдеров (P0: `mock`, `ollama`, `openai`, `openrouter`, `vibecode`; P1: `proxyapi`, `aitunnel`, `polza`, `routerai`, `gptunnel`, `genapi`, `vsegpt`, `llmlink`, `neurongate`; P2: `custom`) и единый адаптер `OpenAiCompatible` с SSRF/DNS-rebinding защитой.
+   - Обновлены `crates/gateway/src/privacy.rs` (`reasoning_effort: "none"`, `json_schema`/`json_object`, безопасные структурные флаги `ctx:`), `src/pipeline.rs` (`LlmMetrics`, участие LLM в `Plan` и `Compose` без скрытого fallback на `MockProvider`) и `src/main.rs` (`/api/providers*` без пересборки).
+   - Добавлен UI-раздел «LLM-провайдеры» (`frontend/src/Providers.tsx`) и отображение модели, задержки, токенов и сетевых вызовов.
+   - Проверены: Rust `40/40`, `fmt`/`clippy` PASS, `frontend` build/Vitest/Playwright PASS, `Argus` `73/73` на `MockProvider` и `73/73` на локальной `Ollama (qwen3:8b)` с аудитом `.private/audit.jsonl` (0 утечек).
+   - Обновлены `README.md`, `.env.example`, `docs/GATEWAY.md`, `docs/PRIVACY_EXPLANATION.md`, `docs/REQUIREMENTS_MATRIX.md`, `docs/TEST_REPORT.md`, `docs/PROGRESS.md`.

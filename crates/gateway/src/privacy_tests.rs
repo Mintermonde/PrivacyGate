@@ -2,12 +2,22 @@ use super::*;
 use engine::Operation::{Debt, Revenue};
 use proptest::prelude::*;
 
+fn default_opts() -> PayloadOptions<'static> {
+    PayloadOptions {
+        model: "gpt-4.1-mini",
+        reasoning_control: ReasoningControl::None,
+        use_json_schema: true,
+        temperature_zero: false,
+        context_flags: "",
+    }
+}
+
 fn validate(text: String) -> bool {
-    ValidatedPayload::check(text, Model::Mini, Phase::Plan, &[Revenue, Debt]).is_ok()
+    ValidatedPayload::check(text, default_opts(), Phase::Plan, &[Revenue, Debt]).is_ok()
 }
 
 fn plan() -> String {
-    encode(Model::Mini, Phase::Plan, &[Revenue, Debt])
+    encode(default_opts(), Phase::Plan, &[Revenue, Debt])
 }
 
 #[test]

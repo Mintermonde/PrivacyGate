@@ -1,7 +1,7 @@
 import { useRef, useState } from "react"
 import { QueryClient, QueryClientProvider, useIsFetching, useQuery, useQueryClient } from "@tanstack/react-query"
 import {
-  ArrowRight, CalendarDays, ClipboardList, Database, Eye, EyeOff, FlaskConical, KeyRound,
+  ArrowRight, CalendarDays, ClipboardList, Cpu, Database, Eye, EyeOff, FlaskConical, KeyRound,
   LockKeyhole, LogOut, Menu, PanelsTopLeft, RefreshCw, ScanLine, Server, X,
 } from "lucide-react"
 import { Api, createApi, useApi, type Health } from "./api"
@@ -9,6 +9,7 @@ import { Button, date, Failure, Loading } from "./components/ui"
 import { Workspace } from "./Workspace"
 import { AuditLog, Inspector } from "./Security"
 import { Benchmark, Sources } from "./Reports"
+import { Providers } from "./Providers"
 
 const pages = {
   work: ["Рабочая область", PanelsTopLeft, "Задайте вопрос о данных на естественном языке."],
@@ -16,6 +17,7 @@ const pages = {
   audit: ["Журнал аудита", ClipboardList, "Исходящие запросы, их содержимое и статус отправки."],
   sources: ["Источники данных", Database, "Подключение, проверка схемы и содержимое базы."],
   benchmark: ["Тестирование", FlaskConical, "Проверка качества ответов и безопасности трафика."],
+  providers: ["LLM-провайдеры", Cpu, "Выбор модели, агрегатора и проверка подключения без данных БД."],
 } as const
 type Page = keyof typeof pages
 
@@ -130,11 +132,14 @@ function Shell({ health, logout }: { health: Health; logout: () => void }) {
     </nav>
     <div className="mt-auto">
       <div className="mb-4 border-b border-white/10 px-3 pb-6">
-        <p className="row font-semibold"><Server size={17} />{health.provider}</p>
+        <p className="row font-semibold"><Server size={17} />{health.provider}{health.model ? ` · ${health.model}` : ""}</p>
         <p className="row mt-2 text-xs text-slate-300">
           <span className={`size-2 rounded-full ${health.connected ? "bg-mint" : "bg-amber-400"}`} />
           {health.connected ? "База подключена" : "Нет связи с базой"}
         </p>
+        {typeof health.attempts === "number" && (
+          <p className="mt-1 text-xs text-slate-400">Сетевых вызовов: {health.attempts}</p>
+        )}
       </div>
       <button onClick={logout}><LogOut size={18} />Выйти</button>
     </div>
@@ -162,6 +167,7 @@ function Shell({ health, logout }: { health: Health; logout: () => void }) {
       {page === "audit" && <AuditLog key={id} request={id} inspect={inspect} />}
       {page === "sources" && <Sources selected={source} />}
       {page === "benchmark" && <Benchmark />}
+      {page === "providers" && <Providers />}
     </main>
   </div>
 }

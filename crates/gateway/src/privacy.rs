@@ -1,4 +1,5 @@
-use anyhow::{Result, bail, ensure};
+use crate::registry::ReasoningControl;
+use anyhow::{Result, ensure};
 use engine::Operation;
 use std::fmt::Write;
 
@@ -9,29 +10,30 @@ pub(super) enum Phase {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Model {
-    Mini,
-    Full,
-    OmniMini,
+pub(super) struct PayloadOptions<'a> {
+    pub model: &'a str,
+    pub reasoning_control: ReasoningControl,
+    pub use_json_schema: bool,
+    pub temperature_zero: bool,
+    pub context_flags: &'a str,
 }
 
-impl Model {
-    pub fn parse(name: &str) -> Result<Self> {
-        match name {
-            "gpt-4.1-mini" => Ok(Self::Mini),
-            "gpt-4.1" => Ok(Self::Full),
-            "gpt-4o-mini" => Ok(Self::OmniMini),
-            _ => bail!("model not allowed"),
-        }
-    }
+pub(super) fn valid_model_id(name: &str) -> bool {
+    (1..=128).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-'))
+}
 
-    fn name(self) -> &'static str {
-        match self {
-            Self::Mini => "gpt-4.1-mini",
-            Self::Full => "gpt-4.1",
-            Self::OmniMini => "gpt-4o-mini",
-        }
-    }
+pub(super) fn valid_context_flags(flags: &str) -> bool {
+    flags.len() <= 128
+        && flags
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || matches!(b, b'=' | b';' | b'_' | b'0'..=b'9'))
+        && !flags
+            .as_bytes()
+            .windows(4)
+            .any(|s| s.iter().all(u8::is_ascii_digit))
 }
 
 // No serialization of engine objects, not even their Debug or serde names.
@@ -62,10 +64,13 @@ fn tool(op: Operation) -> &'static str {
 }
 
 const START: &str = r#"{"model":""#;
-const SYSTEM: &str =
-    r#"","store":false,"max_completion_tokens":960,"messages":[{"role":"system","content":""#;
+const STORE_FALSE: &str = r#"","store":false"#;
+const TEMP_ZERO: &str = r#","temperature":0"#;
+const REASONING_NONE: &str = r#","reasoning_effort":"none""#;
+const MAX_TOKENS: &str = r#","max_completion_tokens":960,"messages":[{"role":"system","content":""#;
 const USER: &str = r#""},{"role":"user","content":""#;
-const FORMAT: &str = r#""}],"response_format":{"type":"json_schema","json_schema":{"name":"result","strict":true,"schema":"#;
+const FORMAT_SCHEMA: &str = r#""}],"response_format":{"type":"json_schema","json_schema":{"name":"result","strict":true,"schema":"#;
+const FORMAT_JSON_OBJECT: &str = r#""}],"response_format":{"type":"json_object"}}"#;
 
 impl Phase {
     fn instructions(self) -> &'static str {
@@ -93,48 +98,111 @@ impl Phase {
 
 pub(super) struct ValidatedPayload(String);
 
-fn encode(model: Model, phase: Phase, ops: &[Operation]) -> String {
-    let mut body = [START, model.name(), SYSTEM, phase.instructions(), USER].concat();
+fn encode(opts: PayloadOptions<'_>, phase: Phase, ops: &[Operation]) -> String {
+    let mut body = String::with_capacity(512);
+    body.push_str(START);
+    body.push_str(opts.model);
+    body.push_str(STORE_FALSE);
+    if opts.temperature_zero {
+        body.push_str(TEMP_ZERO);
+    }
+    if opts.reasoning_control == ReasoningControl::ReasoningEffortNone {
+        body.push_str(REASONING_NONE);
+    }
+    body.push_str(MAX_TOKENS);
+    body.push_str(phase.instructions());
+    body.push_str(USER);
+    if !opts.context_flags.is_empty() {
+        body.push_str("ctx:");
+        body.push_str(opts.context_flags);
+        body.push('|');
+    }
     for (i, &op) in ops.iter().enumerate() {
         write!(body, "{i}:{};", tool(op)).unwrap();
     }
-    body.push_str(FORMAT);
-    body.push_str(phase.schema_and_end());
+    if opts.use_json_schema {
+        body.push_str(FORMAT_SCHEMA);
+        body.push_str(phase.schema_and_end());
+    } else {
+        body.push_str(FORMAT_JSON_OBJECT);
+    }
     body
 }
 
 impl ValidatedPayload {
-    pub fn new(model: Model, phase: Phase, ops: &[Operation]) -> Result<Self> {
+    pub fn new(opts: PayloadOptions<'_>, phase: Phase, ops: &[Operation]) -> Result<Self> {
+        ensure!(valid_model_id(opts.model), "model not allowed");
+        ensure!(
+            valid_context_flags(opts.context_flags),
+            "invalid context flags"
+        );
         ensure!((1..=20).contains(&ops.len()), "invalid operation count");
         ensure!(
             ops.iter().enumerate().all(|(i, op)| !ops[..i].contains(op)),
             "duplicate operation"
         );
-        Self::check(encode(model, phase, ops), model, phase, ops)
+        Self::check(encode(opts, phase, ops), opts, phase, ops)
     }
 
     // Exact byte grammar: reject even equivalent JSON, extra keys, escapes or whitespace.
-    fn check(text: String, model: Model, phase: Phase, ops: &[Operation]) -> Result<Self> {
+    fn check(
+        text: String,
+        opts: PayloadOptions<'_>,
+        phase: Phase,
+        ops: &[Operation],
+    ) -> Result<Self> {
+        ensure!(valid_model_id(opts.model), "model not allowed");
         ensure!(
-            text.len() <= 4096
-                && text.is_ascii()
-                && !text.contains(['\\', '@', '+', '%', '/'])
-                && !text
+            text.len() <= 4096 && text.is_ascii() && !text.contains(['\\', '@', '+', '%']),
+            "forbidden payload pattern"
+        );
+        let rest = text
+            .strip_prefix(START)
+            .and_then(|s| s.strip_prefix(opts.model))
+            .and_then(|s| s.strip_prefix(STORE_FALSE))
+            .and_then(|s| {
+                if opts.temperature_zero {
+                    s.strip_prefix(TEMP_ZERO)
+                } else {
+                    Some(s)
+                }
+            })
+            .and_then(|s| {
+                if opts.reasoning_control == ReasoningControl::ReasoningEffortNone {
+                    s.strip_prefix(REASONING_NONE)
+                } else {
+                    Some(s)
+                }
+            })
+            .and_then(|s| s.strip_prefix(MAX_TOKENS))
+            .and_then(|s| s.strip_prefix(phase.instructions()))
+            .and_then(|s| s.strip_prefix(USER))
+            .ok_or_else(|| anyhow::anyhow!("invalid payload envelope"))?;
+        let content = if opts.use_json_schema {
+            rest.strip_suffix(phase.schema_and_end())
+                .and_then(|s| s.strip_suffix(FORMAT_SCHEMA))
+        } else {
+            rest.strip_suffix(FORMAT_JSON_OBJECT)
+        }
+        .ok_or_else(|| anyhow::anyhow!("invalid payload envelope"))?;
+        ensure!(
+            !content.contains(['\\', '@', '+', '%', '/'])
+                && !content
                     .as_bytes()
                     .windows(4)
                     .any(|s| s.iter().all(u8::is_ascii_digit)),
-            "forbidden payload pattern"
+            "forbidden payload content"
         );
-        let content = text
-            .strip_prefix(START)
-            .and_then(|s| s.strip_prefix(model.name()))
-            .and_then(|s| s.strip_prefix(SYSTEM))
-            .and_then(|s| s.strip_prefix(phase.instructions()))
-            .and_then(|s| s.strip_prefix(USER))
-            .and_then(|s| s.strip_suffix(phase.schema_and_end()))
-            .and_then(|s| s.strip_suffix(FORMAT))
-            .ok_or_else(|| anyhow::anyhow!("invalid payload envelope"))?;
-        let mut entries = content.split(';');
+        let ops_part = if opts.context_flags.is_empty() {
+            content
+        } else {
+            content
+                .strip_prefix("ctx:")
+                .and_then(|s| s.strip_prefix(opts.context_flags))
+                .and_then(|s| s.strip_prefix('|'))
+                .ok_or_else(|| anyhow::anyhow!("invalid payload context"))?
+        };
+        let mut entries = ops_part.split(';');
         for (i, &op) in ops.iter().enumerate() {
             let entry = entries.next().and_then(|s| s.split_once(':'));
             ensure!(

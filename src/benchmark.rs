@@ -108,7 +108,7 @@ pub async fn run(app: &App) -> Result<Report> {
     let path = app.dataset.with_file_name("examples.json");
     let examples: Vec<Example> = serde_json::from_slice(&tokio::fs::read(path).await?)?;
     ensure!(!examples.is_empty() && examples.len() <= 100);
-    let before = app.gateway.attempts();
+    let before = app.gateway.read().await.attempts();
     let mut ids = Vec::new();
     let mut sensitive = Vec::new();
     let mut report = Report {
@@ -136,9 +136,9 @@ pub async fn run(app: &App) -> Result<Report> {
         }
         report.cases.push(Case { id: ex.id, status });
     }
-    report.attempts = app.gateway.attempts() - before;
+    report.attempts = app.gateway.read().await.attempts() - before;
     if report.attempts > 0 {
-        let audit = pipeline::audit_entries(&app.gateway.audit().await?)?;
+        let audit = pipeline::audit_entries(&app.gateway.read().await.audit().await?)?;
         let logged: Vec<_> = audit
             .iter()
             .filter(|e| ids.contains(&e.request_id))

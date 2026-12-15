@@ -1,7 +1,7 @@
 use crate::{App, model::*};
 use anyhow::{Result, ensure};
 use engine::{DisclosureGuard, DisclosureRisk, LocalFact, Operation, RequestScopedRef, SafeIntent};
-use gateway::{Composition, Presentation};
+use gateway::{Composition, GatewayCallStats, Presentation};
 use uuid::Uuid;
 
 struct QueryPlan(Vec<Operation>);
@@ -150,7 +150,19 @@ pub async fn ask(app: &App, question: String) -> Result<LocalAnswer> {
             decision: "Только локальная обработка".into(),
             ..Trace::default()
         },
+        llm: LlmMetrics::default(),
     };
+    let (provider_name, model_name, min_group) = {
+        let gw = app.gateway.read().await;
+        (
+            gw.provider().to_owned(),
+            gw.model().to_owned(),
+            gw.min_group(),
+        )
+    };
+    out.llm.provider = provider_name.clone();
+    out.llm.model = model_name;
+    let is_mock = provider_name.eq_ignore_ascii_case("mock");
     let intent = if blocked || q.ops.is_empty() || q.clarify.is_some() || q.missing_entity {
         None
     } else {
@@ -176,17 +188,35 @@ pub async fn ask(app: &App, question: String) -> Result<LocalAnswer> {
             out.answer =
                 "Не удалось определить операцию. Укажите показатель, объект и период.".into();
         }
-        if app.gateway.blocked(id).await.is_err() {
+        if app.gateway.read().await.blocked(id).await.is_err() {
             out.warnings
                 .push("Не удалось сохранить локальное решение политики.".into())
         }
         return Ok(out);
     };
-    let planned = app
-        .gateway
-        .plan(id, intent.ops())
-        .await
-        .and_then(|ops| QueryPlan::validate(ops, intent.ops()));
+    let plan_ctx = format!(
+        "periods={};filter={};count={}",
+        q.periods.len().min(9),
+        u8::from(
+            q.org.is_some()
+                || q.customer.is_some()
+                || q.employee.is_some()
+                || q.warehouse.is_some()
+                || q.product.is_some()
+                || q.order.is_some()
+        ),
+        u8::from(q.count)
+    );
+    let mut stats = GatewayCallStats::default();
+    let planned = {
+        let gw = app.gateway.read().await;
+        gw.plan_with_context(id, intent.ops(), &plan_ctx)
+            .await
+            .and_then(|(ops, meta)| {
+                stats.add_meta(&meta, !is_mock);
+                QueryPlan::validate(ops, intent.ops())
+            })
+    };
     let local = planned.is_err();
     let plan = planned.unwrap_or_else(|_| {
         out.warnings
@@ -201,7 +231,7 @@ pub async fn ask(app: &App, question: String) -> Result<LocalAnswer> {
     }
     let disclosure = {
         let mut scopes = app.scopes.lock().await;
-        let outcome = DisclosureGuard::evaluate(&intent, &facts, &scopes, app.gateway.min_group());
+        let outcome = DisclosureGuard::evaluate(&intent, &facts, &scopes, min_group);
         for scope in facts.iter().filter_map(|f| f.disclosure.scope_key.clone()) {
             scopes.push(scope);
         }
@@ -228,12 +258,19 @@ pub async fn ask(app: &App, question: String) -> Result<LocalAnswer> {
     }
     let mut response = ValidatedResponse::local_default(facts.len());
     if !local && !facts.iter().any(|f| f.clarify) {
-        match app
-            .gateway
-            .compose_answer(id, &plan.0)
+        let compose_ctx = format!(
+            "facts={};rows={}",
+            facts.len().min(9),
+            u8::from(facts.iter().any(|f| !f.rows.is_empty()))
+        );
+        let gw = app.gateway.read().await;
+        match gw
+            .compose_with_context(id, &plan.0, &compose_ctx)
             .await
-            .and_then(|c| ValidatedResponse::validate(c, facts.len()))
-        {
+            .and_then(|(c, meta)| {
+                stats.add_meta(&meta, !is_mock);
+                ValidatedResponse::validate(c, facts.len())
+            }) {
             Ok(validated) => response = validated,
             Err(_) => out.warnings.push(
                 "Ответ модели отклонён или недоступен. Структура сформирована локально.".into(),
@@ -241,6 +278,16 @@ pub async fn ask(app: &App, question: String) -> Result<LocalAnswer> {
         }
     }
     bind(&mut out, facts, &response)?;
+    out.llm = LlmMetrics {
+        provider: provider_name.clone(),
+        model: out.llm.model,
+        latency_ms: stats.latency_ms,
+        prompt_tokens: stats.prompt_tokens,
+        completion_tokens: stats.completion_tokens,
+        total_tokens: stats.total_tokens,
+        network_calls: stats.network_calls,
+        payload_verified: !local,
+    };
     let policy_note = match disclosure {
         Ok(_) => "агрегат прошёл min_group",
         Err(DisclosureRisk::SmallGroup { .. }) => "малая группа < min_group",
@@ -251,12 +298,19 @@ pub async fn ask(app: &App, question: String) -> Result<LocalAnswer> {
             "строго локальные данные"
         }
     };
-    if app.gateway.provider().eq_ignore_ascii_case("mock") {
+    if is_mock {
         out.trace.decision = format!("MockProvider · без внешней отправки · {policy_note}");
     } else {
         out.trace.decision =
             format!("Разрешён только словарь операций; факты не раскрываются · {policy_note}");
-        match app.gateway.audit().await.and_then(|s| audit_entries(&s)) {
+        match app
+            .gateway
+            .read()
+            .await
+            .audit()
+            .await
+            .and_then(|s| audit_entries(&s))
+        {
             Ok(entries) => {
                 out.trace.audit_ids = entries
                     .into_iter()
@@ -322,6 +376,7 @@ mod tests {
             privacy_summary: String::new(),
             trace_id: "r".into(),
             trace: Trace::default(),
+            llm: LlmMetrics::default(),
         };
         let mut f1 = LocalFact::table(&["Показатель"], &["T1"]);
         f1.answer = "Первый".into();

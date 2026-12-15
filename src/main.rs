@@ -14,7 +14,10 @@ use axum::{
     routing::{get, post},
 };
 use chrono::NaiveDate;
-use gateway::Gateway;
+use gateway::{
+    ConnectionTestResult, Gateway, GatewayConfig, GatewayStatus,
+    registry::{ProviderProfile, REGISTRY},
+};
 use model::*;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Serialize;
@@ -26,7 +29,7 @@ use utoipa::{OpenApi, ToSchema};
 use uuid::Uuid;
 
 struct App {
-    gateway: Gateway,
+    gateway: RwLock<Gateway>,
     db: SqlitePool,
     history: SqlitePool,
     today: NaiveDate,
@@ -64,14 +67,19 @@ struct ApiDoc;
 #[derive(Serialize, ToSchema)]
 struct Health {
     provider: String,
+    model: String,
+    attempts: u64,
     connected: bool,
     reference_date: String,
 }
 
 #[utoipa::path(get,path="/api/health",responses((status=200,body=Health)))]
 async fn health(State(app): State<Shared>) -> Json<Health> {
+    let gw = app.gateway.read().await;
     Json(Health {
-        provider: app.gateway.provider().into(),
+        provider: gw.provider().into(),
+        model: gw.model().into(),
+        attempts: gw.attempts(),
         connected: sqlx::query("SELECT 1").execute(&app.db).await.is_ok(),
         reference_date: app.today.to_string(),
     })
@@ -96,11 +104,96 @@ struct Policy {
 
 #[utoipa::path(get,path="/api/privacy/policy",responses((status=200,body=Policy)))]
 async fn policy(State(app): State<Shared>) -> Json<Policy> {
+    let min_group = app.gateway.read().await.min_group();
     Json(Policy {
         version: "1",
         description: "Только разрешённая структура задач. Точные значения и фильтры остаются в локальном контуре.",
-        min_group: app.gateway.min_group(),
+        min_group,
     })
+}
+
+#[derive(Serialize)]
+struct ProvidersState {
+    active: GatewayStatus,
+    registry: &'static [ProviderProfile],
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SelectProvider {
+    provider_id: String,
+    base_url: Option<String>,
+    model: Option<String>,
+    api_key: Option<String>,
+    timeout_secs: Option<u64>,
+    retries: Option<u8>,
+    temperature_zero: Option<bool>,
+    custom_admin_approved: Option<bool>,
+}
+
+async fn providers_get(State(app): State<Shared>) -> Json<ProvidersState> {
+    let gw = app.gateway.read().await;
+    Json(ProvidersState {
+        active: gw.status(),
+        registry: REGISTRY,
+    })
+}
+
+async fn providers_select(
+    State(app): State<Shared>,
+    Json(input): Json<SelectProvider>,
+) -> Result<Json<GatewayStatus>, (StatusCode, Json<serde_json::Value>)> {
+    let min_group = app.gateway.read().await.min_group();
+    let default_timeout =
+        gateway::registry::find_profile(&input.provider_id).map_or(20, |p| p.default_timeout_secs);
+    let cfg = GatewayConfig {
+        provider_id: input.provider_id,
+        base_url: input.base_url,
+        model: input.model,
+        api_key: input
+            .api_key
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| SecretString::from(s.trim().to_owned())),
+        timeout_secs: input.timeout_secs.unwrap_or(default_timeout),
+        retries: input.retries.unwrap_or(0),
+        min_group,
+        temperature_zero: input.temperature_zero.unwrap_or(true),
+        custom_admin_approved: input.custom_admin_approved.unwrap_or(false),
+    };
+    let next = Gateway::from_config(cfg).await.map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+    let status = next.status();
+    *app.gateway.write().await = next;
+    Ok(Json(status))
+}
+
+async fn providers_test(
+    State(app): State<Shared>,
+) -> Result<Json<ConnectionTestResult>, (StatusCode, Json<serde_json::Value>)> {
+    let gw = app.gateway.read().await;
+    gw.test_connection().await.map(Json).map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })
+}
+
+async fn providers_models(
+    State(app): State<Shared>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let gw = app.gateway.read().await;
+    let models = gw.list_models().await.map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+    Ok(Json(serde_json::json!({ "models": models })))
 }
 
 #[utoipa::path(post,path="/api/chat/query",request_body=Question,responses((status=200,body=LocalAnswer),(status=400,description="Некорректный запрос")))]
@@ -153,13 +246,25 @@ async fn trace(State(app): State<Shared>, Path(id): Path<String>) -> Api<LocalAn
 
 #[utoipa::path(get,path="/api/audit",responses((status=200,body=[AuditEntry])))]
 async fn audit(State(app): State<Shared>) -> Api<Vec<AuditEntry>> {
-    let raw = app.gateway.audit().await.map_err(|_| INTERNAL)?;
+    let raw = app
+        .gateway
+        .read()
+        .await
+        .audit()
+        .await
+        .map_err(|_| INTERNAL)?;
     Ok(Json(pipeline::audit_entries(&raw).map_err(|_| INTERNAL)?))
 }
 
 #[utoipa::path(get,path="/api/audit/export",responses((status=200,content_type="application/x-ndjson",body=String)))]
 async fn export(State(app): State<Shared>) -> Result<Response, StatusCode> {
-    let raw = app.gateway.audit().await.map_err(|_| INTERNAL)?;
+    let raw = app
+        .gateway
+        .read()
+        .await
+        .audit()
+        .await
+        .map_err(|_| INTERNAL)?;
     Ok((
         [
             (header::CONTENT_TYPE, "application/x-ndjson"),
@@ -232,6 +337,10 @@ fn routes(app: Shared, token: SecretString) -> Router {
         .route("/chat/history", get(history))
         .route("/queries/{id}/trace", get(trace))
         .route("/privacy/policy", get(policy))
+        .route("/providers", get(providers_get))
+        .route("/providers/select", post(providers_select))
+        .route("/providers/test", post(providers_test))
+        .route("/providers/models", get(providers_models))
         .route("/audit", get(audit))
         .route("/audit/export", get(export))
         .route("/benchmark/run", post(run))
@@ -262,9 +371,12 @@ async fn main() -> Result<()> {
         .parse()
         .context("Invalid REFERENCE_DATE")?;
     let (db, schema) = data::open(&dataset, today).await?;
+    let gateway = Gateway::from_env()
+        .await
+        .map_err(|_| anyhow::anyhow!("Check provider configuration"))?;
+    let provider_label = gateway.provider().to_owned();
     let app = Arc::new(App {
-        gateway: Gateway::from_env()
-            .map_err(|_| anyhow::anyhow!("Check provider configuration"))?,
+        gateway: RwLock::new(gateway),
         db,
         schema,
         today,
@@ -289,10 +401,7 @@ async fn main() -> Result<()> {
         token.len() >= 24 && token.bytes().all(|b| b.is_ascii_graphic()),
         "Set a strong local token (24+ printable ASCII characters without spaces)"
     );
-    tracing::info!(
-        "PrivacyGate http://127.0.0.1:8787 · {}",
-        app.gateway.provider()
-    );
+    tracing::info!("PrivacyGate http://127.0.0.1:8787 · {}", provider_label);
     axum::serve(listener, routes(app, token.into())).await?;
     Ok(())
 }
