@@ -21,11 +21,26 @@ pub struct Gateway {
     min_group: usize,
 }
 
-#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Presentation {
     SummaryFirst,
     TableFirst,
     Steps,
+}
+
+impl<'de> Deserialize<'de> for Presentation {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        match value.as_str() {
+            "SummaryFirst" => Ok(Self::SummaryFirst),
+            "TableFirst" => Ok(Self::TableFirst),
+            "Steps" => Ok(Self::Steps),
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &["SummaryFirst", "TableFirst", "Steps"],
+            )),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -49,10 +64,16 @@ impl Gateway {
         ensure!(min_group >= 2, "invalid privacy threshold");
         let model = Model::parse(&setting("CLOUD_MODEL", "gpt-4.1-mini")?)?;
         let base = setting("CLOUD_BASE_URL", "https://api.openai.com/v1")?;
-        ensure!(base == "https://api.openai.com/v1", "destination not allowed");
+        ensure!(
+            base == "https://api.openai.com/v1",
+            "destination not allowed"
+        );
         let timeout: u64 = setting("CLOUD_TIMEOUT_SECONDS", "20")?.parse()?;
         let retries: u8 = setting("CLOUD_MAX_RETRIES", "0")?.parse()?;
-        ensure!((1..=60).contains(&timeout) && retries <= 2, "invalid gateway limits");
+        ensure!(
+            (1..=60).contains(&timeout) && retries <= 2,
+            "invalid gateway limits"
+        );
         let provider = match setting("CLOUD_PROVIDER", "mock")?.as_str() {
             "mock" => CloudProvider::Mock(MockProvider),
             "openai" => {
@@ -61,16 +82,31 @@ impl Gateway {
             }
             _ => bail!("unknown cloud provider"),
         };
-        Ok(Self { provider, model, journal: Journal(".private".into()), min_group })
+        Ok(Self {
+            provider,
+            model,
+            journal: Journal(".private".into()),
+            min_group,
+        })
     }
 
-    pub fn provider(&self) -> &str { self.provider.name() }
-    pub fn attempts(&self) -> u64 { self.provider.attempts() }
-    pub fn min_group(&self) -> usize { self.min_group }
+    pub fn provider(&self) -> &str {
+        self.provider.name()
+    }
+    pub fn attempts(&self) -> u64 {
+        self.provider.attempts()
+    }
+    pub fn min_group(&self) -> usize {
+        self.min_group
+    }
 
-    pub async fn audit(&self) -> Result<String> { self.journal.read().await }
+    pub async fn audit(&self) -> Result<String> {
+        self.journal.read().await
+    }
 
-    pub async fn blocked(&self, id: Uuid) -> Result<()> { self.journal.blocked(id).await }
+    pub async fn blocked(&self, id: Uuid) -> Result<()> {
+        self.journal.blocked(id).await
+    }
 
     async fn request(&self, id: Uuid, phase: Phase, ops: &[Operation]) -> Result<String> {
         let payload = match ValidatedPayload::new(self.model, phase, ops) {
@@ -80,13 +116,17 @@ impl Gateway {
                 return Err(error);
             }
         };
-        self.provider.complete(&self.journal, id, &payload, phase, ops.len()).await
+        self.provider
+            .complete(&self.journal, id, &payload, phase, ops.len())
+            .await
     }
 
     pub async fn plan(&self, id: Uuid, candidates: &[Operation]) -> Result<Vec<Operation>> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
-        struct Plan { order: Vec<usize> }
+        struct Plan {
+            order: Vec<usize>,
+        }
         let content = self.request(id, Phase::Plan, candidates).await?;
         let Plan { order } = decode(&content)?;
         permutation(order.iter().copied(), candidates.len())?;
@@ -106,11 +146,14 @@ impl Gateway {
 }
 
 fn decode<T: serde::de::DeserializeOwned>(content: &str) -> Result<T> {
-    ensure!(content.trim_start().starts_with('{'), "invalid provider object");
+    ensure!(
+        content.trim_start().starts_with('{'),
+        "invalid provider object"
+    );
     serde_json::from_str(content).map_err(|_| anyhow!("invalid provider content"))
 }
 
-fn permutation(indices: impl Iterator<Item=usize>, count: usize) -> Result<()> {
+fn permutation(indices: impl Iterator<Item = usize>, count: usize) -> Result<()> {
     let mut seen = vec![false; count];
     for i in indices {
         ensure!(i < count && !seen[i], "invalid reference");

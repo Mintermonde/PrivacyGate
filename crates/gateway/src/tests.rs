@@ -13,7 +13,8 @@ struct Scratch(PathBuf);
 
 impl Gateway {
     fn for_test(server: &MockServer, dir: &std::path::Path, retries: u8) -> Self {
-        let mut provider = OpenAi::new("synthetic-test-key".into(), Duration::from_secs(2), retries).unwrap();
+        let mut provider =
+            OpenAi::new("synthetic-test-key".into(), Duration::from_secs(2), retries).unwrap();
         provider.endpoint = format!("{}/v1/chat/completions", server.uri());
         Self {
             provider: CloudProvider::OpenAi(provider),
@@ -68,7 +69,8 @@ async fn retries_are_bounded_and_individually_audited() {
     let gateway = Gateway::for_test(&server, &dir.0, 1);
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(503).set_body_string("private-provider-error"))
-        .mount(&server).await;
+        .mount(&server)
+        .await;
     let error = gateway.plan(Uuid::new_v4(), &[Debt]).await.unwrap_err();
     assert!(!format!("{error:?}").contains("private-provider-error"));
     let audit = gateway.audit().await.unwrap();
@@ -76,12 +78,18 @@ async fn retries_are_bounded_and_individually_audited() {
     let wire = server.received_requests().await.unwrap();
     assert_eq!(wire.len(), 2);
     assert_eq!(gateway.attempts(), 2);
-    let lines: Vec<Value> = audit.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let lines: Vec<Value> = audit
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
     assert_eq!(lines.len(), 2);
     assert_ne!(lines[0]["audit_id"], lines[1]["audit_id"]);
     assert_eq!(wire[0].body, wire[1].body);
     for (record, request) in lines.iter().zip(wire) {
-        assert_eq!(record["payload_sha256"], format!("{:x}", Sha256::digest(request.body)));
+        assert_eq!(
+            record["payload_sha256"],
+            format!("{:x}", Sha256::digest(request.body))
+        );
     }
 }
 
@@ -98,20 +106,27 @@ async fn composition_uses_only_permitted_presentation_and_fact_references() {
         json!({"order":[1,1],"presentation":"TableFirst"}),
         json!({"order":[1,0],"presentation":"TableFirst","answer":"invented"}),
     ] {
-        Mock::given(method("POST")).respond_with(completion(data)).up_to_n_times(1).mount(&server).await;
+        Mock::given(method("POST"))
+            .respond_with(completion(data))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
     }
     let ops = &[Revenue, Debt];
-    let outline = gateway.compose_answer(Uuid::new_v4(),ops).await.unwrap();
-    assert_eq!(outline.order, [1,0]);
+    let outline = gateway.compose_answer(Uuid::new_v4(), ops).await.unwrap();
+    assert_eq!(outline.order, [1, 0]);
     assert_eq!(outline.presentation, Presentation::TableFirst);
-    assert_eq!(gateway.compose(Uuid::new_v4(),ops).await.unwrap(), [0,1]);
+    assert_eq!(gateway.compose(Uuid::new_v4(), ops).await.unwrap(), [0, 1]);
     for _ in 0..4 {
-        assert!(gateway.compose(Uuid::new_v4(),ops).await.is_err());
+        assert!(gateway.compose(Uuid::new_v4(), ops).await.is_err());
     }
     assert_eq!(gateway.attempts(), 6);
     let wire = server.received_requests().await.unwrap();
     let body: Value = serde_json::from_slice(&wire[0].body).unwrap();
-    assert_eq!(body["response_format"]["json_schema"]["schema"]["properties"]["presentation"]["enum"], json!(["SummaryFirst","TableFirst","Steps"]));
+    assert_eq!(
+        body["response_format"]["json_schema"]["schema"]["properties"]["presentation"]["enum"],
+        json!(["SummaryFirst", "TableFirst", "Steps"])
+    );
     assert!(wire.iter().all(|r| r.body == wire[0].body));
 }
 
@@ -119,11 +134,13 @@ async fn composition_uses_only_permitted_presentation_and_fact_references() {
 async fn mock_has_no_audit_file() {
     let dir = Scratch::new();
     let gateway = Gateway {
-        provider: CloudProvider::Mock(MockProvider), model: Model::Mini,
-        journal: Journal(dir.0.clone()), min_group: 5,
+        provider: CloudProvider::Mock(MockProvider),
+        model: Model::Mini,
+        journal: Journal(dir.0.clone()),
+        min_group: 5,
     };
     let id = Uuid::new_v4();
-    assert_eq!(gateway.plan(id,&[Revenue]).await.unwrap(), [Revenue]);
+    assert_eq!(gateway.plan(id, &[Revenue]).await.unwrap(), [Revenue]);
     assert!(!dir.0.join("audit.jsonl").exists());
     assert_eq!(gateway.audit().await.unwrap(), "");
 }
@@ -154,8 +171,11 @@ async fn presentation_must_be_a_json_string() {
     let server = MockServer::start().await;
     let gateway = Gateway::for_test(&server, &dir.0, 0);
     Mock::given(method("POST"))
-        .respond_with(completion(json!({"order":[0], "presentation":{"SummaryFirst":null}})))
-        .mount(&server).await;
+        .respond_with(completion(
+            json!({"order":[0], "presentation":{"SummaryFirst":null}}),
+        ))
+        .mount(&server)
+        .await;
     assert!(gateway.compose(Uuid::new_v4(), &[Revenue]).await.is_err());
 }
 
@@ -168,7 +188,10 @@ async fn timeout_is_a_single_logged_attempt() {
         *remote = OpenAi::new("synthetic-test-key".into(), Duration::from_millis(150), 0).unwrap();
         remote.endpoint = format!("{}/v1/chat/completions", server.uri());
     }
-    Mock::given(method("POST")).respond_with(completion(json!({"order":[0]})).set_delay(Duration::from_secs(1))).mount(&server).await;
+    Mock::given(method("POST"))
+        .respond_with(completion(json!({"order":[0]})).set_delay(Duration::from_secs(1)))
+        .mount(&server)
+        .await;
     assert!(gateway.plan(Uuid::new_v4(), &[Debt]).await.is_err());
     assert_eq!(gateway.audit().await.unwrap().lines().count(), 1);
     assert_eq!(gateway.attempts(), 1);
@@ -178,20 +201,31 @@ async fn timeout_is_a_single_logged_attempt() {
 async fn mock_and_policy_decisions_are_not_counted_as_network_attempts() {
     let dir = Scratch::new();
     let gateway = Gateway {
-        provider: CloudProvider::Mock(MockProvider), model: Model::Mini,
-        journal: Journal(dir.0.clone()), min_group: 5,
+        provider: CloudProvider::Mock(MockProvider),
+        model: Model::Mini,
+        journal: Journal(dir.0.clone()),
+        min_group: 5,
     };
     assert_eq!(gateway.provider(), "mock");
-    assert_eq!(gateway.min_group(),5);
+    assert_eq!(gateway.min_group(), 5);
     let id = Uuid::new_v4();
     assert!(gateway.audit().await.unwrap().is_empty());
-    assert!(gateway.plan(id,&[]).await.is_err());
-    assert!(gateway.plan(id,&[Debt,Debt]).await.is_err());
+    assert!(gateway.plan(id, &[]).await.is_err());
+    assert!(gateway.plan(id, &[Debt, Debt]).await.is_err());
     gateway.blocked(id).await.unwrap();
     assert!(gateway.audit().await.unwrap().is_empty());
-    assert_eq!(fs::read_to_string(dir.0.join("policy.jsonl")).unwrap().lines().count(), 3);
-    assert_eq!(gateway.plan(id,&[Revenue,Debt]).await.unwrap(), [Revenue,Debt]);
-    assert_eq!(gateway.compose(id,&[Revenue,Debt]).await.unwrap(), [0,1]);
+    assert_eq!(
+        fs::read_to_string(dir.0.join("policy.jsonl"))
+            .unwrap()
+            .lines()
+            .count(),
+        3
+    );
+    assert_eq!(
+        gateway.plan(id, &[Revenue, Debt]).await.unwrap(),
+        [Revenue, Debt]
+    );
+    assert_eq!(gateway.compose(id, &[Revenue, Debt]).await.unwrap(), [0, 1]);
     assert_eq!(gateway.attempts(), 0);
 }
 
@@ -201,11 +235,21 @@ async fn unsolicited_or_missing_tools_cannot_be_executed() {
     let server = MockServer::start().await;
     let gateway = Gateway::for_test(&server, &dir.0, 0);
     for data in [
-        json!({"order":[1]}), json!({"order":[0,0]}), json!({"order":[0,2]}),
-        json!({"order":[0,1],"sql":"private-provider-error"}), json!({"order":["Revenue","Debt"]})
+        json!({"order":[1]}),
+        json!({"order":[0,0]}),
+        json!({"order":[0,2]}),
+        json!({"order":[0,1],"sql":"private-provider-error"}),
+        json!({"order":["Revenue","Debt"]}),
     ] {
-        Mock::given(method("POST")).respond_with(completion(data)).up_to_n_times(1).mount(&server).await;
-        let error = gateway.plan(Uuid::new_v4(), &[Revenue, Debt]).await.unwrap_err();
+        Mock::given(method("POST"))
+            .respond_with(completion(data))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        let error = gateway
+            .plan(Uuid::new_v4(), &[Revenue, Debt])
+            .await
+            .unwrap_err();
         assert!(!format!("{error:?}").contains("private-provider-error"));
     }
     assert_eq!(server.received_requests().await.unwrap().len(), 5);
@@ -239,9 +283,17 @@ async fn wire_plan_is_prelogged_byte_for_byte_and_reorders_only_requested_tools(
     let record: Value = serde_json::from_str(&audit).unwrap();
     assert_eq!(record["request_id"], id.to_string());
     assert_eq!(record["delivery_status"], "attempted");
-    assert_eq!(record["payload_sha256"], format!("{:x}", Sha256::digest(body)));
+    assert_eq!(
+        record["payload_sha256"],
+        format!("{:x}", Sha256::digest(body))
+    );
     assert!(audit.contains(&format!("\"request_body\":{body}")));
-    assert!(record["request_body"]["messages"][1]["content"].as_str().unwrap().contains("Revenue"));
+    assert!(
+        record["request_body"]["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Revenue")
+    );
     assert!(!body.contains(&id.to_string()));
     assert!(!audit.contains("synthetic-test-key"));
 }

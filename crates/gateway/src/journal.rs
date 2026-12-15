@@ -33,7 +33,13 @@ struct Attempt<'a> {
 }
 
 impl Journal {
-    pub async fn record(&self, id: Uuid, provider: &str, destination: &str, body: &ValidatedPayload) -> Result<()> {
+    pub async fn record(
+        &self,
+        id: Uuid,
+        provider: &str,
+        destination: &str,
+        body: &ValidatedPayload,
+    ) -> Result<()> {
         let record = Attempt {
             audit_id: Uuid::new_v4(),
             timestamp: Utc::now().to_rfc3339(),
@@ -47,7 +53,8 @@ impl Journal {
             payload_sha256: format!("{:x}", Sha256::digest(body.text())),
             request_body: serde_json::from_str(body.text())?,
         };
-        self.append("audit.jsonl", serde_json::to_vec(&record)?).await
+        self.append("audit.jsonl", serde_json::to_vec(&record)?)
+            .await
     }
 
     pub async fn blocked(&self, id: Uuid) -> Result<()> {
@@ -55,7 +62,8 @@ impl Journal {
             "timestamp": Utc::now().to_rfc3339(), "request_id": id,
             "policy_version":"v1", "privacy_decision":"blocked"
         });
-        self.append("policy.jsonl", serde_json::to_vec(&record)?).await
+        self.append("policy.jsonl", serde_json::to_vec(&record)?)
+            .await
     }
 
     async fn append(&self, name: &'static str, mut line: Vec<u8>) -> Result<()> {
@@ -65,17 +73,22 @@ impl Journal {
             fs::create_dir_all(&dir)?;
             let path = dir.join(name);
             check_path(&dir, &path)?;
-            let mut file = OpenOptions::new().create(true).read(true).append(true).open(path)?;
+            let mut file = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .append(true)
+                .open(path)?;
             if file.metadata()?.len() > 0 {
                 file.seek(SeekFrom::End(-1))?;
                 let mut last = [0];
                 file.read_exact(&mut last)?;
-                ensure!(last == [b'\n'], "incomplete journal");
+                ensure!(last == *b"\n", "incomplete journal");
             }
             file.write_all(&line)?;
             file.sync_all()?;
             Ok(())
-        }).await
+        })
+        .await
     }
 
     pub async fn read(&self) -> Result<String> {
@@ -85,20 +98,31 @@ impl Journal {
             check_path(&dir, &path)?;
             match fs::read_to_string(path) {
                 Ok(text) => {
-                    ensure!(text.is_empty() || text.ends_with('\n'), "incomplete journal");
+                    ensure!(
+                        text.is_empty() || text.ends_with('\n'),
+                        "incomplete journal"
+                    );
                     Ok(text)
                 }
                 Err(e) if e.kind() == ErrorKind::NotFound => Ok(String::new()),
                 Err(e) => Err(e.into()),
             }
-        }).await
+        })
+        .await
     }
 }
 
 fn check_path(dir: &Path, path: &Path) -> Result<()> {
     for (p, directory) in [(dir, true), (path, false)] {
         match p.symlink_metadata() {
-            Ok(meta) => ensure!(if directory { meta.is_dir() } else { meta.is_file() }, "invalid journal path"),
+            Ok(meta) => ensure!(
+                if directory {
+                    meta.is_dir()
+                } else {
+                    meta.is_file()
+                },
+                "invalid journal path"
+            ),
             Err(e) if e.kind() == ErrorKind::NotFound => (),
             Err(e) => return Err(e.into()),
         }
@@ -110,5 +134,7 @@ async fn locked<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'st
     tokio::task::spawn_blocking(move || {
         let _lock = JOURNAL.lock().map_err(|_| anyhow!("journal unavailable"))?;
         work()
-    }).await.map_err(|_| anyhow!("journal unavailable"))?
+    })
+    .await
+    .map_err(|_| anyhow!("journal unavailable"))?
 }
