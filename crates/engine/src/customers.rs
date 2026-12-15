@@ -1,0 +1,841 @@
+use crate::{LocalFact, Operation, Request};
+use anyhow::{Context, Result};
+use chrono::{Datelike, Days, NaiveDate};
+use rust_decimal::Decimal;
+use sqlx::{Row, SqlitePool};
+use std::collections::BTreeMap;
+
+const CUSTOMERS: &str = "Catalog_Контрагенты";
+const ORDERS: &str = "Document_ЗаказКлиента";
+const SALES: &str = "Document_РеализацияТоваровУслуг";
+const RECEIPTS: &str = "Document_ПоступлениеДенежныхСредств";
+
+pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFact> {
+    use Operation::*;
+    match op {
+        Orders | Largest => orders(db, q, op == Largest).await,
+        Debt | Reconciliation | Reminder => ledger(db, q, op).await,
+        Contacts | Birthdays => directory(db, q, op == Birthdays).await,
+        Duplicates => duplicates(db, q).await,
+        _ => anyhow::bail!("Неизвестная операция с контрагентами"),
+    }
+}
+
+fn contains(q: &Request, words: &[&str]) -> bool {
+    words.iter().any(|w| q.text.contains(w))
+}
+
+fn customer_kind(q: &Request) -> &'static str {
+    if contains(
+        q,
+        &["юридич", "юрлиц", "юр лиц", "юр.лиц", "юр. лиц", "компани"],
+    ) {
+        "Ю%"
+    } else if contains(q, &["физлиц", "физич", "физ лиц", "частн"]) {
+        "Ф%"
+    } else {
+        "%"
+    }
+}
+
+fn count(fact: &mut LocalFact, label: &str, n: usize) {
+    fact.answer = format!("{label}: {n}.");
+    fact.columns = vec![label.into()];
+    fact.rows = vec![vec![n.to_string()]];
+}
+
+fn add(sum: &mut Decimal, amount: Decimal) -> Result<()> {
+    *sum = sum.checked_add(amount).context("Переполнение суммы")?;
+    Ok(())
+}
+
+async fn orders(db: &SqlitePool, q: &Request, largest: bool) -> Result<LocalFact> {
+    let (from, to) = q.range();
+    let rows = sqlx::query(
+        "
+        SELECT o.Number, substr(o.Date,1,10) AS day, c.Description, coalesce(o.Статус,'') AS status,
+               cast(o.СуммаДокумента AS TEXT) AS amount,
+               coalesce(c.КонтактноеЛицо,'') AS contact, coalesce(c.Телефон,'') AS phone
+        FROM Document_ЗаказКлиента o JOIN Catalog_Контрагенты c ON c.Ref_Key=o.Контрагент_Key
+        WHERE lower(cast(o.Posted AS TEXT)) IN ('1','true')
+          AND lower(cast(o.DeletionMark AS TEXT)) IN ('0','false')
+          AND lower(cast(c.DeletionMark AS TEXT)) IN ('0','false')
+          AND substr(o.Date,1,10) BETWEEN ?1 AND ?2
+          AND (?3 IS NULL OR o.Организация_Key=?3) AND (?4 IS NULL OR c.Ref_Key=?4)
+          AND (?5 IS NULL OR o.Number=?5) AND c.ТипКонтрагента LIKE ?6
+        ORDER BY o.Date DESC, o.Number",
+    )
+    .bind(from)
+    .bind(to)
+    .bind(&q.org)
+    .bind(&q.customer)
+    .bind(&q.order)
+    .bind(customer_kind(q))
+    .fetch_all(db)
+    .await?;
+    let mut fact = LocalFact::table(
+        &["Заказ", "Дата", "Контрагент", "Статус", "Сумма"],
+        &[ORDERS, CUSTOMERS],
+    );
+    if q.count && !largest {
+        count(&mut fact, "Проведено заказов", rows.len());
+        return Ok(fact);
+    }
+    if rows.is_empty() {
+        fact.answer = "Проведённых заказов не найдено.".into();
+        return Ok(fact);
+    }
+    let contacts = largest || contains(q, &["телефон", "контакт", "позвон"]);
+    if contacts {
+        fact.columns
+            .extend(["Контактное лицо".into(), "Телефон".into()]);
+    }
+    let mut total = Decimal::ZERO;
+    let mut orders = Vec::new();
+    for r in rows {
+        let amount = Decimal::from_str_exact(r.try_get("amount")?)?;
+        add(&mut total, amount)?;
+        let mut row = vec![
+            r.try_get("Number")?,
+            r.try_get("day")?,
+            r.try_get("Description")?,
+            r.try_get("status")?,
+            format!("{amount:.2}"),
+        ];
+        if contacts {
+            row.push(r.try_get("contact")?);
+            row.push(r.try_get("phone")?);
+        }
+        orders.push((amount, row));
+    }
+    if largest {
+        orders.sort_by_key(|r| std::cmp::Reverse(r.0));
+    }
+    let n = orders.len();
+    let limit = q.limit.unwrap_or(if largest { 1 } else { n }).max(1);
+    fact.rows = orders.into_iter().take(limit).map(|(_, r)| r).collect();
+    let first = &fact.rows[0];
+    fact.answer = if largest || q.order.is_some() {
+        format!(
+            "Заказ №{} от {}, {}: {} ₽, {}.",
+            first[0], first[1], first[2], first[4], first[3]
+        )
+    } else {
+        let who = if q.customer.is_some() {
+            format!("{}: ", first[2])
+        } else {
+            String::new()
+        };
+        format!("{who}Проведено заказов: {n}, общая сумма: {total:.2} ₽.")
+    };
+    if contacts && fact.rows.len() == 1 {
+        fact.answer.push_str(&format!(
+            " Контактное лицо: {}; телефон: {}.",
+            first[5], first[6]
+        ));
+    }
+    if let Some(number) = &q.order {
+        let lines = sqlx::query(
+            "
+            SELECT p.Description,cast(l.Количество AS TEXT) AS qty,cast(l.Цена AS TEXT) AS price,
+                   cast(l.Сумма AS TEXT) AS amount
+            FROM Document_ЗаказКлиента o
+            JOIN Document_ЗаказКлиента_Товары l ON l.Ref_Key=o.Ref_Key
+            JOIN Catalog_Номенклатура p ON p.Ref_Key=l.Номенклатура_Key
+            WHERE o.Number=?1 AND (?2 IS NULL OR o.Организация_Key=?2)
+              AND (?3 IS NULL OR o.Контрагент_Key=?3)
+              AND lower(cast(o.Posted AS TEXT)) IN ('1','true')
+              AND lower(cast(o.DeletionMark AS TEXT)) IN ('0','false')
+              AND lower(cast(p.DeletionMark AS TEXT)) IN ('0','false')
+            ORDER BY cast(l.LineNumber AS INTEGER)",
+        )
+        .bind(number)
+        .bind(&q.org)
+        .bind(&q.customer)
+        .fetch_all(db)
+        .await?;
+        if !lines.is_empty() {
+            fact.columns = ["Товар", "Количество", "Цена", "Сумма"]
+                .map(String::from)
+                .to_vec();
+            fact.rows.clear();
+            for line in lines {
+                let qty = Decimal::from_str_exact(line.try_get("qty")?)?;
+                let price = Decimal::from_str_exact(line.try_get("price")?)?;
+                let amount = Decimal::from_str_exact(line.try_get("amount")?)?;
+                fact.rows.push(vec![
+                    line.try_get("Description")?,
+                    qty.to_string(),
+                    format!("{price:.2}"),
+                    format!("{amount:.2}"),
+                ]);
+            }
+        }
+        fact.sources.extend([
+            "Document_ЗаказКлиента_Товары".into(),
+            "Catalog_Номенклатура".into(),
+            SALES.into(),
+            RECEIPTS.into(),
+        ]);
+        let docs = ledger(db, q, Operation::Orders).await?;
+        if docs.clarify {
+            return Ok(docs);
+        }
+        fact.answer.push(' ');
+        fact.answer.push_str(&docs.answer);
+        for doc in docs.rows {
+            fact.answer.push_str(&format!(
+                " {} №{} от {}: {} ₽.",
+                doc[1], doc[2], doc[0], doc[4]
+            ));
+        }
+    }
+    Ok(fact)
+}
+
+#[derive(Default)]
+struct Balance {
+    name: String,
+    phone: String,
+    opening: Decimal,
+    sales: Decimal,
+    paid: Decimal,
+    net: Decimal,
+}
+
+async fn ledger(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFact> {
+    let specific = q.customer.is_some() || q.order.is_some();
+    if op != Operation::Debt && !specific {
+        return Ok(LocalFact::clarify("Уточните контрагента или номер заказа."));
+    }
+    // The order date does not restrict subsequent payments or shipments.
+    let (from, to) = if op == Operation::Orders {
+        ("0001-01-01", "9999-12-31")
+    } else {
+        q.range()
+    };
+    let rows = sqlx::query("
+        WITH docs AS (
+            SELECT Контрагент_Key, Организация_Key, ЗаказКлиента_Key, Number, Date, 0 AS payment,
+                   cast(СуммаДокумента AS TEXT) AS amount
+            FROM Document_РеализацияТоваровУслуг
+            WHERE lower(cast(Posted AS TEXT)) IN ('1','true')
+              AND lower(cast(DeletionMark AS TEXT)) IN ('0','false')
+            UNION ALL
+            SELECT Контрагент_Key, Организация_Key, ЗаказКлиента_Key, Number, Date, 1,
+                   cast(СуммаДокумента AS TEXT)
+            FROM Document_ПоступлениеДенежныхСредств
+            WHERE lower(cast(Posted AS TEXT)) IN ('1','true')
+        )
+        SELECT c.Ref_Key, c.Description, coalesce(c.Телефон,'') AS phone,
+               substr(d.Date,1,10) AS day, d.Number, d.payment, d.amount, coalesce(o.Number,'') AS ord
+        FROM docs d JOIN Catalog_Контрагенты c ON c.Ref_Key=d.Контрагент_Key
+        LEFT JOIN Document_ЗаказКлиента o ON d.ЗаказКлиента_Key=o.Ref_Key
+          AND lower(cast(o.Posted AS TEXT)) IN ('1','true')
+          AND lower(cast(o.DeletionMark AS TEXT)) IN ('0','false')
+        WHERE lower(cast(c.DeletionMark AS TEXT)) IN ('0','false')
+          AND substr(d.Date,1,10)<=?1 AND (?2 IS NULL OR d.Организация_Key=?2)
+          AND (?3 IS NULL OR c.Ref_Key=?3) AND (?4 IS NULL OR o.Number=?4)
+          AND c.ТипКонтрагента LIKE ?5
+        ORDER BY d.Date,d.payment,d.Number")
+        .bind(to).bind(&q.org).bind(&q.customer).bind(&q.order).bind(customer_kind(q))
+        .fetch_all(db).await?;
+    let act = matches!(op, Operation::Reconciliation | Operation::Orders);
+    let mut fact = LocalFact::table(
+        if act {
+            &["Дата", "Документ", "Номер", "Заказ", "Сумма", "Сальдо"]
+        } else {
+            &[
+                "Контрагент",
+                "Начальное сальдо",
+                "Реализации",
+                "Оплаты",
+                "Сальдо",
+            ]
+        },
+        &[SALES, RECEIPTS, CUSTOMERS, ORDERS],
+    );
+    let mut balances = BTreeMap::<String, Balance>::new();
+    for r in rows {
+        let b = balances.entry(r.try_get("Ref_Key")?).or_default();
+        if b.name.is_empty() {
+            b.name = r.try_get("Description")?;
+            b.phone = r.try_get("phone")?;
+        }
+        let day: String = r.try_get("day")?;
+        let amount = Decimal::from_str_exact(r.try_get("amount")?)?;
+        let payment: bool = r.try_get("payment")?;
+        add(&mut b.net, if payment { -amount } else { amount })?;
+        if day.as_str() < from {
+            b.opening = b.net;
+            continue;
+        }
+        add(if payment { &mut b.paid } else { &mut b.sales }, amount)?;
+        if act {
+            fact.rows.push(vec![
+                day,
+                if payment {
+                    "Оплата"
+                } else {
+                    "Реализация"
+                }
+                .into(),
+                r.try_get("Number")?,
+                r.try_get("ord")?,
+                format!("{amount:.2}"),
+                format!("{:.2}", b.net),
+            ]);
+        }
+    }
+    if specific && balances.len() > 1 {
+        return Ok(LocalFact::clarify(
+            "Уточните организацию и контрагента заказа.",
+        ));
+    }
+    let credit = contains(q, &["переплат", "аванс"]);
+    let mut selected: Vec<_> = balances
+        .into_values()
+        .filter(|b| {
+            specific
+                || if credit {
+                    b.net < Decimal::ZERO
+                } else {
+                    b.net > Decimal::ZERO
+                }
+        })
+        .collect();
+    selected.sort_by_key(|b| std::cmp::Reverse(b.net.abs()));
+    let label = if credit {
+        "Переплата"
+    } else {
+        "Задолженность"
+    };
+    if !specific && q.count {
+        count(
+            &mut fact,
+            if credit {
+                "С переплатой"
+            } else {
+                "Должников"
+            },
+            selected.len(),
+        );
+        return Ok(fact);
+    }
+    if selected.is_empty() {
+        fact.answer = if specific {
+            "Проведённых документов не найдено.".into()
+        } else {
+            format!("{label} не обнаружена.")
+        };
+        return Ok(fact);
+    }
+    let phones = contains(q, &["телефон", "контакт", "позвон"]);
+    if !act {
+        if phones {
+            fact.columns.push("Телефон".into());
+        }
+        for b in selected.iter().take(q.limit.unwrap_or(selected.len())) {
+            let mut row = vec![
+                b.name.clone(),
+                format!("{:.2}", b.opening),
+                format!("{:.2}", b.sales),
+                format!("{:.2}", b.paid),
+                format!("{:.2}", b.net),
+            ];
+            if phones {
+                row.push(b.phone.clone());
+            }
+            fact.rows.push(row);
+        }
+    }
+    if !specific {
+        let mut total = Decimal::ZERO;
+        for b in &selected {
+            add(&mut total, b.net.abs())?;
+        }
+        fact.answer = format!("{label}: {total:.2} ₽. Контрагентов: {}.", selected.len());
+        return Ok(fact);
+    }
+    let b = &selected[0];
+    let order = q
+        .order
+        .as_ref()
+        .map(|n| format!(" по заказу №{n}"))
+        .unwrap_or_default();
+    let status = if b.net < Decimal::ZERO {
+        "переплата"
+    } else {
+        "долг"
+    };
+    let heading = match op {
+        Operation::Reconciliation if !q.periods.is_empty() => {
+            format!("Проект акта сверки с {from} по {to}. ")
+        }
+        Operation::Reconciliation => "Проект акта сверки. ".into(),
+        _ => String::new(),
+    };
+    fact.answer = if op == Operation::Reminder && b.net > Decimal::ZERO {
+        format!(
+            "Проект напоминания для {} (не отправлено): Здравствуйте! Напоминаем о задолженности{order} в размере {:.2} ₽. Просим оплатить её или сообщить дату платежа. Спасибо!",
+            b.name, b.net
+        )
+    } else {
+        format!(
+            "{heading}{}{order}: начальное сальдо {:.2} ₽, реализации {:.2} ₽, оплаты {:.2} ₽, {status} {:.2} ₽.",
+            b.name,
+            b.opening,
+            b.sales,
+            b.paid,
+            b.net.abs()
+        )
+    };
+    Ok(fact)
+}
+
+fn birthday_range(q: &Request) -> Result<(NaiveDate, NaiveDate)> {
+    let words: Vec<_> = q.text.split_whitespace().collect();
+    if let Some(n) = words.windows(2).find_map(|p| {
+        if p[1].starts_with("дн") || p[1].starts_with("день") {
+            p[0].parse::<u64>().ok()
+        } else {
+            None
+        }
+    }) {
+        let end = q
+            .today
+            .checked_add_days(Days::new(n))
+            .context("Некорректный диапазон дат")?;
+        return Ok((q.today, end));
+    }
+    if !q.periods.is_empty() {
+        let (a, b) = q.range();
+        return Ok((a.parse()?, b.parse()?));
+    }
+    let days = if contains(q, &["ближай", "скоро"]) {
+        7
+    } else {
+        365
+    };
+    Ok((
+        q.today,
+        q.today
+            .checked_add_days(Days::new(days))
+            .context("Некорректная дата")?,
+    ))
+}
+
+async fn directory(db: &SqlitePool, q: &Request, birthdays: bool) -> Result<LocalFact> {
+    let address =
+        !birthdays && q.text.contains("адрес") && !contains(q, &["почт", "email", "e-mail"]);
+    if address && q.customer.is_none() {
+        return Ok(LocalFact::clarify(
+            "Уточните контрагента для поиска адреса.",
+        ));
+    }
+    if !birthdays && q.text.contains("оклад") && q.employee.is_none() {
+        return Ok(LocalFact::clarify("Уточните сотрудника для поиска оклада."));
+    }
+    let staff = q.employee.is_some()
+        || (q.customer.is_none()
+            && contains(
+                q,
+                &[
+                    "сотрудник",
+                    "работник",
+                    "коллег",
+                    "должност",
+                    "оклад",
+                    "персонал",
+                ],
+            ));
+    let clients = q.customer.is_some()
+        || (q.employee.is_none()
+            && (!staff || birthdays && contains(q, &["клиент", "контрагент", "покупател"])));
+    let salary = !birthdays && q.employee.is_some() && q.text.contains("оклад");
+    let mut fact = LocalFact::table(
+        if birthdays {
+            &["Дата", "Имя", "Категория"]
+        } else if staff {
+            &["Сотрудник", "Должность", "Телефон"]
+        } else {
+            &["Контрагент", "Контактное лицо", "Телефон", "Почта"]
+        },
+        &[],
+    );
+    if salary {
+        fact.columns.push("Оклад".into());
+    }
+    if address {
+        fact.columns.push("Адрес".into());
+    }
+    let mut people = vec![];
+    if staff {
+        fact.sources
+            .extend(["Catalog_Сотрудники".into(), "Catalog_ФизическиеЛица".into()]);
+        people = sqlx::query("
+            SELECT s.Description, s.Должность AS role, coalesce(p.Телефон,'') AS phone,
+                   substr(p.ДатаРождения,1,10) AS dob, 'Сотрудник' AS kind,
+                   CASE WHEN ?3 THEN cast(s.Оклад AS TEXT) END AS salary
+            FROM Catalog_Сотрудники s LEFT JOIN Catalog_ФизическиеЛица p ON p.Ref_Key=s.ФизическоеЛицо_Key
+            WHERE (?1 IS NULL OR s.Ref_Key=?1) AND (?2 IS NULL OR s.Организация_Key=?2)
+            ORDER BY s.Description")
+            .bind(&q.employee).bind(&q.org).bind(salary).fetch_all(db).await?;
+    }
+    if clients {
+        fact.sources.push(CUSTOMERS.into());
+        if q.org.is_some() {
+            fact.sources.push(ORDERS.into());
+        }
+        let contact_only =
+            contains(q, &["контактн", "организац"]) && q.customer.is_none() && !birthdays;
+        people.extend(sqlx::query("
+            SELECT c.Description, coalesce(c.КонтактноеЛицо,'') AS role, coalesce(c.Телефон,'') AS phone,
+                   coalesce(c.ЭлектроннаяПочта,'') AS email, substr(c.ДатаРождения,1,10) AS dob, 'Клиент' AS kind,
+                   CASE WHEN ?5 THEN coalesce(c.Адрес,'') END AS address
+            FROM Catalog_Контрагенты c
+            WHERE lower(cast(c.DeletionMark AS TEXT)) IN ('0','false')
+              AND (?1 IS NULL OR c.Ref_Key=?1) AND c.ТипКонтрагента LIKE ?2
+              AND (NOT ?3 OR trim(c.КонтактноеЛицо)<>'')
+              AND (?4 IS NULL OR EXISTS (SELECT 1 FROM Document_ЗаказКлиента o
+                   WHERE o.Контрагент_Key=c.Ref_Key AND o.Организация_Key=?4
+                     AND lower(cast(o.Posted AS TEXT)) IN ('1','true')
+                     AND lower(cast(o.DeletionMark AS TEXT)) IN ('0','false')))
+            ORDER BY c.Description")
+            .bind(&q.customer).bind(customer_kind(q)).bind(contact_only).bind(&q.org).bind(address)
+            .fetch_all(db).await?);
+    }
+    if birthdays {
+        let (start, end) = birthday_range(q)?;
+        let phones = contains(q, &["телефон", "контакт"]);
+        if phones {
+            fact.columns.push("Телефон".into());
+        }
+        for person in people {
+            let Some(dob) = person
+                .try_get::<Option<&str>, _>("dob")?
+                .and_then(|s| s.parse::<NaiveDate>().ok())
+            else {
+                continue;
+            };
+            if dob.year() <= 1 {
+                continue;
+            }
+            if let Some(date) = (start.year()..=end.year())
+                .filter_map(|year| dob.with_year(year))
+                .find(|d| *d >= start && *d <= end && *d >= dob)
+            {
+                let mut row = vec![
+                    date.to_string(),
+                    person.try_get("Description")?,
+                    person.try_get("kind")?,
+                ];
+                if phones {
+                    row.push(person.try_get("phone")?);
+                }
+                fact.rows.push(row);
+            }
+        }
+        fact.rows.sort();
+        fact.answer = format!("Дни рождения с {start} по {end}: {}.", fact.rows.len());
+    } else {
+        for person in people {
+            let mut row = vec![
+                person.try_get("Description")?,
+                person.try_get("role")?,
+                person.try_get("phone")?,
+            ];
+            if !staff {
+                row.push(person.try_get("email")?);
+            }
+            if address {
+                row.push(person.try_get("address")?);
+            }
+            if salary {
+                let amount = Decimal::from_str_exact(person.try_get("salary")?)?;
+                row.push(format!("{amount:.2}"));
+            }
+            fact.rows.push(row);
+        }
+        fact.answer = format!("Найдено контактов: {}.", fact.rows.len());
+    }
+    if q.count {
+        let n = fact.rows.len();
+        count(&mut fact, "Всего", n);
+    } else {
+        if let Some(n) = q.limit {
+            fact.rows.truncate(n);
+        }
+        if fact.rows.len() == 1 {
+            fact.answer
+                .push_str(&format!(" {}", fact.rows[0].join(" · ")));
+        }
+    }
+    Ok(fact)
+}
+
+async fn duplicates(db: &SqlitePool, q: &Request) -> Result<LocalFact> {
+    let rows = sqlx::query(
+        "
+        SELECT Ref_Key, Description, coalesce(Телефон,'') AS phone,
+               coalesce(ЭлектроннаяПочта,'') AS email, coalesce(cast(ИНН AS TEXT),'') AS tax_id
+        FROM Catalog_Контрагенты WHERE lower(cast(DeletionMark AS TEXT)) IN ('0','false')
+        ORDER BY Description,Ref_Key",
+    )
+    .fetch_all(db)
+    .await?;
+    let mut fact = LocalFact::table(&["Карточка 1", "Карточка 2", "Совпадение"], &[CUSTOMERS]);
+    let mut index = BTreeMap::<_, Vec<usize>>::new();
+    let mut pairs = BTreeMap::<_, Vec<_>>::new();
+    for (i, r) in rows.iter().enumerate() {
+        let mut phone: String = r
+            .try_get::<&str, _>("phone")?
+            .chars()
+            .filter(char::is_ascii_digit)
+            .collect();
+        if phone.len() == 11 && phone.starts_with(['7', '8']) {
+            phone.remove(0);
+        }
+        for (field, key) in [
+            ("телефон", phone),
+            (
+                "почта",
+                r.try_get::<&str, _>("email")?.trim().to_lowercase(),
+            ),
+            ("ИНН", r.try_get::<&str, _>("tax_id")?.trim().to_owned()),
+        ] {
+            if key.is_empty() {
+                continue;
+            }
+            let previous = index.entry((field, key)).or_default();
+            for &j in previous.iter() {
+                pairs.entry((j, i)).or_default().push(field);
+            }
+            previous.push(i);
+        }
+    }
+    for ((a, b), reasons) in pairs {
+        if let Some(key) = &q.customer
+            && rows[a].try_get::<&str, _>("Ref_Key")? != key
+            && rows[b].try_get::<&str, _>("Ref_Key")? != key
+        {
+            continue;
+        }
+        fact.rows.push(vec![
+            rows[a].try_get("Description")?,
+            rows[b].try_get("Description")?,
+            reasons.join(", "),
+        ]);
+    }
+    fact.answer = format!(
+        "Возможные дубли: {} пар. Проверьте вручную перед объединением.",
+        fact.rows.len()
+    );
+    if let Some(n) = q.limit {
+        fact.rows.truncate(n);
+    }
+    Ok(fact)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Sensitive;
+
+    fn request(text: &str) -> Request {
+        Request {
+            text: text.into(),
+            raw: Sensitive(text.into()),
+            ops: vec![],
+            categories: vec![],
+            today: "2030-12-30".parse().unwrap(),
+            periods: vec![],
+            org: None,
+            customer: None,
+            employee: None,
+            warehouse: None,
+            product: None,
+            group: None,
+            order: None,
+            limit: None,
+            count: false,
+            clarify: None,
+        }
+    }
+
+    async fn fixture() -> Result<SqlitePool> {
+        let db = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await?;
+        sqlx::raw_sql("
+            CREATE TABLE Catalog_Контрагенты(Ref_Key,Description,ТипКонтрагента,Телефон,КонтактноеЛицо,
+                ЭлектроннаяПочта,ИНН,ДатаРождения,DeletionMark);
+            INSERT INTO Catalog_Контрагенты VALUES
+                ('a','Alpha','ЮрЛицо','+7(000)000-00-01','A-contact','a@example.test','1',NULL,'False'),
+                ('b','Beta','ФизЛицо','70000000002','','','','2000-01-01',0),
+                ('c','Gamma','ФизЛицо','8 000 000 00 02','','','','2000-01-02',0),
+                ('z','Deleted','ЮрЛицо','70000000002','','','','2000-01-01',1);
+            ALTER TABLE Catalog_Контрагенты ADD COLUMN Адрес;
+            UPDATE Catalog_Контрагенты SET Адрес='Test street' WHERE Ref_Key='a';
+            CREATE TABLE Document_ЗаказКлиента(Ref_Key,Number,Date,Posted,DeletionMark,
+                Организация_Key,Контрагент_Key,Статус,СуммаДокумента);
+            INSERT INTO Document_ЗаказКлиента VALUES
+                ('1','A1','2030-12-30T23:59:59','True',0,'x','a','open','101.20'),
+                ('2','A2','2030-12-01',1,'false','x','a','open',99),
+                ('3','B1','2030-12-02',1,0,'x','b','open',200),
+                ('4','A3','2030-12-03',0,0,'x','a','draft',500),
+                ('5','A4','2030-12-04',1,1,'x','a','open',400),
+                ('6','A5','2030-12-04',1,0,'y','a','open',300);
+        ").execute(&db).await?;
+        Ok(db)
+    }
+
+    #[tokio::test]
+    async fn largest_legal_and_customer_history_use_exact_amounts_and_scoped_count() -> Result<()> {
+        let db = fixture().await?;
+        let mut q = request("крупнейший заказ юрлица с телефоном");
+        q.org = Some("x".into());
+        let result = run(&db, &q, Operation::Largest).await?;
+        assert_eq!(result.rows.len(), 1);
+        for field in ["A1", "Alpha", "A-contact", "+7(000)000-00-01", "101.20"] {
+            assert!(result.rows[0].iter().any(|v| v == field));
+        }
+        q.customer = Some("a".into());
+        q.text = "история заказов".into();
+        let history = run(&db, &q, Operation::Orders).await?;
+        assert_eq!(history.rows.len(), 2);
+        assert!(history.answer.contains("200.20"));
+        q.periods.push(("2030-12-30".into(), "2030-12-30".into()));
+        q.count = true;
+        assert_eq!(run(&db, &q, Operation::Orders).await?.rows, [["1"]]);
+        Ok(())
+    }
+
+    async fn ledger_fixture() -> Result<SqlitePool> {
+        let db = fixture().await?;
+        sqlx::raw_sql(
+            "
+            CREATE TABLE Document_РеализацияТоваровУслуг(Number,Date,Posted,DeletionMark,
+                Организация_Key,Контрагент_Key,ЗаказКлиента_Key,СуммаДокумента);
+            INSERT INTO Document_РеализацияТоваровУслуг VALUES
+                ('R0','2030-12-01',1,0,'x','a','2',5),
+                ('R1','2030-12-30',1,0,'x','a','1','60.20'),
+                ('R2','2030-12-30',1,0,'x','a','1',41),
+                ('R3','2030-12-30',1,1,'x','a','1',50),
+                ('R4','2030-12-30',0,0,'x','a','1',20);
+            CREATE TABLE Document_ПоступлениеДенежныхСредств(Number,Date,Posted,
+                Организация_Key,Контрагент_Key,ЗаказКлиента_Key,СуммаДокумента);
+            INSERT INTO Document_ПоступлениеДенежныхСредств VALUES
+                ('P1','2030-12-30',1,'x','a','1',25.1),
+                ('P2','2030-12-30',1,'x','a','1',35),
+                ('P3','2030-12-30',0,'x','a','1',35),
+                ('P4','2030-12-30',1,'x','b','3',15);
+        ",
+        )
+        .execute(&db)
+        .await?;
+        Ok(db)
+    }
+
+    #[tokio::test]
+    async fn ledger_keeps_payments_independent_and_distinguishes_credit() -> Result<()> {
+        let db = ledger_fixture().await?;
+        let mut q = request("должники с телефонами");
+        let debt = run(&db, &q, Operation::Debt).await?;
+        assert_eq!(debt.rows.len(), 1);
+        assert!(debt.rows[0].contains(&"46.10".into()));
+        assert!(debt.rows[0].contains(&"+7(000)000-00-01".into()));
+        assert!(run(&db, &q, Operation::Reminder).await?.clarify);
+        q.customer = Some("b".into());
+        assert!(
+            run(&db, &q, Operation::Reminder)
+                .await?
+                .answer
+                .contains("переплата")
+        );
+        q.customer = Some("a".into());
+        q.periods.push(("2030-12-30".into(), "2030-12-30".into()));
+        let act = run(&db, &q, Operation::Reconciliation).await?;
+        assert_eq!(act.rows.len(), 4);
+        for field in ["5.00", "101.20", "60.10", "46.10"] {
+            assert!(act.answer.contains(field));
+        }
+        q.periods.clear();
+        q.order = Some("A1".into());
+        let draft = run(&db, &q, Operation::Reminder).await?;
+        assert!(draft.answer.contains("41.10") && draft.answer.contains("A1"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn order_details_keep_lines_separate_from_linked_documents() -> Result<()> {
+        let db = ledger_fixture().await?;
+        sqlx::raw_sql("
+            CREATE TABLE Catalog_Номенклатура(Ref_Key,Description,DeletionMark);
+            CREATE TABLE Document_ЗаказКлиента_Товары(Ref_Key,LineNumber,Номенклатура_Key,Количество,Цена,Сумма);
+            INSERT INTO Catalog_Номенклатура VALUES ('sku','Widget',0);
+            INSERT INTO Document_ЗаказКлиента_Товары VALUES ('1',1,'sku',2,50.6,101.2);
+        ").execute(&db).await?;
+        let mut q = request("сводка по заказу");
+        q.order = Some("A1".into());
+        let result = run(&db, &q, Operation::Orders).await?;
+        assert!(result.rows.iter().flatten().any(|v| v == "Widget"));
+        for field in ["R1", "P2", "41.10"] {
+            assert!(result.answer.contains(field));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn directory_scopes_employees_and_birthdays_across_new_year() -> Result<()> {
+        let db = fixture().await?;
+        sqlx::raw_sql("
+            CREATE TABLE Catalog_Сотрудники(Ref_Key,Description,ФизическоеЛицо_Key,Организация_Key,Должность,Оклад);
+            CREATE TABLE Catalog_ФизическиеЛица(Ref_Key,ДатаРождения,Телефон);
+            INSERT INTO Catalog_Сотрудники VALUES ('e','Employee','p','x','Designer',100);
+            INSERT INTO Catalog_ФизическиеЛица VALUES ('p','1990-12-31','70000000003');
+        ").execute(&db).await?;
+        let mut q = request("дни рождения сотрудников и клиентов");
+        q.periods.push(("2030-12-30".into(), "2031-01-01".into()));
+        let result = run(&db, &q, Operation::Birthdays).await?;
+        assert_eq!(result.rows.len(), 2);
+        assert!(result.rows[0].contains(&"Employee".into()));
+        assert!(result.rows[1].contains(&"Beta".into()));
+        q.employee = Some("e".into());
+        q.text = "телефон и должность".into();
+        let staff = run(&db, &q, Operation::Contacts).await?;
+        assert!(staff.rows[0].contains(&"Designer".into()));
+        assert!(staff.rows[0].contains(&"70000000003".into()));
+        assert!(!staff.answer.contains("100.00"));
+        q.employee = None;
+        q.text = "контактные лица организаций".into();
+        let orgs = run(&db, &q, Operation::Contacts).await?;
+        assert_eq!(orgs.rows.len(), 1);
+        assert!(orgs.rows[0].contains(&"A-contact".into()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn customer_address_is_returned_only_for_a_targeted_request() -> Result<()> {
+        let db = fixture().await?;
+        let mut q = request("адрес клиента");
+        assert!(run(&db, &q, Operation::Contacts).await?.clarify);
+        q.customer = Some("a".into());
+        assert!(run(&db, &q, Operation::Contacts).await?.rows[0].contains(&"Test street".into()));
+        q.text = "телефон клиента".into();
+        assert!(!run(&db, &q, Operation::Contacts).await?.rows[0].contains(&"Test street".into()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn duplicate_pairs_ignore_empty_values_and_deleted_cards() -> Result<()> {
+        let db = fixture().await?;
+        let result = run(&db, &request("дубли"), Operation::Duplicates).await?;
+        assert_eq!(result.rows.len(), 1);
+        for name in ["Beta", "Gamma"] {
+            assert!(result.rows[0].contains(&name.into()));
+        }
+        Ok(())
+    }
+}

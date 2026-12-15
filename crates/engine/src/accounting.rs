@@ -1,0 +1,735 @@
+use crate::{LocalFact, Operation, Operation::*, Request};
+use anyhow::Result;
+use rust_decimal::{Decimal, RoundingStrategy};
+use sqlx::{Row, SqlitePool, sqlite::SqliteRow};
+use std::collections::{BTreeMap, HashSet};
+
+const REALIZATIONS: &str = "Document_РеализацияТоваровУслуг";
+const ORDERS: &str = "Document_ЗаказКлиента";
+const LINES: &str = "Document_ЗаказКлиента_Товары";
+const ITEMS: &str = "Catalog_Номенклатура";
+const ORGANIZATIONS: &str = "Catalog_Организации";
+const EMPLOYEES: &str = "Catalog_Сотрудники";
+const WAREHOUSES: &str = "Catalog_Склады";
+const STOCK: &str = "AccumulationRegister_ТоварыНаСкладах";
+const PAYROLL: &str = "Document_НачислениеЗарплаты";
+
+async fn active(db: &SqlitePool, table: &str, alias: &str) -> Result<String> {
+    let columns = sqlx::query_scalar::<_, String>("SELECT lower(name) FROM pragma_table_info(?)")
+        .bind(table)
+        .fetch_all(db)
+        .await?;
+    let mut predicate = String::new();
+    for column in columns {
+        let valid = match column.as_str() {
+            "posted" => "('1','1.0','true')",
+            "deletionmark" => "('0','0.0','false')",
+            _ => continue,
+        };
+        predicate.push_str(&format!(
+            " AND lower(CAST({alias}.{column} AS TEXT)) IN {valid}"
+        ));
+    }
+    Ok(predicate)
+}
+
+fn number(row: &SqliteRow, field: &str) -> Result<Decimal> {
+    Ok(row.try_get::<&str, _>(field)?.parse()?)
+}
+
+fn money(value: Decimal) -> String {
+    format!(
+        "{:.2}",
+        value.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero)
+    )
+}
+
+fn periods(q: &Request) -> Vec<(&str, &str)> {
+    if q.periods.is_empty() {
+        vec![q.range()]
+    } else {
+        q.periods
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect()
+    }
+}
+
+fn summary(fact: &mut LocalFact, definition: &str) {
+    let mut lines = vec![definition.to_owned()];
+    if fact.rows.is_empty() {
+        lines.push("Нет подходящих записей.".into());
+    }
+    for row in fact.rows.iter().take(5) {
+        lines.push(
+            fact.columns
+                .iter()
+                .zip(row)
+                .map(|(k, v)| format!("{k}: {v}"))
+                .collect::<Vec<_>>()
+                .join("; "),
+        );
+    }
+    if fact.rows.len() > 5 {
+        lines.push(format!("Всего строк в таблице: {}.", fact.rows.len()));
+    }
+    fact.answer = lines.join("\n");
+}
+
+#[derive(Default)]
+struct Totals {
+    amount: Decimal,
+    cost: Decimal,
+    quantity: Decimal,
+    documents: HashSet<String>,
+}
+
+fn has(q: &Request, terms: &[&str]) -> bool {
+    terms.iter().any(|term| q.text.contains(term))
+}
+
+fn by_org(q: &Request) -> bool {
+    q.org.is_none()
+        && has(
+            q,
+            &[
+                "по организац",
+                "организациям",
+                "по компани",
+                "обеих организац",
+                "каждой организац",
+                "между организац",
+            ],
+        )
+}
+
+fn bucket(q: &Request, op: Operation) -> &'static str {
+    if has(q, &["по дням", "ежеднев", "поднев"]) {
+        "substr(r.Date,1,10)"
+    } else if has(q, &["по квартал", "поквартал"]) {
+        "substr(r.Date,1,4)||'-Q'||((CAST(substr(r.Date,6,2) AS INTEGER)+2)/3)"
+    } else if has(q, &["по годам", "ежегод"]) {
+        "substr(r.Date,1,4)"
+    } else if has(q, &["по месяц", "помесяч", "ежемесяч"]) || (op == Trend && q.periods.len() <= 1)
+    {
+        "substr(r.Date,1,7)"
+    } else {
+        "''"
+    }
+}
+
+fn period_label(q: &Request, from: &str, to: &str) -> String {
+    if q.periods.is_empty() {
+        "Всё время".into()
+    } else {
+        format!("{from} — {to}")
+    }
+}
+
+fn change(before: Decimal, now: Decimal) -> String {
+    let delta = now - before;
+    let mut result = money(delta);
+    if let Some(percent) = (delta * Decimal::ONE_HUNDRED).checked_div(before) {
+        result.push_str(&format!(" ({}%)", money(percent)));
+    }
+    result
+}
+
+pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFact> {
+    if matches!(op, Stock | Shortage) {
+        return inventory(db, q, op == Shortage).await;
+    }
+    if op == Payroll {
+        return payroll(db, q).await;
+    }
+    let bucket = bucket(q, op);
+    let op = if op == Trend && q.text.contains("прибыл") {
+        Profit
+    } else if op == Trend && q.text.contains("марж") {
+        Margin
+    } else if op == Trend && q.text.contains("нацен") {
+        Markup
+    } else {
+        op
+    };
+    let (title, definition) = match op {
+        Average => ("Средний чек, ₽", "Сумма реализаций / число реализаций."),
+        Revenue | Trend => ("Выручка, ₽", "По дате проведённых реализаций."),
+        Profit => (
+            "Валовая прибыль, ₽",
+            "Сумма строк реализаций минус стоимость закупки.",
+        ),
+        Margin => ("Маржинальность, %", "Валовая прибыль / выручка × 100%."),
+        Markup => ("Наценка, %", "Валовая прибыль / стоимость закупки × 100%."),
+        Sales => (
+            "Сумма, ₽",
+            "Продажи по строкам связанных заказов на дату реализации.",
+        ),
+        _ => anyhow::bail!("Неизвестный показатель"),
+    };
+    let by_qty = has(
+        q,
+        &["количеств", "штук", "единиц", "ходов", "популярн", "чаще"],
+    );
+    let (dimension, key, name, catalog) = if by_org(q) {
+        (
+            "Организация",
+            "r.Организация_Key",
+            "d.Description",
+            ORGANIZATIONS,
+        )
+    } else if has(
+        q,
+        &[
+            "по клиент",
+            "по контрагент",
+            "топ клиент",
+            "топ контрагент",
+            "покупателям",
+        ],
+    ) {
+        (
+            "Контрагент",
+            "r.Контрагент_Key",
+            "d.Description",
+            "Catalog_Контрагенты",
+        )
+    } else if has(q, &["по менеджер", "по сотрудник", "топ менеджер"])
+    {
+        ("Менеджер", "o.Менеджер_Key", "d.Description", EMPLOYEES)
+    } else if has(q, &["по склад", "каждом склад"]) {
+        ("Склад", "l.Склад_Key", "d.Description", WAREHOUSES)
+    } else if has(
+        q,
+        &["по групп", "по категор", "категори", "группам", "топ групп"],
+    ) && q.group.is_none()
+    {
+        ("Группа", "i.Группа", "i.Группа", "")
+    } else if has(
+        q,
+        &[
+            "по товар",
+            "по номенклатур",
+            "топ товар",
+            "рейтинг товар",
+            "какие товар",
+            "какой товар",
+        ],
+    ) || (op == Sales && (q.group.is_none() || q.limit.is_some()))
+    {
+        ("Товар", "i.Ref_Key", "i.Description", "")
+    } else {
+        ("", "''", "''", "")
+    };
+    let grouped = !dimension.is_empty();
+    let lines = matches!(op, Profit | Margin | Markup | Sales)
+        || q.product.is_some()
+        || q.group.is_some()
+        || q.warehouse.is_some()
+        || matches!(dimension, "Товар" | "Группа" | "Склад");
+    let ordered = lines || q.order.is_some() || q.employee.is_some() || catalog == EMPLOYEES;
+    let compare = q.periods.len() > 1 || bucket != "''";
+    let mut fact = LocalFact::table(&["Период"], &[REALIZATIONS]);
+    if grouped {
+        fact.columns.push(dimension.into());
+    }
+    fact.columns.push(title.into());
+    if op == Sales {
+        fact.columns.push("Количество".into());
+    }
+    if compare {
+        fact.columns.push("Изменение к предыдущему периоду".into());
+    }
+
+    // Keep header measures independent of the number of order lines.
+    let mut joins = String::new();
+    let mut predicates = active(db, REALIZATIONS, "r").await?;
+    let mut fields = "CAST(r.СуммаДокумента AS TEXT) amount";
+    if ordered {
+        fact.sources.push(ORDERS.into());
+        joins.push_str(&format!(" JOIN {ORDERS} o ON o.Ref_Key=r.ЗаказКлиента_Key"));
+        predicates.push_str(&active(db, ORDERS, "o").await?);
+        predicates
+            .push_str(" AND (?5 IS NULL OR o.Number=?5) AND (?6 IS NULL OR o.Менеджер_Key=?6)");
+    }
+    if lines {
+        fact.sources.extend([LINES.into(), ITEMS.into()]);
+        joins.push_str(&format!(
+            " JOIN {LINES} l ON l.Ref_Key=o.Ref_Key JOIN {ITEMS} i ON i.Ref_Key=l.Номенклатура_Key"
+        ));
+        predicates.push_str(&active(db, LINES, "l").await?);
+        predicates.push_str(&active(db, ITEMS, "i").await?);
+        predicates.push_str(" AND (?7 IS NULL OR i.Ref_Key=?7) AND (?8 IS NULL OR i.Группа=?8) AND (?9 IS NULL OR l.Склад_Key=?9)");
+        fields = "CAST(l.Сумма AS TEXT) amount, CAST(l.Количество AS TEXT) qty, CAST(i.ЦенаЗакупки AS TEXT) cost";
+    }
+    if !catalog.is_empty() {
+        fact.sources.push(catalog.into());
+        joins.push_str(&format!(" LEFT JOIN {catalog} d ON d.Ref_Key={key}"));
+        predicates.push_str(&active(db, catalog, "d").await?);
+    }
+    let sql = format!("SELECT CAST(r.Ref_Key AS TEXT) doc, {bucket} period,
+        CAST({key} AS TEXT) id, COALESCE(CAST({name} AS TEXT),'Не указан') label, {fields}
+        FROM {REALIZATIONS} r {joins} WHERE substr(r.Date,1,10) BETWEEN ?1 AND ?2
+        AND (?3 IS NULL OR r.Организация_Key=?3) AND (?4 IS NULL OR r.Контрагент_Key=?4) {predicates}");
+    let mut previous = BTreeMap::new();
+    for (from, to) in periods(q) {
+        let mut query = sqlx::query(&sql)
+            .bind(from)
+            .bind(to)
+            .bind(&q.org)
+            .bind(&q.customer);
+        if ordered {
+            query = query.bind(&q.order).bind(&q.employee);
+        }
+        if lines {
+            query = query.bind(&q.product).bind(&q.group).bind(&q.warehouse);
+        }
+        let mut totals = BTreeMap::<(String, String, String), Totals>::new();
+        if !grouped && bucket == "''" {
+            totals.entry(Default::default()).or_default();
+        }
+        for row in query.fetch_all(db).await? {
+            let key = (
+                row.try_get("period")?,
+                row.try_get("label")?,
+                row.try_get("id")?,
+            );
+            let total = totals.entry(key).or_default();
+            total.amount += number(&row, "amount")?;
+            if op == Average {
+                total.documents.insert(row.try_get("doc")?);
+            }
+            if lines {
+                let qty = number(&row, "qty")?;
+                total.quantity += qty;
+                if matches!(op, Profit | Margin | Markup) {
+                    total.cost += qty * number(&row, "cost")?;
+                }
+            }
+        }
+        let mut ranked = Vec::new();
+        for ((period, label, id), total) in totals {
+            let profit = total.amount - total.cost;
+            let value = match op {
+                Average => total
+                    .amount
+                    .checked_div(Decimal::from(total.documents.len() as u64)),
+                Profit => Some(profit),
+                Margin => (profit * Decimal::ONE_HUNDRED).checked_div(total.amount),
+                Markup => (profit * Decimal::ONE_HUNDRED).checked_div(total.cost),
+                _ => Some(total.amount),
+            };
+            let mut cells = vec![if period.is_empty() {
+                period_label(q, from, to)
+            } else {
+                period
+            }];
+            if grouped {
+                cells.push(label);
+            }
+            cells.push(value.map_or_else(|| "не определено".into(), money));
+            if op == Sales {
+                cells.push(total.quantity.normalize().to_string());
+            }
+            if compare {
+                cells.push(match (previous.insert(id, value), value) {
+                    (Some(Some(before)), Some(now)) => change(before, now),
+                    _ => "—".into(),
+                });
+            }
+            ranked.push((
+                if op == Sales && by_qty {
+                    Some(total.quantity)
+                } else {
+                    value
+                },
+                cells,
+            ));
+        }
+        if grouped {
+            ranked.sort_by(|a, b| a.1[0].cmp(&b.1[0]).then(b.0.cmp(&a.0)));
+            if let Some(n) = q.limit {
+                ranked.truncate(n);
+            }
+        }
+        fact.rows.extend(ranked.into_iter().map(|(_, cells)| cells));
+    }
+    summary(&mut fact, definition);
+    Ok(fact)
+}
+
+async fn payroll(db: &SqlitePool, q: &Request) -> Result<LocalFact> {
+    let mut fact = LocalFact::table(&["Период"], &[PAYROLL]);
+    let mut join = String::new();
+    let mut group = "'' id, '' label";
+    let by_employee = has(
+        q,
+        &[
+            "по сотрудник",
+            "каждому",
+            "каждого",
+            "сотрудникам",
+            "по людям",
+            "по работник",
+            "кто ",
+            "у кого",
+            "сравни сотрудник",
+        ],
+    ) || q.limit.is_some();
+    if by_org(q) || by_employee {
+        let (table, key, label) = if by_org(q) {
+            (ORGANIZATIONS, "Организация_Key", "Организация")
+        } else {
+            (EMPLOYEES, "Сотрудник_Key", "Сотрудник")
+        };
+        fact.sources.push(table.into());
+        fact.columns.push(label.into());
+        group = "CAST(d.Ref_Key AS TEXT) id, d.Description label";
+        join = format!(
+            " JOIN {table} d ON d.Ref_Key=r.{key} {}",
+            active(db, table, "d").await?
+        );
+    }
+    let bucket = bucket(q, Payroll).replace("r.Date", "r.Период");
+    let compare = q.periods.len() > 1 || bucket != "''";
+    let titles = ["Начислено, ₽", "НДФЛ, ₽", "К выплате, ₽"];
+    let metric = if has(q, &["на руки", "к выплат"]) {
+        2
+    } else if q.text.contains("ндфл") {
+        1
+    } else {
+        0
+    };
+    fact.columns.extend(titles.map(str::to_owned));
+    if compare {
+        fact.columns.push(format!("Изменение ({})", titles[metric]));
+    }
+    let sql = format!(
+        "SELECT {bucket} period, {group}, CAST(r.Начислено AS TEXT) gross,
+        CAST(r.НДФЛ AS TEXT) tax, CAST(r.КВыплате AS TEXT) net FROM {PAYROLL} r {join}
+        WHERE substr(r.Период,1,10) BETWEEN ?1 AND ?2 AND (?3 IS NULL OR r.Организация_Key=?3)
+        AND (?4 IS NULL OR r.Сотрудник_Key=?4) {}",
+        active(db, PAYROLL, "r").await?
+    );
+    let mut previous = BTreeMap::new();
+    for (from, to) in periods(q) {
+        let mut totals = BTreeMap::<(String, String, String), [Decimal; 3]>::new();
+        let rows = sqlx::query(&sql)
+            .bind(from)
+            .bind(to)
+            .bind(&q.org)
+            .bind(&q.employee)
+            .fetch_all(db)
+            .await?;
+        for row in rows {
+            let key = (
+                row.try_get("period")?,
+                row.try_get("label")?,
+                row.try_get("id")?,
+            );
+            let total = totals.entry(key).or_default();
+            for (dest, field) in total.iter_mut().zip(["gross", "tax", "net"]) {
+                *dest += number(&row, field)?;
+            }
+        }
+        let mut ranked = Vec::new();
+        for ((period, label, id), total) in totals {
+            let mut cells = vec![if period.is_empty() {
+                period_label(q, from, to)
+            } else {
+                period
+            }];
+            if !join.is_empty() {
+                cells.push(label);
+            }
+            cells.extend(total.map(money));
+            let value = total[metric];
+            if compare {
+                cells.push(
+                    previous
+                        .insert(id, value)
+                        .map_or_else(|| "—".into(), |before| change(before, value)),
+                );
+            }
+            ranked.push((value, cells));
+        }
+        ranked.sort_by(|a, b| a.1[0].cmp(&b.1[0]).then(b.0.cmp(&a.0)));
+        if let Some(n) = q.limit {
+            ranked.truncate(n);
+        }
+        fact.rows.extend(ranked.into_iter().map(|(_, cells)| cells));
+    }
+    summary(
+        &mut fact,
+        "Фактические начисления по периоду начисления. ФОТ — сумма начисленного до НДФЛ.",
+    );
+    Ok(fact)
+}
+
+async fn inventory(db: &SqlitePool, q: &Request, shortage: bool) -> Result<LocalFact> {
+    if !shortage
+        && (q.org.is_some() || q.customer.is_some() || q.employee.is_some() || q.order.is_some())
+    {
+        return Ok(LocalFact::clarify(
+            "В регистре нет разбивки по организациям, клиентам или заказам. Показать общий остаток по складам?",
+        ));
+    }
+    let mut fact = LocalFact::table(
+        &["На конец дня", "Склад", "Товар", "Остаток"],
+        &[STOCK, ITEMS, WAREHOUSES],
+    );
+    let mut movements = format!(
+        "SELECT a.Склад_Key, a.Номенклатура_Key, a.RecordType kind,
+        CAST(a.Количество AS TEXT) qty FROM {STOCK} a WHERE substr(a.Period,1,10)<=?1 {}",
+        active(db, STOCK, "a").await?
+    );
+    if shortage {
+        fact.sources
+            .extend([ORDERS.into(), LINES.into(), REALIZATIONS.into()]);
+        fact.columns
+            .extend(["Потребность".into(), "К закупке".into()]);
+        // Union movements with demand instead of multiplying movements by open lines.
+        movements.push_str(&format!(
+            " UNION ALL SELECT l.Склад_Key, l.Номенклатура_Key, 'Demand',
+            CAST(l.Количество AS TEXT) FROM {ORDERS} o JOIN {LINES} l ON l.Ref_Key=o.Ref_Key
+            WHERE substr(o.Date,1,10)<=?1 {} {}
+            AND o.Статус NOT IN ('Отменен','Отменён','Закрыт','Выполнен','Отгружен')
+            AND NOT EXISTS (SELECT 1 FROM {REALIZATIONS} r WHERE r.ЗаказКлиента_Key=o.Ref_Key
+                AND substr(r.Date,1,10)<=?1 {})
+            AND (?5 IS NULL OR o.Организация_Key=?5) AND (?6 IS NULL OR o.Контрагент_Key=?6)
+            AND (?7 IS NULL OR o.Менеджер_Key=?7) AND (?8 IS NULL OR o.Number=?8)",
+            active(db, ORDERS, "o").await?,
+            active(db, LINES, "l").await?,
+            active(db, REALIZATIONS, "r").await?
+        ));
+    }
+    let sql = format!(
+        "SELECT CAST(w.Ref_Key AS TEXT) warehouse, CAST(i.Ref_Key AS TEXT) product,
+        w.Description place, i.Description item, m.kind, m.qty FROM ({movements}) m
+        JOIN {ITEMS} i ON i.Ref_Key=m.Номенклатура_Key JOIN {WAREHOUSES} w ON w.Ref_Key=m.Склад_Key
+        WHERE (?2 IS NULL OR w.Ref_Key=?2) AND (?3 IS NULL OR i.Ref_Key=?3)
+        AND (?4 IS NULL OR i.Группа=?4) AND i.Группа!='Услуги' {} {}",
+        active(db, ITEMS, "i").await?,
+        active(db, WAREHOUSES, "w").await?
+    );
+    let today = q.today.to_string();
+    let mut definition = if shortage {
+        "К закупке — положительная разница потребности и общего остатка по товару на каждом складе. Учитываются открытые заказы без проведённой реализации по текущему статусу, без услуг и страхового запаса."
+    } else {"Остаток на конец дня: приход минус расход."}.to_owned();
+    for (_, end) in periods(q) {
+        let day = if q.periods.is_empty() {
+            today.as_str()
+        } else {
+            end
+        };
+        let mut query = sqlx::query(&sql)
+            .bind(day)
+            .bind(&q.warehouse)
+            .bind(&q.product)
+            .bind(&q.group);
+        if shortage {
+            query = query
+                .bind(&q.org)
+                .bind(&q.customer)
+                .bind(&q.employee)
+                .bind(&q.order);
+        }
+        let mut balances = BTreeMap::<(String, String, String, String), (Decimal, Decimal)>::new();
+        for row in query.fetch_all(db).await? {
+            let key = (
+                row.try_get("place")?,
+                row.try_get("item")?,
+                row.try_get("warehouse")?,
+                row.try_get("product")?,
+            );
+            let (on_hand, need) = balances.entry(key).or_default();
+            let qty = number(&row, "qty")?;
+            match row.try_get::<&str, _>("kind")? {
+                "Receipt" => *on_hand += qty,
+                "Expense" => *on_hand -= qty,
+                "Demand" => *need += qty,
+                _ => anyhow::bail!("Неизвестный вид движения"),
+            }
+        }
+        let mut rows = Vec::new();
+        let mut sum = Decimal::ZERO;
+        for ((place, item, _, _), (on_hand, need)) in balances {
+            if shortage && (need <= Decimal::ZERO || need <= on_hand) {
+                continue;
+            }
+            let mut cells = vec![day.into(), place, item, on_hand.normalize().to_string()];
+            if shortage {
+                cells.extend([
+                    need.normalize().to_string(),
+                    (need - on_hand).normalize().to_string(),
+                ]);
+            }
+            sum += on_hand;
+            rows.push((if shortage { need - on_hand } else { on_hand }, cells));
+        }
+        if shortage || q.limit.is_some() {
+            rows.sort_by_key(|r| std::cmp::Reverse(r.0));
+        }
+        if let Some(n) = q.limit {
+            rows.truncate(n);
+        }
+        if !shortage && q.product.is_some() {
+            definition.push_str(&format!(" Всего на {day}: {}.", sum.normalize()));
+        }
+        fact.rows.extend(rows.into_iter().map(|(_, cells)| cells));
+    }
+    summary(&mut fact, &definition);
+    Ok(fact)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(text: &str) -> Request {
+        Request {
+            text: text.into(),
+            raw: crate::Sensitive(text.into()),
+            ops: vec![],
+            categories: vec![],
+            today: "2025-02-01".parse().unwrap(),
+            periods: vec![("2025-01-01".into(), "2025-01-31".into())],
+            org: None,
+            customer: None,
+            employee: None,
+            warehouse: None,
+            product: None,
+            group: None,
+            order: None,
+            limit: None,
+            count: false,
+            clarify: None,
+        }
+    }
+
+    async fn database(sql: &str) -> Result<SqlitePool> {
+        let db = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await?;
+        sqlx::raw_sql(sql).execute(&db).await?;
+        Ok(db)
+    }
+
+    const SALES: &str = "
+        CREATE TABLE Document_РеализацияТоваровУслуг(Ref_Key, Date, Posted, DeletionMark,
+            ЗаказКлиента_Key, Организация_Key, Контрагент_Key, СуммаДокумента);
+        INSERT INTO Document_РеализацияТоваровУслуг VALUES
+            ('r1','2025-01-31T23:59:59',1,0,'o1','a','c','110.10'),
+            ('r2','2025-01-01',1,0,'o2','b','c','0.20'),
+            ('r3','2025-01-31',0,0,'o3','a','c',900),
+            ('r4','2025-01-31',1,1,'o4','a','c',900),
+            ('r5','2025-02-01',1,0,'o5','a','c',100);";
+
+    const LINES: &str = "
+        CREATE TABLE Document_ЗаказКлиента(Ref_Key, Number, Date, Posted, DeletionMark,
+            Статус, Организация_Key, Контрагент_Key, Менеджер_Key);
+        INSERT INTO Document_ЗаказКлиента VALUES
+            ('o1','001','2024-12-01',1,0,'Закрыт','a','c','m'),
+            ('o2','002','2024-12-01',1,0,'Закрыт','b','c','m');
+        CREATE TABLE Catalog_Номенклатура(Ref_Key, Description, Группа, ЦенаЗакупки, DeletionMark);
+        INSERT INTO Catalog_Номенклатура VALUES
+            ('p','Тест','Товары','15.025',0),('s','Работа','Услуги',0,0),('x','Удалён','Товары',1,1);
+        CREATE TABLE Document_ЗаказКлиента_Товары(Ref_Key, Номенклатура_Key, Склад_Key, Количество, Сумма);
+        INSERT INTO Document_ЗаказКлиента_Товары VALUES
+            ('o1','p','w',2,'60.10'),('o1','s','',1,50),('o2','s','',3,'0.20'),('o1','x','w',100,999);";
+
+    #[tokio::test]
+    async fn profit_and_ratios_use_linked_lines_and_sales_rank_numerically() -> Result<()> {
+        let db = database(&format!("{SALES}{LINES}")).await?;
+        let mut q = request("валовая прибыль");
+        assert!(run(&db, &q, Profit).await?.answer.contains("80.25"));
+        assert!(run(&db, &q, Revenue).await?.answer.contains("110.30"));
+        q.text = "топ товаров по количеству".into();
+        q.limit = Some(1);
+        let sales = run(&db, &q, Sales).await?;
+        assert_eq!(sales.rows.len(), 1);
+        assert!(sales.rows[0].contains(&"Работа".to_string()));
+        q.text = "по сумме".into();
+        assert!(run(&db, &q, Sales).await?.rows[0].contains(&"Тест".to_string()));
+        q.product = Some("p".into());
+        assert!(run(&db, &q, Margin).await?.answer.contains("50.00"));
+        assert!(run(&db, &q, Markup).await?.answer.contains("100.00"));
+        q.product = None;
+        q.group = Some("Услуги".into());
+        assert!(run(&db, &q, Markup).await?.answer.contains("не определено"));
+        q.warehouse = Some("w".into());
+        assert!(run(&db, &q, Revenue).await?.answer.contains("0.00"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn revenue_uses_posted_headers_and_inclusive_dates() -> Result<()> {
+        let db = database(SALES).await?;
+        let mut q = request("выручка");
+        assert!(run(&db, &q, Revenue).await?.answer.contains("110.30"));
+        assert!(run(&db, &q, Average).await?.answer.contains("55.15"));
+        q.org = Some("a".into());
+        assert!(run(&db, &q, Revenue).await?.answer.contains("110.10"));
+        q.periods.push(("2025-02-01".into(), "2025-02-28".into()));
+        let comparison = run(&db, &q, Trend).await?;
+        assert_eq!(comparison.rows.len(), 2);
+        assert!(comparison.answer.contains("-10.10"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stock_uses_all_movements_to_end_of_day_and_shortage_is_per_warehouse() -> Result<()> {
+        let db = database(&format!("{SALES}{LINES}
+            CREATE TABLE Catalog_Склады(Ref_Key,Description);
+            INSERT INTO Catalog_Склады VALUES ('w','Первый'),('z','Второй');
+            CREATE TABLE AccumulationRegister_ТоварыНаСкладах(Period,RecordType,Номенклатура_Key,Склад_Key,Количество);
+            INSERT INTO AccumulationRegister_ТоварыНаСкладах VALUES
+                ('2024-12-01','Receipt','p','w',4),('2025-01-31 23:59:59','Expense','p','w','1.25'),
+                ('2025-01-31','Receipt','p','z',40),('2025-02-01','Receipt','p','w',90);
+            INSERT INTO Document_ЗаказКлиента VALUES
+                ('new','003','2025-01-01',1,0,'Открыт','a','c','m'),
+                ('void','004','2025-01-01',0,0,'Открыт','a','c','m');
+            INSERT INTO Document_ЗаказКлиента_Товары VALUES
+                ('new','p','w',3,90),('new','p','w',2,60),('new','s','',9,90),('void','p','w',100,1);")).await?;
+        let mut q = request("остатки по складам");
+        let stock = run(&db, &q, Stock).await?;
+        assert_eq!(stock.rows.len(), 2);
+        assert!(stock.answer.contains("2.75"));
+        let shortage = run(&db, &q, Shortage).await?;
+        assert_eq!(shortage.rows.len(), 1);
+        assert_eq!(shortage.rows[0].last().unwrap(), "2.25");
+        q.warehouse = Some("z".into());
+        assert!(run(&db, &q, Shortage).await?.rows.is_empty());
+        q.warehouse = Some("w".into());
+        q.periods.clear();
+        assert!(run(&db, &q, Stock).await?.answer.contains("92.75"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn payroll_uses_accruals_without_flags_or_catalog_salary() -> Result<()> {
+        let db = database("
+            CREATE TABLE Catalog_Сотрудники(Ref_Key,Description,Оклад);
+            INSERT INTO Catalog_Сотрудники VALUES ('e','Первый',999),('f','Второй',900);
+            CREATE TABLE Document_НачислениеЗарплаты(Период,Организация_Key,Сотрудник_Key,Начислено,НДФЛ,КВыплате);
+            INSERT INTO Document_НачислениеЗарплаты VALUES
+                ('2025-01-01','a','e',100,13,87),('2025-01-01','b','f',200,26,174),
+                ('2025-02-01','a','e',120,16,104);").await?;
+        let mut q = request("зарплата по сотрудникам");
+        let pay = run(&db, &q, Payroll).await?;
+        assert_eq!(pay.rows.len(), 2);
+        assert!(pay.rows[0].contains(&"Второй".to_string()));
+        q.text = "фот".into();
+        assert!(run(&db, &q, Payroll).await?.answer.contains("300.00"));
+        q.org = Some("a".into());
+        q.employee = Some("e".into());
+        q.periods.push(("2025-02-01".into(), "2025-02-28".into()));
+        let pay = run(&db, &q, Payroll).await?;
+        assert!(pay.answer.contains("87.00"));
+        assert!(pay.answer.contains("16.00"));
+        assert!(pay.answer.contains("104.00"));
+        assert!(pay.answer.contains("20.00"));
+        Ok(())
+    }
+}
