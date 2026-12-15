@@ -1,7 +1,8 @@
 use crate::{App, model::*};
 use anyhow::{Result, ensure};
 use engine::{DisclosureGuard, DisclosureRisk, LocalFact, Operation, RequestScopedRef, SafeIntent};
-use gateway::{Composition, GatewayCallStats, Presentation};
+use gateway::{Claim, Composition, Focus, GatewayCallStats, Goal, Presentation};
+use rust_decimal::Decimal;
 use uuid::Uuid;
 
 struct QueryPlan(Vec<Operation>);
@@ -18,6 +19,7 @@ impl QueryPlan {
 
 struct ValidatedResponse {
     order: Vec<usize>,
+    claims: Vec<Claim>,
     presentation: Presentation,
 }
 
@@ -25,31 +27,112 @@ impl ValidatedResponse {
     fn local_default(count: usize) -> Self {
         Self {
             order: (0..count).collect(),
+            claims: vec![],
             presentation: Presentation::SummaryFirst,
         }
     }
 
     fn validate(composition: Composition, count: usize) -> Result<Self> {
         ensure!(
-            composition.order.len() == count && (0..count).all(|i| composition.order.contains(&i)),
+            composition.claims.len() == count
+                && composition.order.len() == count
+                && (0..count).all(|i| composition.order.contains(&i)),
             "Unknown or repeated fact"
         );
         Ok(Self {
             order: composition.order,
+            claims: composition.claims,
             presentation: composition.presentation,
         })
     }
 }
 
+fn statement(fact: &LocalFact, claim: Claim) -> Result<String> {
+    use Claim::*;
+    let describe = |row: &Vec<String>| {
+        fact.columns
+            .iter()
+            .zip(row)
+            .map(|(k, v)| format!("{k}: {v}"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    let text = match claim {
+        Range | Peak | Low | Breakdown => {
+            let col = fact
+                .metric
+                .ok_or_else(|| anyhow::anyhow!("missing metric"))?;
+            let label = &fact.columns[col];
+            let mut values = Vec::new();
+            for row in &fact.rows {
+                if row[col] != "не определено" {
+                    values.push((row[col].parse::<Decimal>()?, row));
+                }
+            }
+            if values.is_empty() {
+                return Ok(fact.answer.clone());
+            }
+            let low = values.iter().min_by_key(|x| x.0).unwrap();
+            let high = values.iter().max_by_key(|x| x.0).unwrap();
+            let basis = fact.answer.lines().next().unwrap_or_default();
+            let analysis = match claim {
+                Range if values.len() > 1 => format!(
+                    "{label} — диапазон в выборке: от {} до {}.",
+                    low.1[col], high.1[col]
+                ),
+                Peak => format!("Максимум в выборке ({label}): {}.", describe(high.1)),
+                Low => format!("Минимум в выборке ({label}): {}.", describe(low.1)),
+                _ => fact
+                    .rows
+                    .iter()
+                    .take(5)
+                    .map(describe)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            };
+            format!("{analysis}\n{basis}")
+        }
+        DueDate | Proof => match &fact.reminder {
+            Some(opening) if claim == Proof => format!(
+                "{opening} Просим оплатить долг или прислать подтверждение оплаты. Спасибо!"
+            ),
+            Some(opening) => {
+                format!("{opening} Пожалуйста, сообщите планируемую дату оплаты. Спасибо!")
+            }
+            None => fact.answer.clone(),
+        },
+        First => match fact.rows.first() {
+            Some(row) => format!("Первая запись: {}.\n{}", describe(row), fact.answer),
+            None => fact.answer.clone(),
+        },
+        Coverage => format!("{}\nСтрок в выборке: {}.", fact.answer, fact.rows.len()),
+        Sources => format!("{}\nОснование: {}.", fact.answer, fact.sources.join(", ")),
+        Check => format!(
+            "{}\nПеред использованием сверьте результат с исходными записями.",
+            fact.answer
+        ),
+    };
+    Ok(text)
+}
+
 fn bind(out: &mut LocalAnswer, mut facts: Vec<LocalFact>, plan: &ValidatedResponse) -> Result<()> {
     let mut answers = Vec::new();
-    for &i in &plan.order {
+    for (position, &i) in plan.order.iter().enumerate() {
         let fact = std::mem::take(&mut facts[i]);
         if fact.clarify {
             out.status = Status::Clarify;
             out.clarification_required = true;
         }
-        if !fact.answer.is_empty() {
+        if let Some(&claim) = plan.claims.get(position) {
+            let text = statement(&fact, claim)?;
+            out.trace.claims.push(BoundClaim {
+                fact: i,
+                predicate: format!("{claim:?}"),
+                metric: fact.metric,
+                statement: text.clone(),
+            });
+            answers.push(text);
+        } else if !fact.answer.is_empty() {
             answers.push(fact.answer)
         }
         out.warnings.extend(fact.warnings);
@@ -125,7 +208,7 @@ fn bind(out: &mut LocalAnswer, mut facts: Vec<LocalFact>, plan: &ValidatedRespon
     Ok(())
 }
 
-pub async fn ask(app: &App, question: String) -> Result<LocalAnswer> {
+pub async fn ask(app: &App, gw: &gateway::Gateway, question: String) -> Result<LocalAnswer> {
     let id = Uuid::new_v4();
     let scoped_ref = RequestScopedRef::from_nonce(id.as_u128());
     let mut q = engine::parse(question, app.today);
@@ -150,10 +233,12 @@ pub async fn ask(app: &App, question: String) -> Result<LocalAnswer> {
             decision: "Только локальная обработка".into(),
             ..Trace::default()
         },
-        llm: LlmMetrics::default(),
+        llm: LlmMetrics {
+            source: "local".into(),
+            ..Default::default()
+        },
     };
     let (provider_name, model_name, min_group) = {
-        let gw = app.gateway.read().await;
         (
             gw.provider().to_owned(),
             gw.model().to_owned(),
@@ -188,41 +273,36 @@ pub async fn ask(app: &App, question: String) -> Result<LocalAnswer> {
             out.answer =
                 "Не удалось определить операцию. Укажите показатель, объект и период.".into();
         }
-        if app.gateway.read().await.blocked(id).await.is_err() {
+        if gw.blocked(id).await.is_err() {
             out.warnings
                 .push("Не удалось сохранить локальное решение политики.".into())
         }
         return Ok(out);
     };
-    let plan_ctx = format!(
-        "periods={};filter={};count={}",
-        q.periods.len().min(9),
-        u8::from(
-            q.org.is_some()
-                || q.customer.is_some()
-                || q.employee.is_some()
-                || q.warehouse.is_some()
-                || q.product.is_some()
-                || q.order.is_some()
-        ),
-        u8::from(q.count)
-    );
+    let goal = if q.count {
+        Goal::Count
+    } else if q.limit.is_some() {
+        Goal::Rank
+    } else if q.periods.len() > 1 {
+        Goal::Compare
+    } else {
+        Goal::Result
+    };
     let mut stats = GatewayCallStats::default();
     let planned = {
-        let gw = app.gateway.read().await;
-        gw.plan_with_context(id, intent.ops(), &plan_ctx)
+        gw.plan_with_context(id, intent.ops(), goal, &mut stats)
             .await
-            .and_then(|(ops, meta)| {
-                stats.add_meta(&meta, !is_mock);
-                QueryPlan::validate(ops, intent.ops())
-            })
+            .and_then(|(ops, focus)| Ok((QueryPlan::validate(ops, intent.ops())?, focus)))
     };
     let local = planned.is_err();
-    let plan = planned.unwrap_or_else(|_| {
+    let (plan, focus) = planned.unwrap_or_else(|_| {
         out.warnings
             .push("План провайдера недоступен или отклонён. Выполнен локальный расчёт.".into());
-        QueryPlan(intent.ops().to_vec())
+        (QueryPlan(intent.ops().to_vec()), Focus::Evidence)
     });
+    if !local {
+        out.trace.focus = format!("{focus:?}");
+    }
     out.trace.plan = plan.0.iter().map(|op| format!("{op:?}")).collect();
     let mut facts = Vec::new();
     for &op in &plan.0 {
@@ -257,20 +337,13 @@ pub async fn ask(app: &App, question: String) -> Result<LocalAnswer> {
         }
     }
     let mut response = ValidatedResponse::local_default(facts.len());
-    if !local && !facts.iter().any(|f| f.clarify) {
-        let compose_ctx = format!(
-            "facts={};rows={}",
-            facts.len().min(9),
-            u8::from(facts.iter().any(|f| !f.rows.is_empty()))
-        );
-        let gw = app.gateway.read().await;
+    let clarify = facts.iter().any(|f| f.clarify);
+    if !local && !clarify {
         match gw
-            .compose_with_context(id, &plan.0, &compose_ctx)
+            .compose_with_context(id, &plan.0, goal, focus, &mut stats)
             .await
-            .and_then(|(c, meta)| {
-                stats.add_meta(&meta, !is_mock);
-                ValidatedResponse::validate(c, facts.len())
-            }) {
+            .and_then(|c| ValidatedResponse::validate(c, facts.len()))
+        {
             Ok(validated) => response = validated,
             Err(_) => out.warnings.push(
                 "Ответ модели отклонён или недоступен. Структура сформирована локально.".into(),
@@ -278,6 +351,10 @@ pub async fn ask(app: &App, question: String) -> Result<LocalAnswer> {
         }
     }
     bind(&mut out, facts, &response)?;
+    let answer_valid = !out.trace.claims.is_empty();
+    let fallback = local || (!clarify && !answer_valid);
+    let validated = u64::from(!local) + u64::from(answer_valid);
+    let attempts = stats.attempts;
     out.llm = LlmMetrics {
         provider: provider_name.clone(),
         model: out.llm.model,
@@ -286,7 +363,24 @@ pub async fn ask(app: &App, question: String) -> Result<LocalAnswer> {
         completion_tokens: stats.completion_tokens,
         total_tokens: stats.total_tokens,
         network_calls: stats.network_calls,
-        payload_verified: !local,
+        payload_verified: !local && answer_valid,
+        source: if fallback {
+            "fallback"
+        } else if clarify {
+            "local"
+        } else if is_mock {
+            "mock"
+        } else {
+            "model"
+        }
+        .into(),
+        fallback,
+        attempts,
+        responses: stats.responses,
+        validated,
+        failures: attempts - validated,
+        plan_valid: !local,
+        answer_valid,
     };
     let policy_note = match disclosure {
         Ok(_) => "агрегат прошёл min_group",
@@ -303,25 +397,7 @@ pub async fn ask(app: &App, question: String) -> Result<LocalAnswer> {
     } else {
         out.trace.decision =
             format!("Разрешён только словарь операций; факты не раскрываются · {policy_note}");
-        match app
-            .gateway
-            .read()
-            .await
-            .audit()
-            .await
-            .and_then(|s| audit_entries(&s))
-        {
-            Ok(entries) => {
-                out.trace.audit_ids = entries
-                    .into_iter()
-                    .filter(|e| e.request_id == out.request_id)
-                    .map(|e| e.audit_id)
-                    .collect()
-            }
-            Err(_) => out
-                .warnings
-                .push("Не удалось прочитать журнал. Проверьте локальный JSONL.".into()),
-        }
+        out.trace.audit_ids = stats.audit_ids;
     }
     Ok(out)
 }
@@ -337,6 +413,32 @@ pub fn audit_entries(raw: &str) -> Result<Vec<AuditEntry>> {
 mod tests {
     use super::*;
     #[test]
+    fn model_predicates_change_the_conclusion_without_changing_the_evidence() {
+        let mut f = LocalFact::table(&["Период", "Выручка"], &["test"]);
+        f.metric = Some(1);
+        f.rows = vec![
+            vec!["A".into(), "9.01".into()],
+            vec!["B".into(), "12.40".into()],
+        ];
+        assert!(
+            statement(&f, Claim::Peak)
+                .unwrap()
+                .contains("Период: B; Выручка: 12.40")
+        );
+        assert!(
+            statement(&f, Claim::Low)
+                .unwrap()
+                .contains("Период: A; Выручка: 9.01")
+        );
+        assert!(
+            statement(&f, Claim::Range)
+                .unwrap()
+                .contains("от 9.01 до 12.40")
+        );
+        f.metric = None;
+        assert!(statement(&f, Claim::Range).is_err());
+    }
+    #[test]
     fn model_cannot_expand_or_duplicate_operations() {
         use Operation::*;
         assert!(QueryPlan::validate(vec![Payroll], &[Revenue]).is_err());
@@ -350,6 +452,7 @@ mod tests {
             ValidatedResponse::validate(
                 Composition {
                     order: vec![0, 0],
+                    claims: vec![Claim::Coverage; 2],
                     presentation: Presentation::SummaryFirst,
                 },
                 2
@@ -359,6 +462,7 @@ mod tests {
         let valid = ValidatedResponse::validate(
             Composition {
                 order: vec![1, 0],
+                claims: vec![Claim::First; 2],
                 presentation: Presentation::Steps,
             },
             2,
@@ -385,7 +489,10 @@ mod tests {
         f2.answer = "Второй".into();
         f2.rows = vec![vec!["2".into()]];
         bind(&mut out, vec![f1, f2], &valid).unwrap();
-        assert_eq!(out.answer, "1. Второй\n2. Первый");
+        assert_eq!(
+            out.answer,
+            "1. Первая запись: Показатель: 2.\nВторой\n2. Первая запись: Показатель: 1.\nПервый"
+        );
         assert!(out.trace.binding.contains("Steps"));
     }
 }

@@ -423,10 +423,12 @@ async fn ledger(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFact
         _ => String::new(),
     };
     fact.answer = if op == Operation::Reminder && b.net > Decimal::ZERO {
-        format!(
-            "Проект напоминания для {} (не отправлено): Здравствуйте! Напоминаем о задолженности{order} в размере {:.2} ₽. Просим оплатить её или сообщить дату платежа. Спасибо!",
+        let opening = format!(
+            "Проект напоминания для {} (не отправлено): Здравствуйте! Напоминаем о задолженности{order} в размере {:.2} ₽.",
             b.name, b.net
-        )
+        );
+        fact.reminder = Some(opening.clone());
+        format!("{opening} Просим оплатить её или сообщить дату платежа. Спасибо!")
     } else {
         format!(
             "{heading}{}{order}: начальное сальдо {:.2} ₽, реализации {:.2} ₽, оплаты {:.2} ₽, {status} {:.2} ₽.",

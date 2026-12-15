@@ -29,7 +29,8 @@ struct Attempt<'a> {
     privacy_decision: &'static str,
     delivery_status: &'static str,
     payload_sha256: String,
-    request_body: &'a RawValue,
+    request_body: Option<&'a RawValue>,
+    http_status: Option<u16>,
 }
 
 impl Journal {
@@ -38,21 +39,45 @@ impl Journal {
         id: Uuid,
         provider: &str,
         destination: &str,
-        body: &ValidatedPayload,
-    ) -> Result<()> {
+        body: Option<&ValidatedPayload>,
+    ) -> Result<Uuid> {
         let record = Attempt {
             audit_id: Uuid::new_v4(),
             timestamp: Utc::now().to_rfc3339(),
             request_id: id,
             provider,
             destination,
-            method: "POST",
-            policy_version: "v1",
+            method: if body.is_some() { "POST" } else { "GET" },
+            policy_version: "v2",
             privacy_decision: "allowed",
             delivery_status: "attempted",
-            payload_sha256: format!("{:x}", Sha256::digest(body.text())),
-            request_body: serde_json::from_str(body.text())?,
+            payload_sha256: format!(
+                "{:x}",
+                Sha256::digest(body.map_or("", ValidatedPayload::text))
+            ),
+            request_body: body.map(|b| serde_json::from_str(b.text())).transpose()?,
+            http_status: None,
         };
+        self.append("audit.jsonl", serde_json::to_vec(&record)?)
+            .await?;
+        Ok(record.audit_id)
+    }
+
+    pub async fn finish(
+        &self,
+        id: Uuid,
+        audit_id: Uuid,
+        provider: &str,
+        destination: &str,
+        status: Option<u16>,
+        received: bool,
+    ) -> Result<()> {
+        let record = serde_json::json!({
+            "timestamp": Utc::now().to_rfc3339(), "request_id": id, "audit_id":audit_id,
+            "provider":provider,"destination":destination,"http_status":status,
+            "policy_version":"v2","delivery_status": if received {"received"} else {"failed"},
+            "request_body":null,"payload_sha256":""
+        });
         self.append("audit.jsonl", serde_json::to_vec(&record)?)
             .await
     }

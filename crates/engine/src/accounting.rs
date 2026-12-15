@@ -253,6 +253,7 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFac
     if grouped {
         fact.columns.push(dimension.into());
     }
+    fact.metric = Some(fact.columns.len() + usize::from(op == Sales && by_qty));
     fact.columns.push(title.into());
     if op == Sales {
         fact.columns.push("Количество".into());
@@ -437,6 +438,7 @@ async fn payroll(db: &SqlitePool, q: &Request) -> Result<LocalFact> {
     } else {
         0
     };
+    fact.metric = Some(fact.columns.len() + metric);
     fact.columns.extend(titles.map(str::to_owned));
     if compare {
         fact.columns.push(format!("Изменение ({})", titles[metric]));
@@ -643,6 +645,7 @@ async fn inventory(db: &SqlitePool, q: &Request, shortage: bool) -> Result<Local
             q,
         )),
     };
+    fact.metric = Some(if shortage { 5 } else { 3 });
     summary(&mut fact, &definition);
     Ok(fact)
 }

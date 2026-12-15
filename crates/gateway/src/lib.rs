@@ -11,12 +11,14 @@ use journal::Journal;
 use privacy::{PayloadOptions, Phase, ValidatedPayload, valid_model_id};
 use provider::{CloudProvider, CompletionMeta, MockProvider, OpenAiCompatible};
 use registry::{CompatibilityStatus, ProviderProfile, RetentionPolicy, find_profile};
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use std::{env, time::Duration};
 use uuid::Uuid;
 
 pub struct Gateway {
+    revision: Uuid,
+    catalog: std::sync::Mutex<Vec<String>>,
     provider: CloudProvider,
     model: String,
     journal: Journal,
@@ -49,36 +51,109 @@ impl<'de> Deserialize<'de> for Presentation {
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Copy)]
+pub enum Goal {
+    Result,
+    Compare,
+    Rank,
+    Count,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Focus {
+    Evidence,
+    Highlights,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Claim {
+    Peak,
+    Low,
+    Range,
+    Breakdown,
+    First,
+    Coverage,
+    Sources,
+    Check,
+    DueDate,
+    Proof,
+}
+
+impl Focus {
+    fn allowed(self, op: Operation) -> [Claim; 2] {
+        use Claim::*;
+        use Operation::*;
+        match op {
+            Revenue | Profit | Margin | Markup | Average | Trend | Stock | Shortage | Sales
+            | Payroll => match self {
+                Self::Evidence => [Range, Breakdown],
+                Self::Highlights => [Peak, Low],
+            },
+            Reminder => [DueDate, Proof],
+            _ => match self {
+                Self::Evidence => [Sources, Coverage],
+                Self::Highlights => [First, Check],
+            },
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct Composition {
     pub order: Vec<usize>,
+    pub claims: Vec<Claim>,
     pub presentation: Presentation,
+}
+
+fn validate_answer(text: &str, phase: Phase, ops: &[Operation]) -> Result<Composition> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Answer {
+        claims: Vec<String>,
+        presentation: Presentation,
+    }
+    let answer: Answer = decode(text)?;
+    let options = phase.options(ops);
+    let mut order = Vec::new();
+    let mut claims = Vec::new();
+    for token in answer.claims {
+        let (_, i, claim) = options
+            .iter()
+            .find(|x| x.0 == token)
+            .ok_or_else(|| anyhow!("unknown fact or predicate"))?;
+        order.push(*i);
+        claims.push(*claim);
+    }
+    permutation(order.iter().copied(), ops.len())?;
+    Ok(Composition {
+        order,
+        claims,
+        presentation: answer.presentation,
+    })
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct GatewayCallStats {
+    pub attempts: u64,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub total_tokens: u64,
     pub latency_ms: u64,
     pub network_calls: u64,
+    pub responses: u64,
+    pub audit_ids: Vec<String>,
 }
 
 impl GatewayCallStats {
-    pub fn add_meta(&mut self, meta: &CompletionMeta, is_network: bool) {
-        self.latency_ms += meta.latency_ms;
+    fn add_meta(&mut self, meta: &CompletionMeta) {
         if let Some(p) = meta.prompt_tokens {
-            self.prompt_tokens += p;
+            self.prompt_tokens = self.prompt_tokens.saturating_add(p);
         }
         if let Some(c) = meta.completion_tokens {
-            self.completion_tokens += c;
+            self.completion_tokens = self.completion_tokens.saturating_add(c);
         }
         if let Some(t) = meta.total_tokens {
-            self.total_tokens += t;
-        }
-        if is_network {
-            self.network_calls += 1;
+            self.total_tokens = self.total_tokens.saturating_add(t);
         }
     }
 }
@@ -98,6 +173,7 @@ pub struct GatewayConfig {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct GatewayStatus {
+    pub revision: String,
     pub provider: String,
     pub display_name: String,
     pub model: String,
@@ -177,6 +253,16 @@ impl Gateway {
             .filter(|m| !m.is_empty())
             .unwrap_or_else(|| profile.default_model.to_owned());
         ensure!(valid_model_id(&model), "model not allowed");
+        if let Some(key) = &cfg.api_key {
+            ensure!(
+                !model.contains(key.expose_secret())
+                    && !cfg
+                        .base_url
+                        .as_ref()
+                        .is_some_and(|url| url.contains(key.expose_secret())),
+                "invalid provider configuration"
+            );
+        }
         let has_api_key = cfg.api_key.is_some();
         let provider = if profile.id == "mock" {
             CloudProvider::Mock(MockProvider)
@@ -198,6 +284,8 @@ impl Gateway {
             )
         };
         Ok(Self {
+            revision: Uuid::new_v4(),
+            catalog: Default::default(),
             provider,
             model,
             journal: Journal(".private".into()),
@@ -228,6 +316,7 @@ impl Gateway {
     pub fn status(&self) -> GatewayStatus {
         let p = self.profile();
         GatewayStatus {
+            revision: self.revision.to_string(),
             provider: p.id.to_owned(),
             display_name: p.display_name.to_owned(),
             model: self.model.clone(),
@@ -251,16 +340,60 @@ impl Gateway {
     }
 
     pub async fn list_models(&self) -> Result<Vec<String>> {
-        self.provider.list_models().await
+        let models = self.provider.list_models(&self.journal).await?;
+        self.catalog
+            .lock()
+            .map_err(|_| anyhow!("model catalog unavailable"))?
+            .clone_from(&models);
+        Ok(models)
+    }
+
+    pub async fn reconfigure(&self, cfg: GatewayConfig) -> Result<Self> {
+        let profile =
+            find_profile(&cfg.provider_id).ok_or_else(|| anyhow!("unknown cloud provider"))?;
+        let url = cfg
+            .base_url
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(profile.base_url)
+            .trim_end_matches('/');
+        if profile.id == "custom" {
+            ensure!(
+                cfg.custom_admin_approved
+                    && setting("CLOUD_ALLOW_CUSTOM_ENDPOINT", "false")? == "true"
+                    && setting("CLOUD_CUSTOM_ENDPOINT", "")?.trim_end_matches('/') == url,
+                "custom endpoint not approved on server"
+            );
+        } else if !profile.allow_http_loopback {
+            ensure!(url == profile.base_url, "unexpected endpoint");
+        }
+        if let Some(model) = cfg.model.as_ref().filter(|s| !s.is_empty()) {
+            let current = self.provider() == profile.id && self.provider.base_url() == url;
+            ensure!(
+                model == profile.default_model
+                    || profile.supported_models.contains(&model.as_str())
+                    || (current
+                        && (model == self.model()
+                            || self.catalog.lock().is_ok_and(|list| list.contains(model)))),
+                "model not in profile or active catalog"
+            );
+        }
+        Self::from_config(cfg).await
     }
 
     pub async fn test_connection(&self) -> Result<ConnectionTestResult> {
         let id = Uuid::new_v4();
+        let phase = Phase::compose(Focus::Evidence);
         let meta = self
-            .request(id, Phase::Compose, &[Operation::Revenue], "")
+            .request(
+                id,
+                phase,
+                &[Operation::Revenue],
+                Goal::Result,
+                &mut GatewayCallStats::default(),
+            )
             .await?;
-        let parsed: Composition = decode(&meta.content)?;
-        permutation(parsed.order.iter().copied(), 1)?;
+        validate_answer(&meta.content, phase, &[Operation::Revenue])?;
         Ok(ConnectionTestResult {
             ok: true,
             provider: self.provider().to_owned(),
@@ -277,15 +410,17 @@ impl Gateway {
         id: Uuid,
         phase: Phase,
         ops: &[Operation],
-        context_flags: &str,
+        goal: Goal,
+        stats: &mut GatewayCallStats,
     ) -> Result<CompletionMeta> {
+        stats.attempts += 1;
         let profile = self.profile();
         let opts = PayloadOptions {
             model: &self.model,
             reasoning_control: profile.reasoning_control,
             use_json_schema: profile.supports_json_schema,
             temperature_zero: self.temperature_zero && profile.id != "mock",
-            context_flags,
+            goal,
         };
         let payload = match ValidatedPayload::new(opts, phase, ops) {
             Ok(payload) => payload,
@@ -294,49 +429,79 @@ impl Gateway {
                 return Err(error);
             }
         };
-        self.provider
-            .complete(&self.journal, id, &payload, phase, ops.len())
-            .await
+        let start = std::time::Instant::now();
+        let result = self
+            .provider
+            .complete(&self.journal, id, &payload, phase, ops, stats)
+            .await;
+        stats.latency_ms += start.elapsed().as_millis() as u64;
+        if let Ok(meta) = &result {
+            stats.add_meta(meta);
+        }
+        result
     }
 
     pub async fn plan_with_context(
         &self,
         id: Uuid,
         candidates: &[Operation],
-        context_flags: &str,
-    ) -> Result<(Vec<Operation>, CompletionMeta)> {
+        goal: Goal,
+        stats: &mut GatewayCallStats,
+    ) -> Result<(Vec<Operation>, Focus)> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Plan {
             order: Vec<usize>,
+            focus: String,
         }
         let meta = self
-            .request(id, Phase::Plan, candidates, context_flags)
+            .request(id, Phase::Plan, candidates, goal, stats)
             .await?;
-        let Plan { order } = decode(&meta.content)?;
+        let Plan { order, focus } = decode(&meta.content)?;
+        let focus = match focus.as_str() {
+            "Evidence" => Focus::Evidence,
+            "Highlights" => Focus::Highlights,
+            _ => bail!("invalid focus"),
+        };
         permutation(order.iter().copied(), candidates.len())?;
         let ordered = order.into_iter().map(|i| candidates[i]).collect();
-        Ok((ordered, meta))
+        Ok((ordered, focus))
     }
 
     pub async fn compose_with_context(
         &self,
         id: Uuid,
         ops: &[Operation],
-        context_flags: &str,
-    ) -> Result<(Composition, CompletionMeta)> {
-        let meta = self.request(id, Phase::Compose, ops, context_flags).await?;
-        let answer: Composition = decode(&meta.content)?;
-        permutation(answer.order.iter().copied(), ops.len())?;
-        Ok((answer, meta))
+        goal: Goal,
+        focus: Focus,
+        stats: &mut GatewayCallStats,
+    ) -> Result<Composition> {
+        let phase = Phase::compose(focus);
+        let meta = self.request(id, phase, ops, goal, stats).await?;
+        validate_answer(&meta.content, phase, ops)
     }
 
     pub async fn plan(&self, id: Uuid, candidates: &[Operation]) -> Result<Vec<Operation>> {
-        Ok(self.plan_with_context(id, candidates, "").await?.0)
+        Ok(self
+            .plan_with_context(
+                id,
+                candidates,
+                Goal::Result,
+                &mut GatewayCallStats::default(),
+            )
+            .await?
+            .0)
     }
 
     pub async fn compose_answer(&self, id: Uuid, ops: &[Operation]) -> Result<Composition> {
-        Ok(self.compose_with_context(id, ops, "").await?.0)
+        self.compose_with_context(
+            id,
+            ops,
+            Goal::Result,
+            Focus::Evidence,
+            &mut GatewayCallStats::default(),
+        )
+        .await
     }
 
     pub async fn compose(&self, id: Uuid, ops: &[Operation]) -> Result<Vec<usize>> {

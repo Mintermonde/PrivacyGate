@@ -1,4 +1,4 @@
-use crate::registry::ReasoningControl;
+use crate::{Claim, Focus, Goal, registry::ReasoningControl};
 use anyhow::{Result, ensure};
 use engine::Operation;
 use std::fmt::Write;
@@ -6,7 +6,7 @@ use std::fmt::Write;
 #[derive(Clone, Copy)]
 pub(super) enum Phase {
     Plan,
-    Compose,
+    Compose(Focus, [u8; 12]),
 }
 
 #[derive(Clone, Copy)]
@@ -15,25 +15,22 @@ pub(super) struct PayloadOptions<'a> {
     pub reasoning_control: ReasoningControl,
     pub use_json_schema: bool,
     pub temperature_zero: bool,
-    pub context_flags: &'a str,
+    pub goal: Goal,
 }
 
 pub(super) fn valid_model_id(name: &str) -> bool {
     (1..=128).contains(&name.len())
+        && name.bytes().any(|b| b.is_ascii_alphabetic())
+        && !name.contains("..")
+        && !name
+            .as_bytes()
+            .windows(10)
+            .any(|s| s.iter().all(u8::is_ascii_digit))
+        && !name.to_ascii_lowercase().ends_with("-cloud")
+        && !name.to_ascii_lowercase().ends_with(":cloud")
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-'))
-}
-
-pub(super) fn valid_context_flags(flags: &str) -> bool {
-    flags.len() <= 128
-        && flags
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || matches!(b, b'=' | b';' | b'_' | b'0'..=b'9'))
-        && !flags
-            .as_bytes()
-            .windows(4)
-            .any(|s| s.iter().all(u8::is_ascii_digit))
 }
 
 // No serialization of engine objects, not even their Debug or serde names.
@@ -73,26 +70,74 @@ const FORMAT_SCHEMA: &str = r#""}],"response_format":{"type":"json_schema","json
 const FORMAT_JSON_OBJECT: &str = r#""}],"response_format":{"type":"json_object"}}"#;
 
 impl Phase {
+    pub fn compose(focus: Focus) -> Self {
+        let bytes = uuid::Uuid::new_v4().into_bytes();
+        Self::Compose(focus, std::array::from_fn(|i| b'a' + bytes[i] % 26))
+    }
+
+    pub fn options(self, ops: &[Operation]) -> Vec<(String, usize, Claim)> {
+        let Self::Compose(focus, nonce) = self else {
+            return vec![];
+        };
+        let tag = std::str::from_utf8(&nonce).unwrap();
+        let mut options = Vec::new();
+        for (i, &op) in ops.iter().enumerate() {
+            for claim in focus.allowed(op) {
+                options.push((format!("{tag}{i}:{claim:?}"), i, claim));
+            }
+        }
+        options
+    }
+
     fn instructions(self) -> &'static str {
         match self {
             Self::Plan => {
-                "Plan execution of all numbered local tools. Return every zero-based index once. Order inputs before derived metrics, lookups before comparisons, balances before drafts. Group related work."
+                "Plan all local tools as JSON: order is an array of every zero-based index once, inputs before derived metrics and drafts. Choose focus: Evidence for breakdown and range or source verification; Highlights for extrema, key records and next steps. Use the goal and tool semantics."
             }
-            Self::Compose => {
-                "Design an answer from numbered local facts. Return every zero-based index once, most relevant first. Choose SummaryFirst for key metrics, TableFirst for lists and comparisons, Steps for workflows. Group related facts and put follow-up actions last. No values are available."
+            Self::Compose(..) => {
+                "Compose the answer as JSON. claims is an ordered array: choose ONE exact ref:predicate per fact from its alternatives. Include every fact once. Each asserts the local result plus your chosen analysis or recommendation. Peak and Low select extreme values, Range compares bounds, Breakdown cites components, First cites a record, Coverage counts rows, Sources cites evidence, Check recommends verification, DueDate and Proof request payment follow-up. Choose based on goal and semantics. presentation must be SummaryFirst, TableFirst or Steps. No free text."
             }
         }
     }
 
-    fn schema_and_end(self) -> &'static str {
-        match self {
-            Self::Plan => {
-                r#"{"type":"object","properties":{"order":{"type":"array","items":{"type":"integer"}}},"required":["order"],"additionalProperties":false}}}}"#
-            }
-            Self::Compose => {
-                r#"{"type":"object","properties":{"order":{"type":"array","items":{"type":"integer"}},"presentation":{"type":"string","enum":["SummaryFirst","TableFirst","Steps"]}},"required":["order","presentation"],"additionalProperties":false}}}}"#
-            }
+    fn schema_and_end(self, ops: &[Operation]) -> String {
+        let n = ops.len();
+        let (key, items, field, choices) = match self {
+            Self::Plan => (
+                "order",
+                serde_json::json!({"type":"integer","minimum":0,"maximum":n-1}),
+                "focus",
+                vec!["Evidence", "Highlights"],
+            ),
+            Self::Compose(..) => (
+                "claims",
+                serde_json::json!({"type":"string","enum":self.options(ops).into_iter().map(|x|x.0).collect::<Vec<_>>()}),
+                "presentation",
+                vec!["SummaryFirst", "TableFirst", "Steps"],
+            ),
+        };
+        serde_json::json!({"type":"object","properties":{
+            (key):{"type":"array","items":items,"minItems":n,"maxItems":n},
+            (field):{"type":"string","enum":choices}
+        },"required":[key,field],"additionalProperties":false})
+        .to_string()
+            + "}}}"
+    }
+
+    fn context(self, goal: Goal, ops: &[Operation]) -> String {
+        let mut text = format!("goal={goal:?};");
+        if let Self::Compose(focus, ..) = self {
+            write!(text, "focus={focus:?};").unwrap();
         }
+        let options = self.options(ops);
+        for (i, &op) in ops.iter().enumerate() {
+            write!(text, "{i}:{}", tool(op)).unwrap();
+            for (choice, _, _) in options.iter().filter(|x| x.1 == i) {
+                write!(text, " {choice}").unwrap();
+            }
+            text.push(';');
+        }
+        text
     }
 }
 
@@ -112,17 +157,10 @@ fn encode(opts: PayloadOptions<'_>, phase: Phase, ops: &[Operation]) -> String {
     body.push_str(MAX_TOKENS);
     body.push_str(phase.instructions());
     body.push_str(USER);
-    if !opts.context_flags.is_empty() {
-        body.push_str("ctx:");
-        body.push_str(opts.context_flags);
-        body.push('|');
-    }
-    for (i, &op) in ops.iter().enumerate() {
-        write!(body, "{i}:{};", tool(op)).unwrap();
-    }
+    body.push_str(&phase.context(opts.goal, ops));
     if opts.use_json_schema {
         body.push_str(FORMAT_SCHEMA);
-        body.push_str(phase.schema_and_end());
+        body.push_str(&phase.schema_and_end(ops));
     } else {
         body.push_str(FORMAT_JSON_OBJECT);
     }
@@ -132,10 +170,6 @@ fn encode(opts: PayloadOptions<'_>, phase: Phase, ops: &[Operation]) -> String {
 impl ValidatedPayload {
     pub fn new(opts: PayloadOptions<'_>, phase: Phase, ops: &[Operation]) -> Result<Self> {
         ensure!(valid_model_id(opts.model), "model not allowed");
-        ensure!(
-            valid_context_flags(opts.context_flags),
-            "invalid context flags"
-        );
         ensure!((1..=20).contains(&ops.len()), "invalid operation count");
         ensure!(
             ops.iter().enumerate().all(|(i, op)| !ops[..i].contains(op)),
@@ -179,7 +213,7 @@ impl ValidatedPayload {
             .and_then(|s| s.strip_prefix(USER))
             .ok_or_else(|| anyhow::anyhow!("invalid payload envelope"))?;
         let content = if opts.use_json_schema {
-            rest.strip_suffix(phase.schema_and_end())
+            rest.strip_suffix(&phase.schema_and_end(ops))
                 .and_then(|s| s.strip_suffix(FORMAT_SCHEMA))
         } else {
             rest.strip_suffix(FORMAT_JSON_OBJECT)
@@ -193,26 +227,9 @@ impl ValidatedPayload {
                     .any(|s| s.iter().all(u8::is_ascii_digit)),
             "forbidden payload content"
         );
-        let ops_part = if opts.context_flags.is_empty() {
-            content
-        } else {
-            content
-                .strip_prefix("ctx:")
-                .and_then(|s| s.strip_prefix(opts.context_flags))
-                .and_then(|s| s.strip_prefix('|'))
-                .ok_or_else(|| anyhow::anyhow!("invalid payload context"))?
-        };
-        let mut entries = ops_part.split(';');
-        for (i, &op) in ops.iter().enumerate() {
-            let entry = entries.next().and_then(|s| s.split_once(':'));
-            ensure!(
-                entry == Some((i.to_string().as_str(), tool(op))),
-                "invalid payload entry"
-            );
-        }
         ensure!(
-            entries.next() == Some("") && entries.next().is_none(),
-            "invalid payload tail"
+            content == phase.context(opts.goal, ops),
+            "invalid typed fact context"
         );
         Ok(Self(text))
     }

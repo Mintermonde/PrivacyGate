@@ -5,6 +5,7 @@ import { useApi, useAudit, useHistory, type Audit, type Result } from "./api"
 import { Button, Card, Facts, Failure, Loading, Status } from "./components/ui"
 
 function Payload({ item }: { item: Audit }) {
+  if (!item.request_body) return <p>{item.method === "GET" ? "GET · без тела" : `HTTP: ${item.http_status ?? "нет ответа"}`}</p>
   return <details>
     <summary>Тело запроса · JSON</summary>
     <pre>{JSON.stringify(item.request_body, null, 2)}</pre>
@@ -41,7 +42,7 @@ function Trace({ result, audit }: { result: Result; audit: (request: string) => 
       {log.isPending && <Loading />}
       {log.isError && <Failure error={log.error} retry={log.refetch} />}
       {records?.length === 0 && <p>Связанных записей в журнале нет.</p>}
-      {records?.map(item => <article className="grid min-w-0 gap-3 border-t pt-4" key={item.audit_id}>
+      {records?.map(item => <article className="grid min-w-0 gap-3 border-t pt-4" key={`${item.audit_id}-${item.delivery_status}`}>
         <strong>{item.audit_id}</strong><Status value={item.delivery_status} />
         <p>{item.destination}</p><Payload item={item} />
       </article>)}
@@ -102,7 +103,7 @@ export function AuditLog({ request, inspect }: { request: string; inspect: (id: 
     {log.isPending && <Loading />}
     {log.isError && <Failure error={log.error} retry={log.refetch} />}
     {items?.length === 0 && <Card>{log.data?.length ? "Нет совпадений" : "Журнал пока пуст"}</Card>}
-    {items?.map(item => <Card key={item.audit_id}>
+    {items?.map(item => <Card key={`${item.audit_id}-${item.delivery_status}`}>
       <div className="row flex-wrap justify-between">
         <h2>{item.provider}</h2><Status value={item.delivery_status} />
       </div>

@@ -47,6 +47,7 @@ function Metrics({ report }: { report: Report }) {
     ["Время выполнения", `${report.elapsed_ms.toLocaleString("ru-RU")} мс`],
   ] as const
   return <>
+    {report.provider && <p>{report.provider} · {report.model} · принято этапов: {report.validated} · ошибок LLM: {report.failures} · fallback: {report.fallbacks}</p>}
     <dl className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
       {measurements.map(([title, metric]) => <div key={title} className="rounded-xl border bg-white p-5 shadow-xs">
         <dt>{title}</dt><dd className="text-xl font-extrabold">{metric}</dd>

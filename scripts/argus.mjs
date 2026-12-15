@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
+import { createHash } from 'node:crypto';
 
 const root = new URL('../.private/uchebnye-dannye/', import.meta.url);
 const norm = s => s.toLowerCase().replace(/ё/g, 'е').replace(/[«»"“”]/g, '')
@@ -378,13 +379,14 @@ function build(db) {
   return `${ym(12)}-01`;
 }
 
-function api(path, question) {
+function api(path, question, revision) {
   return new Promise((resolve, reject) => {
     const req = request({
       hostname: '127.0.0.1', port: 8787, agent: false, path,
       method: question ? 'POST' : 'GET',
-      headers: { Authorization: `Bearer ${process.env.PRIVACYGATE_TOKEN}`, 'Content-Type': 'application/json' },
-      signal: AbortSignal.timeout(60000),
+      headers: { Authorization: `Bearer ${process.env.PRIVACYGATE_TOKEN}`, 'Content-Type': 'application/json',
+        ...(revision && {'X-Provider-Revision': revision}) },
+      signal: AbortSignal.timeout(150000),
     }, res => {
       let text = '';
       res.setEncoding('utf8');
@@ -392,12 +394,85 @@ function api(path, question) {
       res.on('data', chunk => { text += chunk; });
       res.on('end', () => {
         if (res.statusCode !== 200) return reject();
-        try { resolve(JSON.parse(text)); } catch { reject(); }
+        try { resolve(path === '/api/audit/export' ? text.trim().split('\n').filter(Boolean).map(s => JSON.parse(s)) : JSON.parse(text)); } catch { reject(); }
       });
     });
     req.on('error', reject);
     req.end(question && JSON.stringify({ question }));
   });
+}
+
+function validClaims(result) {
+  const { trace: { operations, claims, focus, plan }, structured_data: { rows, columns }, answer } = result;
+  if (!['Evidence','Highlights'].includes(focus) || !claims.length || claims.length !== operations.length
+      || new Set(claims.map(c => c.fact)).size !== operations.length || JSON.stringify(operations) !== JSON.stringify(plan)) return false;
+  return claims.every(({ fact, predicate, statement, metric }) => {
+    const op = operations[fact];
+    if (!Number.isInteger(fact) || !op || !statement.trim() || !answer.includes(statement)) return false;
+    const evidence = focus === 'Evidence';
+    const numeric = ['Revenue','Profit','Margin','Markup','Average','Trend','Stock','Shortage','Sales','Payroll'].includes(op);
+    const allowed = op === 'Reminder' ? ['DueDate','Proof'] : numeric
+      ? (evidence ? ['Range','Breakdown'] : ['Peak','Low'])
+      : (evidence ? ['Sources','Coverage'] : ['First','Check']);
+    if (!allowed.includes(predicate)) return false;
+    if (numeric) {
+      if (!Number.isInteger(metric) || !columns[metric]) return false;
+      const values = rows.map(r => r[metric]).filter(v => Number.isFinite(number(v)));
+      if (!values.length) return !rows.length || statement.includes('не определено');
+      values.sort((a,b) => number(a) - number(b));
+      const low = values[0], high = values.at(-1);
+      if (!statement.includes(columns[metric])) return false;
+      if (predicate === 'Range' && values.length > 1) return statement.includes(`от ${low} до ${high}.`);
+      const target = predicate === 'Peak' ? high : predicate === 'Low' ? low : rows[0][metric];
+      return statement.includes(`${columns[metric]}: ${target};`) || statement.includes(`${columns[metric]}: ${target}\n`)
+        || statement.endsWith(`${columns[metric]}: ${target}`) || statement.includes(`${columns[metric]}: ${target}.\n`);
+    }
+    if (predicate === 'First' && rows.length) return rows[0].every((v,i) => statement.includes(`${columns[i]}: ${v}`));
+    if (predicate === 'Coverage') return statement.includes(`Строк в выборке: ${rows.length}.`);
+    if (predicate === 'Sources') return result.local_sources.length && result.local_sources.every(s => statement.includes(s));
+    if (predicate === 'Check') return statement.includes('сверьте');
+    return true;
+  });
+}
+
+function validDelivery(m, mock, local, auditIds) {
+  const calls = local || mock ? 0 : 2;
+  return m.fallback === false && m.failures === 0 && m.source === (local ? 'local' : mock ? 'mock' : 'model')
+    && m.attempts === (local ? 0 : 2) && m.network_calls === calls && m.responses === calls
+    && auditIds.length === calls && m.validated === m.attempts
+    && m.plan_valid === !local && m.answer_valid === !local && m.payload_verified === !local;
+}
+
+function auditPairs(records, seen, active) {
+  const used = new Set();
+  const scopes = new Set();
+  for (const [id, { audit_ids: ids, focus, claims, operations }] of seen) {
+    const events = records.filter(r => r.request_id === id);
+    check(events.length === ids.length * 2);
+    for (const [i, key] of ids.entries()) {
+      const [pre, post] = events.slice(i * 2, i * 2 + 2);
+      check(key && !used.has(key) && [pre,post].every(e => e.audit_id === key && e.provider === active.provider));
+      used.add(key);
+      check(pre.method === 'POST' && pre.delivery_status === 'attempted' && pre.destination === `${active.base_url}/chat/completions`);
+      check(post.destination === pre.destination && post.delivery_status === 'received' && post.http_status === 200);
+      check(pre.payload_sha256 === createHash('sha256').update(JSON.stringify(pre.request_body)).digest('hex'));
+      check(!/authorization|api_key/i.test(JSON.stringify([pre,post])));
+      const text = pre.request_body.messages[1].content;
+      check(/^goal=(Result|Count|Compare|Rank);(?:focus=(Evidence|Highlights);)?(?:\d{1,2}:[A-Za-z]+ \([A-Za-z -]+\)(?: [a-z]{12}\d{1,2}:[A-Za-z]+){0,2};)+$/.test(text));
+      check(pre.request_body.model === active.model && pre.request_body.messages.length === 2);
+      if (i === 0) check(!text.includes('focus=') && !/[a-z]{12}\d+:/.test(text));
+      if (i === 1) {
+        const scope = text.match(/ ([a-z]{12})\d+:/)?.[1];
+        check(scope && !scopes.has(scope) && text.includes(`;focus=${focus};`));
+        scopes.add(scope);
+        for (const { fact, predicate } of claims) {
+          const entry = text.split(';').find(s => s.startsWith(`${fact}:${operations[fact]} `));
+          check(entry?.split(' ').includes(`${scope}${fact}:${predicate}`));
+        }
+      }
+    }
+  }
+  return used.size;
 }
 
 async function run(reference) {
@@ -406,19 +481,27 @@ async function run(reference) {
   stage = 'health';
   const health = await api('/api/health');
   check(health.connected === true && health.reference_date === reference);
+  const { active } = await api('/api/providers');
+  check(active.revision && active.provider === health.provider && active.model === health.model);
+  const mock = health.provider === 'mock';
+  check(mock || (health.provider === 'ollama' && health.model === 'qwen3:8b'));
+  if (process.argv[3] === '--strict') check(!mock);
+  if (process.argv[3] === '--mock') check(mock);
+  const strict = Boolean(process.argv[3]);
+  const totals = { attempts:0, network_calls:0, responses:0, validated:0, failures:0, fallbacks:0, local:0, model:0, mock:0 };
   const counts = { passed: 0, partial: 0, unsupported: 0, blocked: 0, clarify: 0, errors: 0 };
-  const seen = new Set();
+  const seen = new Map();
   let open = 0;
   const start = Date.now();
   for (const { id, question, judge } of cases) {
     let issue = 'transport';
     try {
-      const result = await api('/api/chat/query', question);
+      const result = await api('/api/chat/query', question, active.revision);
       issue = 'contract';
       const { columns, rows } = result.structured_data;
       check(result.question === question && typeof result.answer === 'string' && result.answer.trim());
       check(typeof result.request_id === 'string' && result.request_id && !seen.has(result.request_id));
-      seen.add(result.request_id);
+      seen.set(result.request_id, result.trace);
       check(Array.isArray(columns) && columns.every(x => typeof x === 'string'));
       check(Array.isArray(rows) && rows.every(row => Array.isArray(row) && row.length === columns.length
         && row.every(cell => typeof cell === 'string')));
@@ -426,7 +509,20 @@ async function run(reference) {
       if (result.status !== 'ok') counts[result.status]++;
       issue = result.status !== (id === 'ambiguous' ? 'clarify' : 'ok') ? `status-${result.status}`
         : result.clarification_required !== (id === 'ambiguous') ? 'clarification-flag' : judge(result);
-    } catch { counts.errors++; }
+      const m = result.llm;
+      for (const k of ['attempts','network_calls','responses','validated','failures']) totals[k] += m[k];
+      if (m.fallback) totals.fallbacks++;
+      if (['model','mock','local'].includes(m.source)) totals[m.source]++;
+      if (strict && !issue) {
+        issue = 'llm';
+        check(m.provider === health.provider && m.model === health.model);
+        const local = ['ambiguous','missing'].includes(id);
+        check(validDelivery(m, mock, local, result.trace.audit_ids));
+        issue = 'claims';
+        check(local ? !result.trace.claims.length : validClaims(result));
+        issue = null;
+      }
+    } catch { issue ||= 'contract'; counts.errors++; }
     if (!issue) {
       counts.passed++;
       if (id.startsWith('open-')) open++;
@@ -434,13 +530,28 @@ async function run(reference) {
     console.log(id, issue ? `FAIL ${issue}` : 'PASS');
   }
   console.log(`open=${open}/6 independent=${counts.passed - open}/${cases.length - 6} failed=${cases.length - counts.passed}`,
-    counts, `elapsed_ms=${Date.now() - start}`);
+    counts, totals, `elapsed_ms=${Date.now() - start}`);
+  if (strict) {
+    stage = 'audit';
+    const logged = auditPairs(await api('/api/audit/export'), seen, active);
+    const after = await api('/api/health');
+    check((await api('/api/providers')).active.revision === active.revision);
+    check(logged === totals.network_calls && logged === after.attempts - health.attempts);
+    console.log(`paired_audit=${logged}/${totals.network_calls}`);
+  }
   if (counts.passed !== cases.length) process.exitCode = 1;
 }
 
 try {
-  check(process.argv.length === 3 && ['--oracle', '--api'].includes(process.argv[2]));
+  check((process.argv.length === 3 && ['--oracle', '--api'].includes(process.argv[2]))
+    || (process.argv.length === 4 && process.argv[2] === '--api' && ['--strict','--mock'].includes(process.argv[3])));
   stage = 'comparator';
+  const valid = { fallback:false, failures:0, source:'model', attempts:2, network_calls:2, responses:2,
+    validated:2, plan_valid:true, answer_valid:true, payload_verified:true };
+  check(validDelivery(valid, false, false, ['a','b']));
+  for (const bad of [{fallback:true},{source:'mock'},{validated:1},{failures:1},{answer_valid:false},{network_calls:0}]) {
+    check(!validDelivery({...valid,...bad}, false, false, ['a','b']));
+  }
   check(number('−1 234,50 ₽') === -1234.5 && Number.isNaN(number('12.03.2030')));
   const salary = table([{ accrued: 100, net: 87 }]);
   check(salary({ structured_data: { columns: ['Начислено', 'К выплате'], rows: [['87', '100']] } }));

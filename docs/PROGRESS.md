@@ -1,4 +1,6 @@
-# Iteration 01 — Прогресс
+# PrivacyGate — прогресс
+
+**Iteration 05** (ветка `iteration-05`, база `9c5d8ff`): план анализа и DSL утверждений, одноразовые ссылки на локальные факты, парный аудит всех HTTP-попыток, защита конфигурации, строгая приёмка Argus и сопоставление полей benchmark. В UI явно видны источник ответа и состояние провайдера. Текущие результаты — в [TEST_REPORT.md](TEST_REPORT.md); прежние прогоны ниже относятся только к своим итерациям.
 
 1. **Preflight (выполнено):** исходный архив распакован локально в `.private/uchebnye-dannye/`, проверена структура 15 таблиц `company.sqlite`. Рабочая ветка `iteration-01` от коммита `092039d`.
 2. **Архитектура и контракты (выполнено):** зафиксированы [API_CONTRACT.md](API_CONTRACT.md), [GATEWAY.md](GATEWAY.md), [ARGUS.md](ARGUS.md), [AGENTS.md](../AGENTS.md), `.env.example`, `.github/workflows/checks.yml` и скрипты в `scripts/`.

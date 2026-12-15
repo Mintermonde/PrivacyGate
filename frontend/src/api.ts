@@ -11,6 +11,11 @@ export type LlmMetrics = {
   completion_tokens: number
   total_tokens: number
   network_calls: number
+  source?: "local" | "mock" | "model" | "fallback"
+  attempts: number
+  validated: number
+  failures: number
+  fallback: boolean
   payload_verified: boolean
 }
 export type ProviderProfile = {
@@ -37,6 +42,7 @@ export type ProviderProfile = {
   supports_models_endpoint: boolean
 }
 export type GatewayStatus = {
+  revision: string
   provider: string
   display_name: string
   model: string
@@ -100,7 +106,9 @@ export type Audit = {
   destination: string
   delivery_status: string
   payload_sha256: string
-  request_body: object
+  request_body: object | null
+  method?: string
+  http_status?: number | null
 }
 export type Source = {
   connected: boolean
@@ -111,6 +119,11 @@ export type Source = {
   tables: { name: string; count: number }[]
 }
 export type Report = {
+  provider?: string
+  model?: string
+  fallbacks?: number
+  validated?: number
+  failures?: number
   total: number
   passed: number
   failed: number
@@ -134,6 +147,7 @@ export function createApi(token: string, expired: () => void) {
         headers: {
           Authorization: `Bearer ${token}`,
           ...(init?.body && { "Content-Type": "application/json" }),
+          ...init?.headers,
         },
       })
     } catch {
@@ -181,10 +195,14 @@ export function createApi(token: string, expired: () => void) {
     report: () => json<Report | null>("benchmark/results"),
     run: () => json<Report>("benchmark/run", { method: "POST" }),
     providers: () => json<ProvidersState>("providers"),
-    selectProvider: (body: SelectProviderInput) =>
-      json<GatewayStatus>("providers/select", { method: "POST", body: JSON.stringify(body) }),
-    testProvider: () => json<ConnectionTestResult>("providers/test", { method: "POST" }),
-    providerModels: () => json<{ models: string[] }>("providers/models"),
+    selectProvider: (body: SelectProviderInput, revision: string) =>
+      json<GatewayStatus>("providers/select", { method: "POST", headers: { "X-Provider-Revision": revision }, body: JSON.stringify(body) }),
+    testProvider: (revision: string) => json<ConnectionTestResult>("providers/test", {
+      method: "POST", headers: { "X-Provider-Revision": revision },
+    }),
+    providerModels: (revision: string) => json<{ models: string[]; provider: string; base_url: string }>("providers/models", {
+      headers: { "X-Provider-Revision": revision },
+    }),
   }
 }
 

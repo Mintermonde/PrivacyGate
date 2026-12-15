@@ -11,6 +11,72 @@ use wiremock::{
 
 struct Scratch(PathBuf);
 
+#[test]
+fn claims_are_bound_to_operation_scope_and_focus() {
+    let phase = Phase::compose(Focus::Evidence);
+    let token = phase.options(&[Revenue])[0].0.clone();
+    let response = json!({"claims":[token],"presentation":"SummaryFirst"}).to_string();
+    assert!(validate_answer(&response, phase, &[Revenue]).is_ok());
+    assert!(validate_answer(&response, phase, &[Debt]).is_err());
+    assert!(validate_answer(&response, Phase::compose(Focus::Evidence), &[Revenue]).is_err());
+    assert!(validate_answer(&response.replace("Range", "Peak"), phase, &[Revenue]).is_err());
+}
+
+#[tokio::test]
+async fn every_cloud_contract_on_loopback() {
+    for profile in registry::REGISTRY.iter().filter(|p| p.requires_api_key) {
+        let server = MockServer::start().await;
+        let dir = Scratch::new();
+        let mut gw = Gateway::for_test(&server, &dir.0, 0);
+        gw.model = profile.default_model.to_owned();
+        if let CloudProvider::Remote(remote) = &mut gw.provider {
+            remote.profile = profile;
+        }
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(header("Authorization", "Bearer synthetic-test-key"))
+            .respond_with(|req: &wiremock::Request| {
+                let body: Value = serde_json::from_slice(&req.body).unwrap();
+                let text = body["messages"][1]["content"].as_str().unwrap();
+                if let Some(token) = text.split_whitespace().find(|s| s.ends_with(":Range")) {
+                    completion(json!({"claims":[token],"presentation":"Steps"}))
+                } else {
+                    completion(json!({"order":[0],"focus":"Evidence"}))
+                }
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(header("Authorization", "Bearer synthetic-test-key"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":[{"id":"test"}]})))
+            .mount(&server)
+            .await;
+        gw.list_models().await.unwrap();
+        gw.plan(Uuid::new_v4(), &[Revenue]).await.unwrap();
+        gw.test_connection().await.unwrap();
+        let wire = server.received_requests().await.unwrap();
+        assert_eq!(
+            wire.len(),
+            2 + usize::from(profile.supports_models_endpoint)
+        );
+        assert_eq!(gw.audit().await.unwrap().lines().count(), 2 * wire.len());
+        for req in wire.iter().filter(|r| !r.body.is_empty()) {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(body["model"], profile.default_model);
+            assert_eq!(body["store"], false);
+            assert_eq!(
+                body["response_format"]["type"],
+                if profile.supports_json_schema {
+                    "json_schema"
+                } else {
+                    "json_object"
+                }
+            );
+        }
+    }
+}
+
 impl Gateway {
     fn for_test(server: &MockServer, dir: &std::path::Path, retries: u8) -> Self {
         let profile = find_profile("openai").unwrap();
@@ -23,6 +89,8 @@ impl Gateway {
         )
         .unwrap();
         Self {
+            revision: Uuid::new_v4(),
+            catalog: Default::default(),
             provider: CloudProvider::Remote(provider),
             model: "gpt-4.1-mini".into(),
             min_group: 5,
@@ -64,12 +132,142 @@ async fn no_delivery_without_a_complete_journal_record() {
     let gateway = Gateway::for_test(&server, &dir.0, 0);
     let log = dir.0.join("audit.jsonl");
     fs::create_dir(&log).unwrap();
+    assert!(gateway.list_models().await.is_err());
     assert!(gateway.plan(Uuid::new_v4(), &[Debt]).await.is_err());
     fs::remove_dir(&log).unwrap();
     fs::write(&log, b"{").unwrap();
     assert!(gateway.plan(Uuid::new_v4(), &[Debt]).await.is_err());
     assert!(server.received_requests().await.unwrap().is_empty());
     assert_eq!(gateway.attempts(), 0);
+}
+
+#[tokio::test]
+async fn runtime_selection_does_not_trust_free_form_metadata_or_client_approval() {
+    let dir = Scratch::new();
+    let server = MockServer::start().await;
+    let gw = Gateway::for_test(&server, &dir.0, 0);
+    let mut cfg = GatewayConfig {
+        provider_id: "openai".into(),
+        base_url: None,
+        model: Some("ivan-petrov".into()),
+        api_key: Some("synthetic-test-key".into()),
+        timeout_secs: 2,
+        retries: 0,
+        min_group: 5,
+        temperature_zero: true,
+        custom_admin_approved: true,
+    };
+    assert!(
+        gw.reconfigure(cfg.clone())
+            .await
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("catalog")
+    );
+    cfg.model = None;
+    cfg.base_url = Some("https://api.openai.com/v1/person".into());
+    assert!(gw.reconfigure(cfg.clone()).await.is_err());
+    cfg.provider_id = "custom".into();
+    cfg.base_url = Some(format!("https://{}.invalid/v1", Uuid::new_v4()));
+    assert!(
+        gw.reconfigure(cfg)
+            .await
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("not approved on server")
+    );
+    assert_eq!(gw.attempts(), 0);
+}
+
+#[tokio::test]
+async fn invalid_dsl_still_counts_the_http_response_and_retries() {
+    let dir = Scratch::new();
+    let server = MockServer::start().await;
+    let gw = Gateway::for_test(&server, &dir.0, 1);
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(completion(
+            json!({"claims":["stale:Range"],"presentation":"Steps"}),
+        ))
+        .mount(&server)
+        .await;
+    let mut stats = GatewayCallStats::default();
+    assert!(
+        gw.compose_with_context(
+            Uuid::new_v4(),
+            &[Revenue],
+            Goal::Result,
+            Focus::Evidence,
+            &mut stats
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        (stats.network_calls, stats.responses, stats.audit_ids.len()),
+        (2, 1, 2)
+    );
+    assert_eq!(stats.attempts, 2);
+    assert!(stats.latency_ms >= 250);
+}
+
+#[tokio::test]
+async fn cancellation_after_delivery_still_records_the_result() {
+    let dir = Scratch::new();
+    let server = MockServer::start().await;
+    let gw = Gateway::for_test(&server, &dir.0, 0);
+    let delivered = std::sync::Arc::new(tokio::sync::Notify::new());
+    let signal = delivered.clone();
+    Mock::given(method("GET"))
+        .respond_with(move |_: &wiremock::Request| {
+            signal.notify_one();
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"data":[]}))
+                .set_delay(Duration::from_millis(100))
+        })
+        .mount(&server)
+        .await;
+    let task = tokio::spawn(async move { gw.list_models().await });
+    tokio::time::timeout(Duration::from_secs(2), delivered.notified())
+        .await
+        .unwrap();
+    task.abort();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        Journal(dir.0.clone()).read().await.unwrap().lines().count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn models_requires_a_paired_secret_free_audit() {
+    let dir = Scratch::new();
+    let server = MockServer::start().await;
+    let gateway = Gateway::for_test(&server, &dir.0, 0);
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":[{"id":"test"}]})))
+        .mount(&server)
+        .await;
+    assert_eq!(gateway.list_models().await.unwrap(), ["test"]);
+    assert_eq!(gateway.attempts(), 1);
+    let audit = gateway.audit().await.unwrap();
+    let entries: Vec<Value> = audit
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["method"], "GET");
+    assert_eq!(entries[0]["audit_id"], entries[1]["audit_id"]);
+    assert_eq!(entries[1]["delivery_status"], "received");
+    assert!(!audit.contains("synthetic-test-key"));
+    assert!(!audit.to_lowercase().contains("authorization"));
 }
 
 #[tokio::test]
@@ -92,10 +290,14 @@ async fn retries_are_bounded_and_individually_audited() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(lines.len(), 2);
-    assert_ne!(lines[0]["audit_id"], lines[1]["audit_id"]);
+    assert_eq!(lines.len(), 4);
+    assert_ne!(lines[0]["audit_id"], lines[2]["audit_id"]);
     assert_eq!(wire[0].body, wire[1].body);
-    for (record, request) in lines.iter().zip(wire) {
+    for (pair, request) in lines.as_chunks::<2>().0.iter().zip(wire) {
+        let record = &pair[0];
+        assert_eq!(record["audit_id"], pair[1]["audit_id"]);
+        assert_eq!(pair[1]["http_status"], 503);
+        assert_eq!(pair[1]["delivery_status"], "failed");
         assert_eq!(
             record["payload_sha256"],
             format!("{:x}", Sha256::digest(request.body))
@@ -104,20 +306,36 @@ async fn retries_are_bounded_and_individually_audited() {
 }
 
 #[tokio::test]
+async fn formatting_only_is_not_a_valid_answer() {
+    let dir = Scratch::new();
+    let server = MockServer::start().await;
+    let gateway = Gateway::for_test(&server, &dir.0, 0);
+    Mock::given(method("POST"))
+        .respond_with(completion(json!({"order":[0],"presentation":"Steps"})))
+        .mount(&server)
+        .await;
+    assert!(gateway.compose(Uuid::new_v4(), &[Revenue]).await.is_err());
+}
+
+#[tokio::test]
 async fn composition_uses_only_permitted_presentation_and_fact_references() {
     let dir = Scratch::new();
     let server = MockServer::start().await;
     let gateway = Gateway::for_test(&server, &dir.0, 0);
-    for data in [
-        json!({"order":[1,0],"presentation":"TableFirst"}),
-        json!({"order":[0,1],"presentation":"Steps"}),
-        json!({"order":[2,0],"presentation":"SummaryFirst"}),
-        json!({"order":[0,1],"presentation":"private-provider-error"}),
-        json!({"order":[1,1],"presentation":"TableFirst"}),
-        json!({"order":[1,0],"presentation":"TableFirst","answer":"invented"}),
-    ] {
+    for mode in 0..6 {
         Mock::given(method("POST"))
-            .respond_with(completion(data))
+            .respond_with(move |req:&wiremock::Request|{
+                let body:Value=serde_json::from_slice(&req.body).unwrap();
+                let c=&body["response_format"]["json_schema"]["schema"]["properties"]["claims"]["items"]["enum"];
+                completion(match mode {
+                    0=>json!({"claims":[c[2],c[0]],"presentation":"TableFirst"}),
+                    1=>json!({"claims":[c[0],c[2]],"presentation":"Steps"}),
+                    2=>json!({"claims":["unknown:Range",c[0]],"presentation":"SummaryFirst"}),
+                    3=>json!({"claims":[c[0],c[2]],"presentation":"private-provider-error"}),
+                    4=>json!({"claims":[c[2],c[3]],"presentation":"TableFirst"}),
+                    _=>json!({"claims":[c[2],c[0]],"presentation":"TableFirst","answer":"invented"}),
+                })
+            })
             .up_to_n_times(1)
             .mount(&server)
             .await;
@@ -137,13 +355,15 @@ async fn composition_uses_only_permitted_presentation_and_fact_references() {
         body["response_format"]["json_schema"]["schema"]["properties"]["presentation"]["enum"],
         json!(["SummaryFirst", "TableFirst", "Steps"])
     );
-    assert!(wire.iter().all(|r| r.body == wire[0].body));
+    assert!(wire.iter().skip(1).all(|r| r.body != wire[0].body));
 }
 
 #[tokio::test]
 async fn mock_has_no_audit_file() {
     let dir = Scratch::new();
     let gateway = Gateway {
+        revision: Uuid::new_v4(),
+        catalog: Default::default(),
         provider: CloudProvider::Mock(MockProvider),
         model: "mock-v1".into(),
         journal: Journal(dir.0.clone()),
@@ -185,9 +405,11 @@ async fn presentation_must_be_a_json_string() {
     let server = MockServer::start().await;
     let gateway = Gateway::for_test(&server, &dir.0, 0);
     Mock::given(method("POST"))
-        .respond_with(completion(
-            json!({"order":[0], "presentation":{"SummaryFirst":null}}),
-        ))
+        .respond_with(|req:&wiremock::Request|{
+            let body:Value=serde_json::from_slice(&req.body).unwrap();
+            let token=&body["response_format"]["json_schema"]["schema"]["properties"]["claims"]["items"]["enum"][0];
+            completion(json!({"claims":[token], "presentation":{"SummaryFirst":null}}))
+        })
         .mount(&server)
         .await;
     assert!(gateway.compose(Uuid::new_v4(), &[Revenue]).await.is_err());
@@ -213,7 +435,9 @@ async fn timeout_is_a_single_logged_attempt() {
         .mount(&server)
         .await;
     assert!(gateway.plan(Uuid::new_v4(), &[Debt]).await.is_err());
-    assert_eq!(gateway.audit().await.unwrap().lines().count(), 1);
+    let audit = gateway.audit().await.unwrap();
+    assert_eq!(audit.lines().count(), 2);
+    assert!(audit.lines().last().unwrap().contains("failed"));
     assert_eq!(gateway.attempts(), 1);
 }
 
@@ -221,6 +445,8 @@ async fn timeout_is_a_single_logged_attempt() {
 async fn mock_and_policy_decisions_are_not_counted_as_network_attempts() {
     let dir = Scratch::new();
     let gateway = Gateway {
+        revision: Uuid::new_v4(),
+        catalog: Default::default(),
         provider: CloudProvider::Mock(MockProvider),
         model: "mock-v1".into(),
         journal: Journal(dir.0.clone()),
@@ -258,13 +484,14 @@ async fn unsolicited_or_missing_tools_cannot_be_executed() {
     let dir = Scratch::new();
     let server = MockServer::start().await;
     let gateway = Gateway::for_test(&server, &dir.0, 0);
-    for data in [
+    for mut data in [
         json!({"order":[1]}),
         json!({"order":[0,0]}),
         json!({"order":[0,2]}),
         json!({"order":[0,1],"sql":"private-provider-error"}),
         json!({"order":["Revenue","Debt"]}),
     ] {
+        data["focus"] = json!("Evidence");
         Mock::given(method("POST"))
             .respond_with(completion(data))
             .up_to_n_times(1)
@@ -289,7 +516,7 @@ async fn wire_plan_is_prelogged_byte_for_byte_and_reorders_only_requested_tools(
         .and(header("Authorization", "Bearer synthetic-test-key"))
         .respond_with(move |_: &wiremock::Request| {
             if log.exists() && fs::metadata(&log).unwrap().len() > 0 {
-                completion(json!({"order":[1,0]}))
+                completion(json!({"order":[1,0],"focus":"Highlights"}))
             } else {
                 ResponseTemplate::new(400)
             }
@@ -304,7 +531,7 @@ async fn wire_plan_is_prelogged_byte_for_byte_and_reorders_only_requested_tools(
     assert_eq!(wire.len(), 1);
     let body = std::str::from_utf8(&wire[0].body).unwrap();
     let audit = gateway.audit().await.unwrap();
-    let record: Value = serde_json::from_str(&audit).unwrap();
+    let record: Value = serde_json::from_str(audit.lines().next().unwrap()).unwrap();
     assert_eq!(record["request_id"], id.to_string());
     assert_eq!(record["delivery_status"], "attempted");
     assert_eq!(
@@ -320,6 +547,19 @@ async fn wire_plan_is_prelogged_byte_for_byte_and_reorders_only_requested_tools(
     );
     assert!(!body.contains(&id.to_string()));
     assert!(!audit.contains("synthetic-test-key"));
+}
+
+#[test]
+fn metadata_is_not_a_free_text_channel() {
+    for model in [
+        "79001234567",
+        "employee-000000000001",
+        "test@invalid",
+        "../secret",
+        "qwen3:8b-cloud",
+    ] {
+        assert!(!valid_model_id(model));
+    }
 }
 
 #[test]
@@ -351,10 +591,20 @@ fn registry_and_ssrf_url_validation() {
     let ollama = find_profile("ollama").unwrap();
     assert!(provider::validate_base_url("http://127.0.0.1:11434/v1", ollama, false).is_ok());
     assert!(provider::validate_base_url("http://192.168.1.10:11434/v1", ollama, false).is_err());
+    assert!(provider::validate_base_url("http://127.0.0.1:8787/api", ollama, false).is_err());
 
     let custom = find_profile("custom").unwrap();
     assert!(provider::validate_base_url("https://llm.corp.example/v1", custom, false).is_err());
     assert!(provider::validate_base_url("https://llm.corp.example/v1", custom, true).is_ok());
     assert!(provider::validate_base_url("https://127.0.0.1/v1", custom, true).is_err());
     assert!(provider::validate_base_url("https://10.0.0.1/v1", custom, true).is_err());
+    for host in [
+        "[::ffff:127.0.0.1]",
+        "[64:ff9b::a00:1]",
+        "198.18.0.1",
+        "169.254.169.254",
+        "100.64.0.1",
+    ] {
+        assert!(provider::validate_base_url(&format!("https://{host}/v1"), custom, true).is_err());
+    }
 }

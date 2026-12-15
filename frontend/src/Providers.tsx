@@ -5,15 +5,15 @@ import { useApi, type ProviderProfile } from "./api"
 import { Button, Card, Failure, Loading } from "./components/ui"
 
 const retentionLabel: Record<ProviderProfile["retention_policy"], string> = {
-  local_only: "Только локально (без сети)",
+  local_only: "Локальный профиль",
   zero_data_retention: "Zero Data Retention",
-  opt_out_supported: "Запрет обучения поддерживается (store:false)",
+  opt_out_supported: "Условия не подтверждены",
   unknown: "Неизвестно — без гарантий хранения",
 }
 
 const compatLabel: Record<ProviderProfile["compatibility_status"], string> = {
   verified: "Проверен в работе",
-  contract_tested: "Контрактные тесты",
+  contract_tested: "Локальные контрактные тесты; реальный API не проверен",
   configured_unverified: "Настроен, не проверен",
 }
 
@@ -44,6 +44,9 @@ export function Providers() {
   const selected = state.data?.registry.find(p => p.id === providerId)
 
   function pickProvider(id: string) {
+    fetchModels.reset()
+    testConn.reset()
+    setCustomApproved(false)
     setProviderId(id)
     setApiKey("")
     const profile = state.data?.registry.find(p => p.id === id)
@@ -65,21 +68,27 @@ export function Providers() {
         retries,
         temperature_zero: tempZero,
         custom_admin_approved: customApproved,
-      }),
+      }, state.data!.active.revision),
     onSuccess: () => {
+      fetchModels.reset()
+      testConn.reset()
       setApiKey("")
       client.invalidateQueries({ queryKey: ["providers"] })
       client.invalidateQueries({ queryKey: ["health"] })
     },
   })
 
-  const testConn = useMutation({ mutationFn: api.testProvider })
-  const fetchModels = useMutation({ mutationFn: api.providerModels })
+  const refresh = () => client.invalidateQueries({ queryKey: ["providers"] })
+  const testConn = useMutation({ mutationFn: api.testProvider, onSettled: refresh })
+  const fetchModels = useMutation({ mutationFn: api.providerModels, onSettled: refresh })
 
   if (state.isPending) return <Loading />
   if (state.isError) return <Failure error={state.error} retry={state.refetch} />
 
   const { active, registry } = state.data
+  const current = active.provider === providerId && active.base_url === baseUrl.trim().replace(/\/+$/, "")
+  const models = current && fetchModels.variables === active.revision && fetchModels.data?.provider === providerId
+    && fetchModels.data.base_url === active.base_url ? fetchModels.data.models : selected?.supported_models ?? []
 
   return <div className="stack">
     <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
@@ -110,13 +119,13 @@ export function Providers() {
             <input id="model-input" className="w-full" value={model} onChange={e => setModel(e.target.value)}
               list="model-suggestions" placeholder="Например: qwen3:8b или gpt-4.1-mini" />
             <datalist id="model-suggestions">
-              {(fetchModels.data?.models ?? selected?.supported_models ?? []).map(m => (
+              {models.map(m => (
                 <option key={m} value={m} />
               ))}
             </datalist>
             {selected?.supports_models_endpoint && (
-              <Button type="button" variant="outline" disabled={fetchModels.isPending}
-                onClick={() => fetchModels.mutate()}>
+              <Button type="button" variant="outline" disabled={!current || save.isPending || fetchModels.isPending}
+                onClick={() => fetchModels.mutate(active.revision)}>
                 <RefreshCw className={fetchModels.isPending ? "motion-safe:animate-spin" : ""} />Список
               </Button>
             )}
@@ -132,7 +141,7 @@ export function Providers() {
             </div>
             <label className="row text-sm font-normal">
               <input type="checkbox" checked={customApproved} onChange={e => setCustomApproved(e.target.checked)} />
-              Подтверждение администратора на отправку разрешённого payload на собственный endpoint
+              Подтверждаю адрес. Требуется отдельное разрешение администратора на сервере.
             </label>
           </div>
         )}
@@ -170,7 +179,7 @@ export function Providers() {
           <p><strong>Base URL:</strong> {providerId === "custom" ? (baseUrl || "не задан") : selected.base_url}</p>
           <p><strong>Совместимость:</strong> {compatLabel[selected.compatibility_status]} · JSON Schema: {selected.supports_json_schema ? "да" : "fallback json_object"} · Tool Calling: {selected.supports_tool_calling ? "да" : "нет"}</p>
           <p className="row">
-            {selected.retention_policy === "unknown"
+            {selected.retention_policy !== "local_only"
               ? <ShieldAlert size={16} className="text-amber-600" />
               : <ShieldCheck size={16} className="text-primary" />}
             <span><strong>Хранение данных:</strong> {retentionLabel[selected.retention_policy]} — {selected.privacy_notes}</span>
@@ -182,16 +191,17 @@ export function Providers() {
         <Button type="button" disabled={save.isPending} onClick={() => save.mutate()}>
           Применить без пересборки
         </Button>
-        <Button type="button" variant="outline" disabled={testConn.isPending} onClick={() => testConn.mutate()}>
+        <Button type="button" variant="outline" disabled={!current || model.trim() !== active.model || save.isPending || testConn.isPending} onClick={() => testConn.mutate(active.revision)}>
           <Play />Проверить подключение (без данных БД)
         </Button>
       </div>
 
+      {!current && <p className="text-sm">Примените настройки, чтобы загрузить список моделей и проверить подключение.</p>}
       {save.isError && <Failure error={save.error} />}
       {save.isSuccess && <p className="row text-sm text-emerald-700"><CheckCircle2 size={16} />Провайдер и модель обновлены.</p>}
       {fetchModels.isError && <Failure error={fetchModels.error} />}
       {testConn.isError && <Failure error={testConn.error} />}
-      {testConn.data && (
+      {current && testConn.variables === active.revision && testConn.data && (
         <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-950">
           {testConn.data.message} Провайдер: <strong>{testConn.data.provider}</strong> ({testConn.data.model}),
           задержка: <strong>{testConn.data.latency_ms} мс</strong>
