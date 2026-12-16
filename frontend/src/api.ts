@@ -5,7 +5,7 @@ import { useQuery } from "@tanstack/react-query"
 export type Credential = string | { tab: string }
 export type Chat = { archived?: boolean; id: string; title: string; source: string | null; pinned: boolean; created: string }
 export type Change = { archived: boolean } | { source: string | null } | { pinned: boolean } | { title: string }
-export type Health = { sources?: Record<string, string>; provider: string; model?: string; attempts?: number; connected: boolean; reference_date: string }
+export type Health = { revision?: string; sources?: Record<string, string>; provider: string; model?: string; attempts?: number; connected: boolean; reference_date: string }
 export type LlmMetrics = {
   provider: string
   model: string
@@ -177,7 +177,7 @@ export function createApi(token: Credential, expired: () => void) {
         throw new Error("Не удалось открыть базу. Проверьте права на чтение и совместимость схемы SQLite с PrivacyGate.")
       }
       if (response.status === 409 && path === "chat/query") {
-        throw new Error("Проверьте выбранную базу и дождитесь завершения тестирования. Затем повторите запрос.")
+        throw new Error("Проверьте выбранную модель, базу и состояние чата. Дождитесь завершения тестирования.")
       }
       const error = await response.json().catch(() => null)
       const message = error?.message ?? error?.error
@@ -209,8 +209,8 @@ export function createApi(token: Credential, expired: () => void) {
     update: (id: string, change: Change) =>
       json<Chat>("chats/" + encodeURIComponent(id), { method: "PATCH", body: JSON.stringify(change) }),
     messages: (chat: Chat) => json<Result[]>("chat/history", { headers: scope(chat) }),
-    ask: (question: string, chat: Chat) => json<Result>("chat/query", {
-      method: "POST", headers: scope(chat), body: JSON.stringify({ question }),
+    ask: (question: string, chat: Chat, revision?: string) => json<Result>("chat/query", {
+      method: "POST", headers: { ...scope(chat), ...(revision && { "X-Provider-Revision": revision }) }, body: JSON.stringify({ question }),
     }),
     trace: (id: string) => json<Result>(`queries/${encodeURIComponent(id)}/trace`),
     audit: () => json<Audit[]>("audit"),
@@ -229,7 +229,7 @@ export function createApi(token: Credential, expired: () => void) {
     schema: (chat: Chat) => json<Source>("data/schema", { headers: scope(chat) }),
     stats: (chat: Chat) => json<Source>("data/statistics", { headers: scope(chat) }),
     report: () => json<Report | null>("benchmark/results"),
-    run: () => json<Report>("benchmark/run", { method: "POST" }),
+    run: (revision?: string) => json<Report>("benchmark/run", { method: "POST", headers: revision ? { "X-Provider-Revision": revision } : {} }),
     providers: () => json<ProvidersState>("providers"),
     selectProvider: (body: SelectProviderInput, revision: string) =>
       json<GatewayStatus>("providers/select", { method: "POST", headers: { "X-Provider-Revision": revision }, body: JSON.stringify(body) }),

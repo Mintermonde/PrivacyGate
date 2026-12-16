@@ -13,7 +13,7 @@ test("история, закрепление и выбор базы изолир
     const db = req.headers()["x-database-id"]
     const chat = chats.find(c => c.id === id)
     expect(req.headers().authorization).toBe("Bearer synthetic")
-    if (path === "/api/health") return route.fulfill({ json: { ...health, sources: { a: "alpha.sqlite", b: "beta.sqlite" } } })
+    if (path === "/api/health") return route.fulfill({ json: { ...health, revision: "active-revision", sources: { a: "alpha.sqlite", b: "beta.sqlite" } } })
     if (path === "/api/privacy/policy") return route.fulfill({ json: policy })
     if (path === "/api/chats") {
       if (req.method() === "GET") return route.fulfill({ json: chats })
@@ -31,8 +31,10 @@ test("история, закрепление и выбор базы изолир
     if (path === "/api/chat/history") return route.fulfill({ json: calls.includes(id) ? [{ ...result, database_id: "a" }] : [] })
     expect(db).toBe(chat!.source)
     if (path === "/api/chat/query") {
+      expect(req.headers()["x-provider-revision"]).toBe("active-revision")
       calls.push(id)
-      return route.fulfill({ json: { ...result, elapsed: 434, completed_at: "2031-02-01T10:33:00Z" } })
+      return route.fulfill({ json: { ...result, elapsed: 434, completed_at: "2031-02-01T10:33:00Z",
+        llm: { source: "fallback", fallback: true, attempts: 1, validated: 0, failures: 1, network_calls: 1, latency_ms: 12, provider: "ollama", model: "synthetic" } } })
     }
     if (path === "/api/data/schema" || path === "/api/data/statistics") {
       return route.fulfill({ json: { ...source, source: db === "b" ? "beta.sqlite" : "alpha.sqlite" } })
@@ -49,6 +51,7 @@ test("история, закрепление и выбор базы изолир
   await expect(page.getByLabel("Новый запрос")).toHaveValue(result.question)
   await button("Отправить").click()
   await expect(page.getByText(result.answer)).toBeVisible()
+  await expect(page.getByText(/Локальный fallback/)).toBeVisible()
   await expect(page.locator(".answer-tools time")).toHaveAttribute("datetime", "2031-02-01T10:33:00Z")
   const work = page.locator(".thought-line__head")
   await expect(work).toContainText("Работа заняла 7 мин 14 с")

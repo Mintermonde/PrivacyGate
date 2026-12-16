@@ -133,6 +133,31 @@ pub async fn history_db() -> Result<SqlitePool> {
     open_history(Path::new(".private/chats.sqlite3")).await
 }
 
+// Keep ciphertext as BLOB so old TEXT records can be migrated transactionally.
+pub fn seal(value: &str) -> Result<Vec<u8>> {
+    #[cfg(windows)]
+    return windows_dpapi::encrypt_data(
+        value.as_bytes(),
+        windows_dpapi::Scope::User,
+        Some(b"PrivacyGate/history/v1"),
+    );
+    #[cfg(not(windows))]
+    Ok(value.as_bytes().to_vec())
+}
+
+pub fn reveal(bytes: Vec<u8>) -> Result<String> {
+    if bytes.is_empty() {
+        return Ok(String::new());
+    }
+    #[cfg(windows)]
+    let bytes = windows_dpapi::decrypt_data(
+        &bytes,
+        windows_dpapi::Scope::User,
+        Some(b"PrivacyGate/history/v1"),
+    )?;
+    Ok(String::from_utf8(bytes)?)
+}
+
 pub async fn open_history(file: &Path) -> Result<SqlitePool> {
     let db = SqlitePoolOptions::new()
         .max_connections(1)
@@ -162,6 +187,26 @@ pub async fn open_history(file: &Path) -> Result<SqlitePool> {
     sqlx::query("CREATE INDEX IF NOT EXISTS chat_history ON history(chat)")
         .execute(&mut *tx)
         .await?;
+    #[cfg(windows)]
+    for (table, column) in [("history", "result"), ("chats", "title")] {
+        let select = format!(
+            "SELECT id,{column} FROM {table} WHERE typeof({column})='text' AND {column}<>'' LIMIT 64"
+        );
+        let update = format!("UPDATE {table} SET {column}=? WHERE id=?");
+        loop {
+            let rows: Vec<(String, String)> = sqlx::query_as(&select).fetch_all(&mut *tx).await?;
+            if rows.is_empty() {
+                break;
+            }
+            for (id, value) in rows {
+                sqlx::query(&update)
+                    .bind(seal(&value)?)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+    }
     sqlx::query("INSERT INTO chats(id) SELECT ? WHERE NOT EXISTS (SELECT 1 FROM chats)")
         .bind(uuid::Uuid::new_v4().to_string())
         .execute(&mut *tx)

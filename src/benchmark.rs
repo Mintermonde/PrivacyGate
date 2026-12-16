@@ -253,9 +253,8 @@ fn markers(v: &Value, list: &mut Vec<String>) {
     }
 }
 
-pub async fn run(app: &App) -> Result<Report> {
+pub async fn run(app: &App, gw: &gateway::Gateway) -> Result<Report> {
     let start = Instant::now();
-    let gw = app.gateway.read().await;
     let db = &app
         .databases
         .get("default")
@@ -279,7 +278,7 @@ pub async fn run(app: &App) -> Result<Report> {
         ensure!(ex.id.len() <= 16 && ex.id.chars().all(|c| c.is_ascii_alphanumeric()));
         markers(&ex.expected, &mut sensitive);
         sensitive.push(ex.question.to_lowercase());
-        let status = match pipeline::ask(app, db, &gw, ex.question).await {
+        let status = match pipeline::ask(app, db, gw, ex.question).await {
             Ok(out) => {
                 report.validated += out.llm.validated;
                 report.responses += out.llm.responses;

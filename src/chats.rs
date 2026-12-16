@@ -122,7 +122,8 @@ impl sqlx::FromRow<'_, sqlx::sqlite::SqliteRow> for Chat {
         use sqlx::Row;
         Ok(Self {
             id: row.try_get("id")?,
-            title: row.try_get("title")?,
+            title: data::reveal(row.try_get("title")?)
+                .map_err(|e| sqlx::Error::Decode(e.into()))?,
             pinned: row.try_get("pinned")?,
             archived: row.try_get("archived")?,
             source: row.try_get("source")?,
@@ -189,7 +190,7 @@ pub async fn update(
             sqlx::query_as(
                 "UPDATE chats SET title=? WHERE id=? RETURNING id,title,pinned,archived,source,created",
             )
-            .bind(title.trim().to_owned())
+            .bind(data::seal(title.trim()).map_err(|_|INTERNAL)?)
         }
     };
     query
@@ -231,22 +232,29 @@ pub fn chat_id(headers: &HeaderMap) -> Result<Option<&str>, StatusCode> {
         .transpose()
 }
 
-pub async fn binding(db: &SqlitePool, headers: &HeaderMap) -> Result<(String, String), StatusCode> {
+pub async fn binding(
+    db: &SqlitePool,
+    headers: &HeaderMap,
+    for_query: bool,
+) -> Result<(String, String), StatusCode> {
     let Some(chat) = chat_id(headers)? else {
         // Original v1 clients (including the independent acceptance runner).
-        if headers.contains_key("x-database-id") {
+        if headers.contains_key("x-database-id") || headers.contains_key("x-privacygate-tab") {
             return Err(StatusCode::BAD_REQUEST);
         }
         return Ok(("legacy".into(), "default".into()));
     };
-    let source: Option<String> = sqlx::query_scalar("SELECT source FROM chats WHERE id=?")
-        .bind(chat)
-        .fetch_optional(db)
-        .await
-        .map_err(|_| INTERNAL)?
-        .ok_or(StatusCode::NOT_FOUND)?;
+    let (source, archived): (Option<String>, bool) =
+        sqlx::query_as("SELECT source,archived FROM chats WHERE id=?")
+            .bind(chat)
+            .fetch_optional(db)
+            .await
+            .map_err(|_| INTERNAL)?
+            .ok_or(StatusCode::NOT_FOUND)?;
     let source = source.ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
-    if headers.get("x-database-id").and_then(|v| v.to_str().ok()) != Some(&source) {
+    if (for_query && archived)
+        || headers.get("x-database-id").and_then(|v| v.to_str().ok()) != Some(&source)
+    {
         return Err(StatusCode::CONFLICT);
     }
     Ok((chat.into(), source))
@@ -271,7 +279,17 @@ mod tests {
             ("d", Err(StatusCode::NOT_FOUND)),
         ] {
             h.insert("x-chat-id", chat.parse().unwrap());
-            assert_eq!(binding(&db, &h).await, expected);
+            assert_eq!(binding(&db, &h, true).await, expected);
         }
+        sqlx::query("UPDATE chats SET archived=1 WHERE id='a'")
+            .execute(&db)
+            .await
+            .unwrap();
+        h.insert("x-chat-id", "a".parse().unwrap());
+        assert_eq!(binding(&db, &h, true).await, Err(StatusCode::CONFLICT));
+        assert!(binding(&db, &h, false).await.is_ok());
+        let mut tab = HeaderMap::new();
+        tab.insert("x-privacygate-tab", "test".parse().unwrap());
+        assert_eq!(binding(&db, &tab, true).await, Err(StatusCode::BAD_REQUEST));
     }
 }

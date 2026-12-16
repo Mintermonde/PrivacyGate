@@ -186,8 +186,21 @@ mod tests {
         }
         first.close().await;
         let db = data::open_history(&file).await.unwrap();
-        let saved:i64=sqlx::query_scalar("SELECT COUNT(*) FROM chats WHERE id='one' AND title='test' AND pinned=1 AND archived=1 AND source='test'").fetch_one(&db).await.unwrap();
-        assert_eq!(saved, 1);
+        #[cfg(windows)]
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM history WHERE result='{}'")
+                .fetch_one(&db)
+                .await
+                .unwrap(),
+            0
+        );
+        let title: Vec<u8> = sqlx::query_scalar(
+            "SELECT title FROM chats WHERE id='one' AND pinned=1 AND archived=1 AND source='test'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(data::reveal(title).unwrap(), "test");
         let gw = Gateway::from_config(GatewayConfig {
             provider_id: "mock".into(),
             base_url: None,

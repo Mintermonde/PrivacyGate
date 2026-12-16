@@ -58,7 +58,7 @@ export function Workspace({ chat, notices, report, dismiss, prefs, health, quest
     mutationKey: ["ask", chat.id],
     mutationFn: async (text: string) => {
       const start = performance.now()
-      const answer = await api.ask(text, chat)
+      const answer = await api.ask(text, chat, health.revision)
       return { ...answer,
         elapsed: answer.elapsed ?? (performance.now() - start) / 1000,
         completed_at: answer.completed_at ?? new Date().toISOString(),
@@ -75,6 +75,7 @@ export function Workspace({ chat, notices, report, dismiss, prefs, health, quest
     },
     onError: error => {
       report(error.message)
+      client.invalidateQueries({ queryKey: ["health"] })
       client.invalidateQueries({ queryKey: ["chats"] })
     },
   })
@@ -167,13 +168,13 @@ export function Workspace({ chat, notices, report, dismiss, prefs, health, quest
         {history.isFetching && !results.length && <Loading />}
         <form className="composer" onSubmit={e => {
           e.preventDefault()
-          if (!question.trim() || pending) return
+          if (!question.trim() || pending || chat.archived) return
           if (!legacy && (!database || !chat.id)) { databases(); return }
           ask.mutate(question.trim())
         }}>
           <textarea aria-label="Новый запрос" ref={input} rows={1} value={pending ? "" : question} spellCheck={false}
-            maxLength={4096} autoComplete="off" disabled={!!pending} onChange={e => fill(e.target.value)}
-            placeholder="Задайте вопрос о данных…"
+            maxLength={4096} autoComplete="off" disabled={!!pending || chat.archived} onChange={e => fill(e.target.value)}
+            placeholder={chat.archived ? "Верните чат из архива, чтобы продолжить" : "Задайте вопрос о данных…"}
             onKeyDown={e => {
               if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && !e.repeat) {
                 e.preventDefault()
@@ -194,7 +195,7 @@ export function Workspace({ chat, notices, report, dismiss, prefs, health, quest
             </button>}
             {question.length > 3600 && <small>{4096 - question.length}</small>}
             <ModelMenu report={report} health={health} connect={settings} />
-            <button className="send" disabled={!question.trim() || !!pending} title="Отправить · Enter" aria-label="Отправить"><ArrowUp size={21} /></button>
+            <button className="send" disabled={chat.archived || !question.trim() || !!pending} title="Отправить · Enter" aria-label="Отправить"><ArrowUp size={21} /></button>
           </div>
         </form>
         {legacy && <div className="text-center text-xs text-muted">
@@ -262,9 +263,7 @@ function Answer({ report, result, inspect, source, fill, origin }: Links & { rep
         <span className="text-muted">Источники:</span>
         {result.local_sources.map((name, i) => <Button key={i} disabled={!!origin} size="compact" variant="link" onClick={() => source(name)}><Database />{name}</Button>)}
       </div>}
-      {details && <div className="answer-details text-[13px] text-muted">
-          <p className="row"><ShieldCheck size={18} />{result.privacy_summary}</p>
-          {result.llm && (
+      {result.llm && (
             <p className="text-xs">
               <strong>{result.llm.source === "local" ? (result.llm.attempts ? "Локальное уточнение" : "Локальный ответ · LLM не требовалась")
                 : result.llm.fallback ? "Локальный fallback · ответ LLM не принят"
@@ -275,6 +274,8 @@ function Answer({ report, result, inspect, source, fill, origin }: Links & { rep
               {` · сетевых запросов: ${result.llm.network_calls}`}
             </p>
           )}
+      {details && <div className="answer-details text-[13px] text-muted">
+          <p className="row"><ShieldCheck size={18} />{result.privacy_summary}</p>
         <Button variant="link" onClick={() => inspect(result.request_id)}><ScanLine />Открыть инспектор</Button>
       </div>}
       <AnswerTools result={result} inspect={inspect} fill={fill} report={report}

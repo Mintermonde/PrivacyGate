@@ -53,7 +53,7 @@ export function ModelMenu({ health, connect, report }: { health: Health; connect
     <button type="button" className="model" title="Выбрать нейросеть" ref={trigger}
       aria-label={health.sources ? "Выбрать нейросеть" : "LLM-провайдеры"} aria-expanded={open}
       onClick={() => { if (!health.sources) return connect(); pick.reset(); setOpen(!open) }}>
-      <Cpu size={16} /><span className="truncate">{current?.model || health.model || health.provider}</span><ChevronDown size={14} />
+      <Cpu size={16} /><span className="truncate">{health.model || current?.model || health.provider}</span><ChevronDown size={14} />
     </button>
     {open && <div className="model-panel" role="group" aria-label="Подключённые модели">
       <strong>Подключённые модели</strong>

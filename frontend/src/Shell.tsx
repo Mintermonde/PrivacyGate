@@ -341,7 +341,7 @@ export function Shell({ health, logout }: { health: Health; logout: () => void }
               {page === "appearance" && <Appearance {...appearance} />}
               {page === "inspect" && <Inspector id={traceId} setId={setTraceId} audit={id => open("audit", chat, id)} />}
               {page === "audit" && <AuditLog key={traceId} request={traceId} inspect={inspect} />}
-              {page === "benchmark" && <Benchmark />}
+              {page === "benchmark" && <Benchmark revision={health.revision} />}
             </>}
           </div>
         </div>}

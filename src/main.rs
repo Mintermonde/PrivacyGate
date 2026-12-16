@@ -87,6 +87,7 @@ struct ApiDoc;
 
 #[derive(Serialize, ToSchema)]
 struct Health {
+    revision: String,
     sources: std::collections::BTreeMap<String, String>,
     provider: String,
     model: String,
@@ -99,6 +100,7 @@ struct Health {
 async fn health(State(app): State<Shared>) -> Json<Health> {
     let gw = app.gateway.read().await;
     Json(Health {
+        revision: gw.status().revision,
         provider: gw.provider().into(),
         model: gw.model().into(),
         attempts: gw.attempts(),
@@ -117,7 +119,7 @@ async fn health(State(app): State<Shared>) -> Json<Health> {
 
 #[utoipa::path(get,path="/api/data/schema",responses((status=200,body=data::Schema)))]
 async fn schema(State(app): State<Shared>, headers: HeaderMap) -> Result<Response, StatusCode> {
-    let (_, source) = chats::binding(&app.history, &headers).await?;
+    let (_, source) = chats::binding(&app.history, &headers, false).await?;
     let db = chats::connection(&app, &source).await?;
     Ok(Json(&db.schema).into_response())
 }
@@ -332,25 +334,28 @@ async fn query(
     let _guard = app.report.try_read().map_err(|_| StatusCode::CONFLICT)?;
     let gw = app.gateway.read().await;
     check_revision(&gw, &headers)?;
-    let (chat, source) = chats::binding(&app.history, &headers).await?;
+    let (chat, source) = chats::binding(&app.history, &headers, true).await?;
     let db = chats::connection(&app, &source).await?;
     let mut out = pipeline::ask(&app, &db.pool, &gw, question.into())
         .await
         .map_err(|_| INTERNAL)?;
     out.completed_at = Some(chrono::Utc::now().to_rfc3339());
     out.elapsed = Some(started.elapsed().as_secs_f64());
-    let json = serde_json::to_string(&out).map_err(|_| INTERNAL)?;
+    let json =
+        data::seal(&serde_json::to_string(&out).map_err(|_| INTERNAL)?).map_err(|_| INTERNAL)?;
     let mut tx = app.history.begin().await.map_err(|_| INTERNAL)?;
-    // A request may have finished after the operator deleted the chat.
-    if chat != "legacy"
-        && sqlx::query_scalar::<_, i64>("SELECT 1 FROM chats WHERE id=?")
-            .bind(&chat)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|_| INTERNAL)?
-            .is_none()
-    {
-        return Err(StatusCode::NOT_FOUND);
+    // The operator may have deleted, archived or rebound the chat during generation.
+    if chat != "legacy" {
+        let (bound, archived): (Option<String>, bool) =
+            sqlx::query_as("SELECT source,archived FROM chats WHERE id=?")
+                .bind(&chat)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|_| INTERNAL)?
+                .ok_or(StatusCode::NOT_FOUND)?;
+        if archived || bound.as_ref() != Some(&source) {
+            return Err(StatusCode::CONFLICT);
+        }
     }
     sqlx::query("INSERT INTO history VALUES(?,?,?,?)")
         .bind(&out.request_id)
@@ -364,7 +369,7 @@ async fn query(
         "UPDATE chats SET updated=last_insert_rowid(),
                  title=CASE WHEN title='' THEN ? ELSE title END WHERE id=?",
     )
-    .bind(question.chars().take(80).collect::<String>())
+    .bind(data::seal(&question.chars().take(80).collect::<String>()).map_err(|_| INTERNAL)?)
     .bind(&chat)
     .execute(&mut *tx)
     .await
@@ -385,28 +390,44 @@ async fn query(
 #[utoipa::path(get,path="/api/chat/history",responses((status=200,body=[LocalAnswer])))]
 async fn history(State(app): State<Shared>, headers: HeaderMap) -> Api<Vec<serde_json::Value>> {
     let chat = chats::chat_id(&headers)?;
-    let rows: Vec<String> = sqlx::query_scalar("SELECT json_set(result,'$.database_id',source) FROM history WHERE (? IS NULL OR chat=?) ORDER BY rowid DESC LIMIT CASE WHEN ? IS NULL THEN 25 ELSE -1 END")
+    let rows: Vec<(Vec<u8>,String)> = sqlx::query_as("SELECT result,source FROM history WHERE (? IS NULL OR chat=?) ORDER BY rowid DESC LIMIT CASE WHEN ? IS NULL THEN 25 ELSE -1 END")
         .bind(chat).bind(chat).bind(chat)
         .fetch_all(&app.history)
         .await
         .map_err(|_| INTERNAL)?;
-    Ok(Json(
-        rows.iter()
-            .map(|s| serde_json::from_str(s))
-            .collect::<serde_json::Result<_>>()
-            .map_err(|_| INTERNAL)?,
-    ))
+    let mut messages = Vec::with_capacity(rows.len());
+    for (bytes, source) in rows {
+        let mut message: serde_json::Value =
+            serde_json::from_str(&data::reveal(bytes).map_err(|_| INTERNAL)?)
+                .map_err(|_| INTERNAL)?;
+        message
+            .as_object_mut()
+            .ok_or(INTERNAL)?
+            .insert("database_id".into(), source.into());
+        messages.push(message);
+    }
+    Ok(Json(messages))
 }
 
 #[utoipa::path(get,path="/api/queries/{id}/trace",params(("id"=String,Path)),responses((status=200,body=LocalAnswer)))]
-async fn trace(State(app): State<Shared>, Path(id): Path<String>) -> Api<LocalAnswer> {
-    let row: String = sqlx::query_scalar("SELECT result FROM history WHERE id=?")
-        .bind(id)
-        .fetch_optional(&app.history)
-        .await
-        .map_err(|_| INTERNAL)?
-        .ok_or(StatusCode::NOT_FOUND)?;
-    Ok(Json(serde_json::from_str(&row).map_err(|_| INTERNAL)?))
+async fn trace(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Api<LocalAnswer> {
+    let chat = chats::chat_id(&headers)?;
+    let row: Vec<u8> =
+        sqlx::query_scalar("SELECT result FROM history WHERE id=? AND (? IS NULL OR chat=?)")
+            .bind(id)
+            .bind(chat)
+            .bind(chat)
+            .fetch_optional(&app.history)
+            .await
+            .map_err(|_| INTERNAL)?
+            .ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Json(
+        serde_json::from_str(&data::reveal(row).map_err(|_| INTERNAL)?).map_err(|_| INTERNAL)?,
+    ))
 }
 
 #[utoipa::path(get,path="/api/audit",responses((status=200,body=[AuditEntry])))]
@@ -444,9 +465,11 @@ async fn export(State(app): State<Shared>) -> Result<Response, StatusCode> {
 }
 
 #[utoipa::path(post,path="/api/benchmark/run",responses((status=200,body=benchmark::Report)))]
-async fn run(State(app): State<Shared>) -> Api<benchmark::Report> {
+async fn run(State(app): State<Shared>, headers: HeaderMap) -> Api<benchmark::Report> {
     let mut report = app.report.try_write().map_err(|_| StatusCode::CONFLICT)?;
-    let result = benchmark::run(&app)
+    let gw = app.gateway.read().await;
+    check_revision(&gw, &headers)?;
+    let result = benchmark::run(&app, &gw)
         .await
         .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
     *report = Some(result.clone());

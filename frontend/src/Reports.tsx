@@ -61,14 +61,14 @@ function Metrics({ report }: { report: Report }) {
   </>
 }
 
-export function Benchmark() {
+export function Benchmark({ revision }: { revision?: string }) {
   const api = useApi()
   const client = useQueryClient()
   const report = useQuery({ queryKey: ["report"], queryFn: api.report })
   const pending = useIsMutating({ mutationKey: ["run"] }) > 0
   const run = useMutation({
     mutationKey: ["run"],
-    mutationFn: api.run,
+    mutationFn: () => api.run(revision),
     onSuccess: async data => {
       await client.cancelQueries({ queryKey: ["report"] })
       client.setQueryData(["report"], data)
