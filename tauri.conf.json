@@ -1,0 +1,10 @@
+{
+  "productName": "PrivacyGate",
+  "version": "1.0.0-rc.2",
+  "identifier": "com.mintermonde.privacygate",
+  "app": {
+    "windows": [],
+    "security": { "capabilities": [] }
+  },
+  "bundle": { "active": false, "icon": ["gate.ico"] }
+}

@@ -4,12 +4,16 @@ resolver = "3"
 
 [package]
 name = "privacygate"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 edition = "2024"
 rust-version = "1.90"
 
 [features]
 standalone = []
+native = ["standalone", "dep:tauri", "dep:tauri-build", "dep:rfd"]
+
+[build-dependencies]
+tauri-build = { version = "2", optional = true }
 
 [profile.distribution]
 inherits = "release"
@@ -36,6 +40,8 @@ tracing = "0.1"
 tracing-subscriber = "0.3"
 
 [target.'cfg(windows)'.dependencies]
+tauri = { version = "2", optional = true, default-features = false, features = ["wry", "custom-protocol"] }
+rfd = { version = "0.17", optional = true }
 windows-dpapi = "0.2"
 zeroize = { version = "1", features = ["derive"] }
 

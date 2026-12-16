@@ -1,9 +1,12 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(feature = "native", windows_subsystem = "windows")]
 mod benchmark;
 mod chats;
 mod data;
 mod desktop;
 mod model;
+#[cfg(feature = "native")]
+mod native;
 mod pipeline;
 mod profiles;
 #[cfg(feature = "standalone")]
@@ -565,6 +568,16 @@ fn routes(app: Shared, token: SecretString, desktop: Arc<desktop::Session>) -> R
     router.layer(middleware::from_fn_with_state(port, local_only))
 }
 
+#[cfg(feature = "native")]
+fn main() {
+    if std::panic::catch_unwind(native::run).is_err() {
+        native::error(
+            "Ошибка запуска окна PrivacyGate. Проверьте Microsoft Edge WebView2 Runtime.",
+        );
+    }
+}
+
+#[cfg(not(feature = "native"))]
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -573,9 +586,21 @@ async fn main() -> Result<()> {
         .init();
     #[cfg(feature = "standalone")]
     let _lock = standalone::prepare()?;
-    std::fs::create_dir_all(".private")?;
     let launch =
         env::var("PRIVACYGATE_DESKTOP").map_or(cfg!(feature = "standalone"), |flag| flag == "1");
+    let (listener, router, desktop) = backend(launch).await?;
+    if launch {
+        desktop.launch();
+    }
+    tracing::info!("Press Ctrl+C to stop PrivacyGate.");
+    axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown())
+        .await?;
+    Ok(())
+}
+
+async fn backend(launch: bool) -> Result<(tokio::net::TcpListener, Router, Arc<desktop::Session>)> {
+    std::fs::create_dir_all(".private")?;
     let dataset = PathBuf::from(
         env::var_os("PRIVACYGATE_DB")
             .unwrap_or_else(|| ".private/uchebnye-dannye/company.sqlite".into()),
@@ -625,8 +650,8 @@ async fn main() -> Result<()> {
     let port = listener.local_addr()?.port();
     let token = match env::var("PRIVACYGATE_TOKEN") {
         Ok(v) if !v.is_empty() => v,
-        _ if launch => Uuid::new_v4().simple().to_string(),
-        _ if cfg!(feature = "standalone") => {
+        _ if cfg!(feature = "native") => Uuid::new_v4().simple().to_string(),
+        _ if cfg!(feature = "standalone") && !launch => {
             anyhow::bail!("Set PRIVACYGATE_TOKEN for headless mode")
         }
         _ => {
@@ -643,17 +668,15 @@ async fn main() -> Result<()> {
         "Set a strong local token (24+ printable ASCII characters without spaces)"
     );
     tracing::info!("PrivacyGate http://127.0.0.1:{port} · {}", provider_label);
-    let desktop = desktop::Session::new(&token, port);
-    if launch {
-        desktop.launch();
-    }
-    tracing::info!("Press Ctrl+C to stop PrivacyGate.");
-    axum::serve(listener, routes(app, token.into(), Arc::new(desktop)))
-        .with_graceful_shutdown(shutdown())
-        .await?;
-    Ok(())
+    let desktop = Arc::new(desktop::Session::new(&token, port));
+    Ok((
+        listener,
+        routes(app, token.into(), desktop.clone()),
+        desktop,
+    ))
 }
 
+#[cfg(not(feature = "native"))]
 async fn shutdown() {
     #[cfg(feature = "standalone")]
     {

@@ -1,0 +1,50 @@
+use tauri::{WebviewUrl, WebviewWindowBuilder, webview::NewWindowResponse};
+
+pub fn error(message: &str) -> ! {
+    rfd::MessageDialog::new()
+        .set_title("PrivacyGate")
+        .set_level(rfd::MessageLevel::Error)
+        .set_description(message)
+        .show();
+    std::process::exit(1)
+}
+
+pub fn run() {
+    let _lock = crate::standalone::prepare().unwrap_or_else(|_| {
+        error("Закройте другой экземпляр PrivacyGate или проверьте доступ к каталогу профиля.")
+    });
+    let runtime = tokio::runtime::Runtime::new()
+        .unwrap_or_else(|_| error("Не удалось запустить локальный сервер."));
+    let (listener, router, session) = runtime.block_on(crate::backend(true)).unwrap_or_else(|_| {
+        error("Не удалось запустить сервер PrivacyGate. Проверьте порт, настройки и доступ к локальным данным.")
+    });
+    let url = tauri::Url::parse(&format!("http://127.0.0.1:{}/", session.port)).unwrap();
+    let (stop, closed) = tokio::sync::oneshot::channel();
+    let server = runtime.spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async {
+                let _ = closed.await;
+            })
+            .await
+    });
+    let app = tauri::Builder::default()
+        .build(tauri::generate_context!())
+        .unwrap_or_else(|_| error("Не удалось создать приложение PrivacyGate."));
+    WebviewWindowBuilder::new(&app, "main", WebviewUrl::External(url.clone()))
+        .title("PrivacyGate")
+        .inner_size(1280., 820.)
+        .resizable(true)
+        .data_directory(std::env::current_dir().unwrap().join(".private/WebView2"))
+        .devtools(false)
+        .disable_drag_drop_handler()
+        .on_navigation(move |dest| dest == &url)
+        .on_new_window(|_, _| NewWindowResponse::Deny)
+        .initialization_script(session.bootstrap())
+        .build()
+        .unwrap_or_else(|_| error("Не удалось открыть окно PrivacyGate. Установите или обновите Microsoft Edge WebView2 Runtime."));
+    app.run_return(|_, _| {});
+    let _ = stop.send(());
+    runtime.block_on(async {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+    });
+}

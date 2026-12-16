@@ -52,9 +52,11 @@ fn main() {
         ),
     )
     .unwrap();
-    if env::var("TARGET").unwrap() == "x86_64-pc-windows-gnu" {
+    #[cfg(feature = "native")]
+    tauri_build::build();
+    if !cfg!(feature = "native") && env::var("TARGET").unwrap() == "x86_64-pc-windows-gnu" {
         println!("cargo:rerun-if-changed=windows.rc");
-        fs::write(out.join("gate.ico"), icon()).unwrap();
+        println!("cargo:rerun-if-changed=gate.ico");
         let obj = out.join("gate.o");
         assert!(
             Command::new("windres")
@@ -69,41 +71,4 @@ fn main() {
         println!("cargo:rustc-link-arg-bin=privacygate={}", obj.display());
         println!("cargo:rustc-link-arg-bin=privacygate=-Wl,--no-insert-timestamp");
     }
-}
-
-// 32-bit Windows DIB, three arches from frontend/public/shield.svg.
-fn icon() -> Vec<u8> {
-    let mut bytes = vec![0, 0, 1, 0, 1, 0, 64, 64, 0, 0, 1, 0, 32, 0];
-    for word in [
-        40u32 + 64 * 64 * 4 + 64 * 8,
-        22,
-        40,
-        64,
-        128,
-        0x200001,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-    ] {
-        bytes.extend(word.to_le_bytes());
-    }
-    for y in (0..64i32).rev() {
-        for x in 0..64i32 {
-            let dx = (x - 32).abs();
-            let dy = (29 - y).max(0);
-            let arch = [(25i32, 46), (14, 53), (4, 58)].iter().any(|&(r, h)| {
-                y <= h && ((r - 2).pow(2)..=(r + 2).pow(2)).contains(&(dx * dx + dy * dy))
-            });
-            bytes.extend(if arch {
-                [255, 214 - x as u8, 224 - x as u8, 255]
-            } else {
-                [34, 21, 24, 255]
-            });
-        }
-    }
-    bytes.resize(bytes.len() + 512, 0);
-    bytes
 }

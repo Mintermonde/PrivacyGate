@@ -16,6 +16,7 @@ odata/
 models/
 .venv/
 target/
+/gen/schemas/
 node_modules/
 dist/
 coverage/

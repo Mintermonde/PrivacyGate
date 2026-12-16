@@ -41,8 +41,17 @@ impl Session {
         }
     }
 
+    #[cfg(feature = "native")]
+    pub fn bootstrap(&self) -> String {
+        format!(
+            "if(location.href==='http://127.0.0.1:{}/' && !sessionStorage.getItem('pg-tab')) window.__pgLaunch='{}';",
+            self.port, self.ticket
+        )
+    }
+
+    #[cfg(not(feature = "native"))]
     pub fn launch(&self) {
-        let url = format!("http://127.0.0.1:{}/#launch={}", self.port, self.ticket);
+        let url = format!("http://127.0.0.1:{}/", self.port);
         let mut opener = if cfg!(windows) {
             let system = std::path::PathBuf::from(
                 std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()),

@@ -6,7 +6,9 @@ import { App } from "./App"
 async function signIn() {
   const params = new URLSearchParams(location.hash.slice(1))
   if (location.hash) history.replaceState(null, "", location.pathname + location.search)
-  const ticket = params.get("launch")
+  const desktop = window as Window & { __pgLaunch?: string }
+  const ticket = desktop.__pgLaunch ?? params.get("launch")
+  delete desktop.__pgLaunch
   const token = params.get("token")?.trim()
   if (token) return token
   if (ticket) {

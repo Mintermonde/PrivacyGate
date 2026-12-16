@@ -5,6 +5,13 @@ use axum::{
 };
 use std::{env, fs, path::PathBuf, process::Command};
 
+fn hidden(path: PathBuf) -> Command {
+    let mut command = Command::new(path);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x08000000);
+    command
+}
+
 pub async fn asset(uri: Uri) -> Response {
     let path = match uri.path() {
         "/" => "/index.html",
@@ -37,7 +44,7 @@ pub fn prepare() -> Result<fs::File> {
     }
     let system = PathBuf::from(env::var_os("SystemRoot").context("SystemRoot unavailable")?)
         .join("System32");
-    let user = Command::new(system.join("whoami.exe"))
+    let user = hidden(system.join("whoami.exe"))
         .args(["/user", "/fo", "csv", "/nh"])
         .output()?;
     let text = String::from_utf8_lossy(&user.stdout);
@@ -53,7 +60,7 @@ pub fn prepare() -> Result<fs::File> {
             && sid[2..].bytes().all(|b| b.is_ascii_digit() || b == b'-'),
         "Cannot determine Windows account"
     );
-    let acl = Command::new(system.join("icacls.exe"))
+    let acl = hidden(system.join("icacls.exe"))
         .arg(&root)
         .args([
             "/inheritance:r",
