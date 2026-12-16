@@ -1,7 +1,7 @@
 # Контракт v1
 
 Один оператор, http://127.0.0.1:8787 по умолчанию. `PRIVACYGATE_PORT` меняет порт. Desktop при конфликте выбирает свободный порт; Host и браузерный Origin проверяются с фактическим портом. Для /api/* используется Bearer-токен оператора или проверенный сеанс запуска приложения.
-При запуске с PRIVACYGATE_DESKTOP=1 сервер открывает браузер с одноразовым фрагментом #launch. Вкладка очищает фрагмент и передаёт билет в X-PrivacyGate-Launch на POST /desktop/open. Срок билета 90 секунд. Для запросов вкладки необходимы одновременно HttpOnly cookie, X-PrivacyGate-Tab и тот же источник. POST /desktop/close отзывает сеанс. Ручной Bearer-токен хранится только в памяти вкладки.
+Desktop RC.2 передаёт одноразовый билет в памяти при инициализации WebView2 только на корневом адресе собственного слушателя. Интерфейс передаёт билет в X-PrivacyGate-Launch на POST /desktop/open. Срок билета 90 секунд. Для запросов вкладки необходимы одновременно HttpOnly cookie, X-PrivacyGate-Tab и тот же источник. POST /desktop/close отзывает сеанс. В ненативной сборке PRIVACYGATE_DESKTOP=1 открывает браузер без секретов в адресе. Ручной Bearer-токен хранится только в памяти вкладки.
 Все поля обязательны. JSON, ошибки — HTTP 4xx/5xx с безопасным сообщением.
 
 - GET /api/health → `{revision:string,provider:string,model:string,attempts:number,connected:boolean,reference_date:string,sources:Record<string,string>}`. `connected` отражает наличие основного файла до первого открытия, затем проверяет соединение. Поле `sources` содержит доступные идентификаторы и имена файлов, `attempts` — вызовы HTTP-клиента активной конфигурации.
