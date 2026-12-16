@@ -1,10 +1,10 @@
 # Контракт v1
 
-Один оператор, http://127.0.0.1:8787, для /api/* используется Bearer-токен оператора или проверенный сеанс запуска приложения.
+Один оператор, http://127.0.0.1:8787 по умолчанию. `PRIVACYGATE_PORT` меняет порт. Desktop при конфликте выбирает свободный порт; Host и браузерный Origin проверяются с фактическим портом. Для /api/* используется Bearer-токен оператора или проверенный сеанс запуска приложения.
 При запуске с PRIVACYGATE_DESKTOP=1 сервер открывает браузер с одноразовым фрагментом #launch. Вкладка очищает фрагмент и передаёт билет в X-PrivacyGate-Launch на POST /desktop/open. Срок билета 90 секунд. Для запросов вкладки необходимы одновременно HttpOnly cookie, X-PrivacyGate-Tab и тот же источник. POST /desktop/close отзывает сеанс. Ручной Bearer-токен хранится только в памяти вкладки.
 Все поля обязательны. JSON, ошибки — HTTP 4xx/5xx с безопасным сообщением.
 
-- GET /api/health → `{provider:string,model:string,attempts:number,connected:boolean,reference_date:string,sources:Record<string,string>}`. `connected` отражает наличие основного файла до первого открытия, затем проверяет соединение. Поле `sources` содержит доступные идентификаторы и имена файлов, `attempts` — вызовы HTTP-клиента активной конфигурации.
+- GET /api/health → `{revision:string,provider:string,model:string,attempts:number,connected:boolean,reference_date:string,sources:Record<string,string>}`. `connected` отражает наличие основного файла до первого открытия, затем проверяет соединение. Поле `sources` содержит доступные идентификаторы и имена файлов, `attempts` — вызовы HTTP-клиента активной конфигурации.
 - POST /api/chat/query `{question:string}` → Result:
   `{request_id:string,question:string,status:"ok"|"clarify"|"unsupported"|"blocked"|"partial",answer:string,structured_data:{columns:string[],rows:string[][]},local_sources:string[],warnings:string[],clarification_required:boolean,privacy_summary:string,trace_id:string,trace:{categories:string[],intent:string,plan:string[],operations:string[],decision:string,audit_ids:string[],binding:string}}`.
 - GET /api/chat/history → Result[] (новые первыми); GET /api/queries/{id}/trace → Result.
@@ -30,9 +30,15 @@
 - PATCH /api/chats/{id} принимает одно изменение за вызов — `{"source":"<идентификатор из health.sources>"}`, `{"source":null}`, `{"archived":true} или {"pinned":true}` или `{"title":"Продажи"}`. Название ограничено 80 символами. Метод возвращает обновлённый чат.
 - Для /api/chat/query, /api/data/schema и /api/data/statistics интерфейс задаёт X-Chat-Id и X-Database-Id. Сервер определяет источник по чату и сверяет ожидаемую базу. Неизвестный чат возвращает 404, несовпадение базы — 409, отсутствие подключения или несовместимая схема — 422.
 - GET /api/chat/history с X-Chat-Id возвращает всю историю выбранного чата. Поле `database_id` указывает источник на момент запроса. Для общего инспектора без X-Chat-Id возвращаются 25 последних записей по всем чатам.
-- Для совместимости с приёмочным клиентом v1 запросы данных без обоих заголовков используют основную базу и отдельную историю legacy. Авторизация обязательна. Привязка разделяет рабочие контексты одного оператора и не вводит права доступа разных пользователей.
+- Для совместимости с приёмочным клиентом v1 только Bearer-запросы данных без обоих заголовков используют основную базу и отдельную историю legacy. Авторизация обязательна. Привязка разделяет рабочие контексты одного оператора и не вводит права доступа разных пользователей.
 
 - DELETE /api/chats/{id} удаляет чат и его сообщения в одной транзакции. При успехе ответ 204.
 - GET /api/providers возвращает также connected (другие подключённые профили), persistent (поддержка хранения на диске) и restore_failed (ошибка восстановления). POST /api/providers/activate принимает revision целевого профиля и X-Provider-Revision активного. Ключи клиенту не возвращаются. Переключение меняет ревизию.
 
 - В Windows /api/providers/select и /api/providers/activate сохраняют профили интерфейса и выбранную модель в .private/providers.dpapi под защитой DPAPI текущего пользователя. При запуске сервер восстанавливает подключения. Клиенту нужно заново получить актуальные ревизии. Вне режима рабочего стола явное значение CLOUD_PROVIDER при запуске имеет приоритет над сохранёнными профилями. На остальных платформах профили хранятся в памяти процесса.
+
+## Уточнения RC.1
+
+- В desktop-сеансе `X-Provider-Revision` обязателен для `chat/query`, `benchmark/run`, `providers/select`, `providers/activate`, `providers/models` и `providers/test`. Пропуск или несовпадение → 409. У Bearer-клиента без `X-PrivacyGate-Tab` заголовок опционален. Ревизия и шлюз фиксируются на время запроса.
+- Запись в архивный чат → 409. Перед записью повторно проверяются существование, архив и источник. Для `queries/{id}/trace` с `X-Chat-Id` ответ из другого чата → 404. Общий инспектор остаётся доступен авторизованному оператору.
+- `providers/test` содержит `cost_rub: number|null`. Отсутствие значения означает неизвестную стоимость. У Polza `retries` должен быть равен нулю.
