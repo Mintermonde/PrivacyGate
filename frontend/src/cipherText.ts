@@ -157,7 +157,11 @@ export function cipherText(node: HTMLElement, canvas: HTMLCanvasElement, light: 
     }
     const rect = node.getBoundingClientRect()
     const px = event.clientX - rect.left, py = event.clientY - rect.top
-    if (!shape.ink(px, py)) return leave()
+    // Keep an active lens across gaps between glyphs, even at low frame rates.
+    if (!shape.ink(px, py)) {
+      if (frame && Math.hypot(px - targetX, py - targetY) < shape.size * .6) return
+      return leave()
+    }
     targetX = px
     targetY = shape.line * (Math.floor(py / shape.line) + .5)
     releaseAt = Infinity

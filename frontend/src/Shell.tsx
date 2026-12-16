@@ -233,7 +233,7 @@ export function Shell({ health, logout }: { health: Health; logout: () => void }
     </button>
     <div className="search">
       <Search size={17} />
-      <input type="search" aria-label="Поиск чатов" aria-keyshortcuts="Control+K" placeholder="Поиск чатов" value={filter}
+      <input type="search" aria-label="Поиск чатов" aria-keyshortcuts="Control+K" placeholder="Поиск чатов" value={filter} spellCheck={false} autoComplete="off"
         onChange={e => setFilter(e.target.value)} />
       {!filter && <kbd>Ctrl K</kbd>}
     </div>
@@ -312,7 +312,7 @@ export function Shell({ health, logout }: { health: Health; logout: () => void }
                   const title = String(new FormData(e.currentTarget).get("title")).trim()
                   if (title) update(chat, { title })
                 }}>
-                  <input className="grow" name="title" aria-label="Название чата" required maxLength={80}
+                  <input className="grow" name="title" aria-label="Название чата" required maxLength={80} spellCheck={false} autoComplete="off"
                     autoFocus defaultValue={chat.title} onKeyDown={e => { if (e.key === "Escape") setRename(false) }} />
                   <Button disabled={action.isPending}>Сохранить</Button>
                   <Button type="button" variant="ghost" onClick={() => setRename(false)}>Отмена</Button>

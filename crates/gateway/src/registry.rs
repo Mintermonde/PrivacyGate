@@ -251,7 +251,7 @@ pub const REGISTRY: &[ProviderProfile] = &[
         default_timeout_secs: 60,
         max_timeout_secs: 60,
         retention_policy: RetentionPolicy::Unknown,
-        privacy_notes: "Агрегатор РФ + конечный вендор; политика хранения не подтверждена программно.",
+        privacy_notes: "Для Flash Lite через Google Vertex Polza указывает хранение до 30 дней. Условия конечного провайдера программно не проверены.",
         compatibility_status: CompatibilityStatus::ContractTested,
         supports_models_endpoint: true,
     },
