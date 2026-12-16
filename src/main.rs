@@ -6,6 +6,8 @@ mod desktop;
 mod model;
 mod pipeline;
 mod profiles;
+#[cfg(feature = "standalone")]
+mod standalone;
 
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -27,7 +29,6 @@ use serde::Serialize;
 use sqlx::SqlitePool;
 use std::{env, path::PathBuf, sync::Arc};
 use tokio::sync::RwLock;
-use tower_http::services::ServeDir;
 use utoipa::{OpenApi, ToSchema};
 use uuid::Uuid;
 
@@ -264,12 +265,11 @@ async fn activate(
 }
 
 fn check_revision(gw: &Gateway, headers: &HeaderMap) -> Result<(), StatusCode> {
-    if let Some(expected) = headers.get("x-provider-revision")
-        && expected.as_bytes() != gw.status().revision.as_bytes()
-    {
-        return Err(StatusCode::CONFLICT);
+    match headers.get("x-provider-revision") {
+        Some(expected) if expected.as_bytes() == gw.status().revision.as_bytes() => Ok(()),
+        None if !headers.contains_key("x-privacygate-tab") => Ok(()),
+        _ => Err(StatusCode::CONFLICT),
     }
-    Ok(())
 }
 
 fn provider_busy(status: StatusCode) -> (StatusCode, Json<serde_json::Value>) {
@@ -493,12 +493,12 @@ async fn authorize(State(token): State<Arc<SecretString>>, req: Request, next: N
     next.run(req).await
 }
 
-async fn local_only(req: Request, next: Next) -> Response {
+async fn local_only(State(port): State<u16>, req: Request, next: Next) -> Response {
     let host = req
         .headers()
         .get(header::HOST)
         .and_then(|v| v.to_str().ok());
-    if !matches!(host, Some("127.0.0.1:8787" | "localhost:8787")) {
+    if !host.is_some_and(|h| h == format!("127.0.0.1:{port}") || h == format!("localhost:{port}")) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let mut response = next.run(req).await;
@@ -517,6 +517,7 @@ async fn local_only(req: Request, next: Next) -> Response {
 }
 
 fn routes(app: Shared, token: SecretString, desktop: Arc<desktop::Session>) -> Router {
+    let port = desktop.port;
     let api = Router::new()
         .route("/health", get(health))
         .route("/data/schema", get(schema))
@@ -543,7 +544,7 @@ fn routes(app: Shared, token: SecretString, desktop: Arc<desktop::Session>) -> R
         .layer(DefaultBodyLimit::max(32 * 1024))
         .layer(middleware::from_fn_with_state(Arc::new(token), authorize))
         .with_state(app);
-    Router::new()
+    let router = Router::new()
         .nest("/api", api)
         .route(
             "/desktop/open",
@@ -556,9 +557,12 @@ fn routes(app: Shared, token: SecretString, desktop: Arc<desktop::Session>) -> R
         .layer(middleware::from_fn_with_state(
             desktop,
             desktop::authenticate,
-        ))
-        .fallback_service(ServeDir::new("frontend/dist"))
-        .layer(middleware::from_fn(local_only))
+        ));
+    #[cfg(feature = "standalone")]
+    let router = router.fallback(get(standalone::asset));
+    #[cfg(not(feature = "standalone"))]
+    let router = router.fallback_service(tower_http::services::ServeDir::new("frontend/dist"));
+    router.layer(middleware::from_fn_with_state(port, local_only))
 }
 
 #[tokio::main]
@@ -567,7 +571,11 @@ async fn main() -> Result<()> {
         .with_target(false)
         .with_max_level(tracing::Level::INFO)
         .init();
+    #[cfg(feature = "standalone")]
+    let _lock = standalone::prepare()?;
     std::fs::create_dir_all(".private")?;
+    let launch =
+        env::var("PRIVACYGATE_DESKTOP").map_or(cfg!(feature = "standalone"), |flag| flag == "1");
     let dataset = PathBuf::from(
         env::var_os("PRIVACYGATE_DB")
             .unwrap_or_else(|| ".private/uchebnye-dannye/company.sqlite".into()),
@@ -581,9 +589,7 @@ async fn main() -> Result<()> {
         .await
         .map_err(|_| anyhow::anyhow!("Check provider configuration"))?;
     let store = profiles::Store(".private/providers.dpapi".into());
-    let (gateway, saved, restore_failed) = if env::var_os("CLOUD_PROVIDER").is_some()
-        && env::var("PRIVACYGATE_DESKTOP").as_deref() != Ok("1")
-    {
+    let (gateway, saved, restore_failed) = if env::var_os("CLOUD_PROVIDER").is_some() && !launch {
         // Explicit command-line and isolated acceptance profiles take precedence.
         (gateway, Vec::new(), false)
     } else {
@@ -602,9 +608,27 @@ async fn main() -> Result<()> {
         report: RwLock::new(None),
         scopes: tokio::sync::Mutex::new(Vec::new()),
     });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:8787").await?;
+    let port = env::var("PRIVACYGATE_PORT")
+        .unwrap_or_else(|_| "8787".into())
+        .parse::<u16>()?;
+    let listener = match tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await
+    {
+        Err(e)
+            if (launch || cfg!(feature = "standalone"))
+                && e.kind() == std::io::ErrorKind::AddrInUse =>
+        {
+            tracing::info!("Port {port} busy, selecting a free loopback port");
+            tokio::net::TcpListener::bind("127.0.0.1:0").await?
+        }
+        result => result?,
+    };
+    let port = listener.local_addr()?.port();
     let token = match env::var("PRIVACYGATE_TOKEN") {
         Ok(v) if !v.is_empty() => v,
+        _ if launch => Uuid::new_v4().simple().to_string(),
+        _ if cfg!(feature = "standalone") => {
+            anyhow::bail!("Set PRIVACYGATE_TOKEN for headless mode")
+        }
         _ => {
             let random = Uuid::new_v4().simple().to_string();
             std::fs::write(".private/access-token", &random)?;
@@ -618,13 +642,37 @@ async fn main() -> Result<()> {
         token.len() >= 24 && token.bytes().all(|b| b.is_ascii_graphic()),
         "Set a strong local token (24+ printable ASCII characters without spaces)"
     );
-    tracing::info!("PrivacyGate http://127.0.0.1:8787 · {}", provider_label);
-    let desktop = desktop::Session::new(&token);
-    if env::var("PRIVACYGATE_DESKTOP").as_deref() == Ok("1") {
+    tracing::info!("PrivacyGate http://127.0.0.1:{port} · {}", provider_label);
+    let desktop = desktop::Session::new(&token, port);
+    if launch {
         desktop.launch();
     }
-    axum::serve(listener, routes(app, token.into(), Arc::new(desktop))).await?;
+    tracing::info!("Press Ctrl+C to stop PrivacyGate.");
+    axum::serve(listener, routes(app, token.into(), Arc::new(desktop)))
+        .with_graceful_shutdown(shutdown())
+        .await?;
     Ok(())
+}
+
+async fn shutdown() {
+    #[cfg(feature = "standalone")]
+    {
+        let (send, recv) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            for line in std::io::stdin().lines().map_while(Result::ok) {
+                if line.trim() == "exit" {
+                    let _ = send.send(());
+                    break;
+                }
+            }
+        });
+        tokio::select! {
+            Ok(())=recv=>{},
+            _=tokio::signal::ctrl_c()=>{},
+        }
+    }
+    #[cfg(not(feature = "standalone"))]
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 #[cfg(test)]
@@ -640,7 +688,7 @@ mod tests {
                 Arc::new(SecretString::from(token.clone())),
                 authorize,
             ))
-            .layer(middleware::from_fn(local_only));
+            .layer(middleware::from_fn_with_state(8787u16, local_only));
         for (host, credential, status) in [
             ("localhost:8787", "bad", 401),
             ("example.invalid", &token, 403),

@@ -4,9 +4,16 @@ resolver = "3"
 
 [package]
 name = "privacygate"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 edition = "2024"
 rust-version = "1.90"
+
+[features]
+standalone = []
+
+[profile.distribution]
+inherits = "release"
+strip = "symbols"
 
 [dependencies]
 engine = { path = "crates/engine" }
@@ -19,7 +26,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio","sqlite"] }
-tokio = { version = "1", features = ["macros","rt-multi-thread","net","sync","fs"] }
+tokio = { version = "1", features = ["macros","rt-multi-thread","net","sync","fs","signal"] }
 tower-http = { version = "0.6", features = ["fs","timeout"] }
 utoipa = "5"
 uuid = { version = "1", features = ["v4"] }

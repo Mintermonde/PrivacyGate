@@ -8,7 +8,7 @@ set "APP=target\privacygate.exe"
 if exist "target\debug\privacygate.exe" set "APP=target\debug\privacygate.exe"
 if exist "target\release\privacygate.exe" set "APP=target\release\privacygate.exe"
 if not exist "%APP%" goto missing
-echo PrivacyGate - http://127.0.0.1:8787
+echo PrivacyGate - the local address will appear below.
 echo Keep this window open. Press Ctrl+C to stop the server.
 echo Opening a signed-in tab in your default browser...
 "%APP%"

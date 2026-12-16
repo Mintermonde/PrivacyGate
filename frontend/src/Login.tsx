@@ -51,8 +51,8 @@ export function Login({ enter, message }: { enter: (token: string) => void; mess
       </form>
       <details>
         <summary>Где взять токен? <ChevronDown size={15} /></summary>
-        <p>Для автоматического входа запустите <strong>PrivacyGate.cmd</strong> в папке приложения.</p>
-        <p>Для ручного входа скопируйте токен из файла <code>.private/access-token</code> или запросите его у администратора.</p>
+          <p>Для автоматического входа перезапустите <strong>PrivacyGate.exe</strong> или <strong>PrivacyGate.cmd</strong> и используйте открывшуюся вкладку.</p>
+          <p>Для ручного входа нужен токен локального сервера. Это не API-ключ нейросети.</p>
       </details>
       {failed && <p className="access-error" role="status">Браузер не сохранил выбор темы.</p>}
     </section>
