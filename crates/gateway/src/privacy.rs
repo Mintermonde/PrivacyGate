@@ -65,6 +65,15 @@ const STORE_FALSE: &str = r#"","store":false"#;
 const TEMP_ZERO: &str = r#","temperature":0"#;
 const REASONING_NONE: &str = r#","reasoning_effort":"none""#;
 const MAX_TOKENS: &str = r#","max_completion_tokens":960,"messages":[{"role":"system","content":""#;
+const POLZA_FLASH: &str = r#","reasoning":{"effort":"minimal"},"provider":{"only":["google-vertex/global/flex"],"allow_fallbacks":false,"max_price":{"prompt":20,"completion":120,"request":0}},"max_tokens":256,"messages":[{"role":"system","content":""#;
+
+fn limits(control: ReasoningControl) -> &'static str {
+    if control == ReasoningControl::PolzaFlashMinimal {
+        POLZA_FLASH
+    } else {
+        MAX_TOKENS
+    }
+}
 const USER: &str = r#""},{"role":"user","content":""#;
 const FORMAT_SCHEMA: &str = r#""}],"response_format":{"type":"json_schema","json_schema":{"name":"result","strict":true,"schema":"#;
 const FORMAT_JSON_OBJECT: &str = r#""}],"response_format":{"type":"json_object"}}"#;
@@ -154,7 +163,7 @@ fn encode(opts: PayloadOptions<'_>, phase: Phase, ops: &[Operation]) -> String {
     if opts.reasoning_control == ReasoningControl::ReasoningEffortNone {
         body.push_str(REASONING_NONE);
     }
-    body.push_str(MAX_TOKENS);
+    body.push_str(limits(opts.reasoning_control));
     body.push_str(phase.instructions());
     body.push_str(USER);
     body.push_str(&phase.context(opts.goal, ops));
@@ -208,7 +217,7 @@ impl ValidatedPayload {
                     Some(s)
                 }
             })
-            .and_then(|s| s.strip_prefix(MAX_TOKENS))
+            .and_then(|s| s.strip_prefix(limits(opts.reasoning_control)))
             .and_then(|s| s.strip_prefix(phase.instructions()))
             .and_then(|s| s.strip_prefix(USER))
             .ok_or_else(|| anyhow::anyhow!("invalid payload envelope"))?;

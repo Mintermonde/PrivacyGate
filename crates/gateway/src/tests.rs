@@ -11,6 +11,74 @@ use wiremock::{
 
 struct Scratch(PathBuf);
 
+#[tokio::test]
+#[ignore = "Explicit opt-in: public catalog GET only, no key or inference"]
+async fn polza_public_catalog() {
+    let mut profile = find_profile("polza").unwrap().clone();
+    profile.auth_mode = registry::AuthMode::None;
+    let url = profile.base_url;
+    let remote = OpenAiCompatible::new(
+        Box::leak(Box::new(profile)),
+        url,
+        None,
+        Duration::from_secs(60),
+        0,
+        false,
+    )
+    .await
+    .unwrap();
+    let journal =
+        Journal(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.private/preflight"));
+    let models = CloudProvider::Remote(remote)
+        .list_models(&journal)
+        .await
+        .unwrap();
+    assert!(models.iter().any(|m| m == "google/gemini-3.1-flash-lite"));
+}
+
+#[tokio::test]
+async fn polza_flash_contract() {
+    let server = MockServer::start().await;
+    let dir = Scratch::new();
+    let mut gw = Gateway::for_test(&server, &dir.0, 0);
+    let profile = find_profile("polza").unwrap();
+    if let CloudProvider::Remote(remote) = &mut gw.provider {
+        remote.profile = profile;
+    }
+    gw.model = profile.default_model.to_owned();
+    Mock::given(method("POST")).respond_with(|req:&wiremock::Request|{
+        let body:Value=serde_json::from_slice(&req.body).unwrap();
+        let token=&body["response_format"]["json_schema"]["schema"]["properties"]["claims"]["items"]["enum"][0];
+        let content=json!({"claims":[token],"presentation":"Steps"}).to_string();
+        ResponseTemplate::new(200).set_body_json(json!({
+            "model":"google/gemini-3.1-flash-lite",
+            "usage":{"prompt_tokens":301,"completion_tokens":12,"total_tokens":313,"cost_rub":0.0061},
+            "choices":[{"finish_reason":"stop","message":{"role":"assistant","content":content}}]
+        }))
+    }).mount(&server).await;
+    let result = gw.test_connection().await;
+    let wire = server.received_requests().await.unwrap();
+    assert_eq!(wire.len(), 1);
+    let body: Value = serde_json::from_slice(&wire[0].body).unwrap();
+    assert_eq!(body["model"], "google/gemini-3.1-flash-lite");
+    assert_eq!(body["reasoning"]["effort"], "minimal");
+    assert_eq!(body["provider"]["allow_fallbacks"], false);
+    assert_eq!(
+        body["provider"]["only"],
+        json!(["google-vertex/global/flex"])
+    );
+    assert_eq!(body["response_format"]["json_schema"]["strict"], true);
+    assert_eq!(body["max_tokens"], 256);
+    assert_eq!(
+        body["provider"]["max_price"],
+        json!({"prompt":20,"completion":120,"request":0})
+    );
+    assert_eq!(
+        serde_json::to_value(result.unwrap()).unwrap()["cost_rub"],
+        0.0061
+    );
+}
+
 #[test]
 fn claims_are_bound_to_operation_scope_and_focus() {
     let phase = Phase::compose(Focus::Evidence);
@@ -46,9 +114,15 @@ async fn every_cloud_contract_on_loopback() {
             })
             .mount(&server)
             .await;
-        Mock::given(method("GET"))
-            .and(path("/v1/models"))
-            .and(header("Authorization", "Bearer synthetic-test-key"))
+        let catalog = Mock::given(method("GET")).and(path("/v1/models"));
+        let catalog = if profile.id == "polza" {
+            catalog.and(|req: &wiremock::Request| {
+                !req.headers.contains_key("authorization") && req.url.query() == Some("type=chat")
+            })
+        } else {
+            catalog.and(header("Authorization", "Bearer synthetic-test-key"))
+        };
+        catalog
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":[{"id":"test"}]})))
             .mount(&server)
             .await;

@@ -70,6 +70,7 @@ export type SelectProviderInput = {
   custom_admin_approved?: boolean
 }
 export type ConnectionTestResult = {
+  cost_rub?: number | null
   ok: boolean
   provider: string
   model: string

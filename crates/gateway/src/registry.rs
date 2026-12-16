@@ -12,6 +12,7 @@ pub enum AuthMode {
 pub enum ReasoningControl {
     None,
     ReasoningEffortNone,
+    PolzaFlashMinimal,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -236,14 +237,18 @@ pub const REGISTRY: &[ProviderProfile] = &[
         allow_http_loopback: false,
         requires_api_key: true,
         auth_mode: AuthMode::Bearer,
-        supported_models: &["openai/gpt-4o-mini", "openai/gpt-4o"],
-        default_model: "openai/gpt-4o-mini",
+        supported_models: &[
+            "google/gemini-3.1-flash-lite",
+            "openai/gpt-4o-mini",
+            "openai/gpt-4o",
+        ],
+        default_model: "google/gemini-3.1-flash-lite",
         supports_tool_calling: true,
         supports_json_mode: true,
-        supports_json_schema: false,
-        reasoning_control: ReasoningControl::None,
+        supports_json_schema: true,
+        reasoning_control: ReasoningControl::PolzaFlashMinimal,
         supports_usage: true,
-        default_timeout_secs: 25,
+        default_timeout_secs: 60,
         max_timeout_secs: 60,
         retention_policy: RetentionPolicy::Unknown,
         privacy_notes: "Агрегатор РФ + конечный вендор; политика хранения не подтверждена программно.",

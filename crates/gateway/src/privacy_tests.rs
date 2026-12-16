@@ -21,6 +21,27 @@ fn plan() -> String {
 }
 
 #[test]
+fn flash_route_and_cost_limits_are_part_of_the_byte_grammar() {
+    let opts = PayloadOptions {
+        model: "google/gemini-3.1-flash-lite",
+        reasoning_control: ReasoningControl::PolzaFlashMinimal,
+        ..default_opts()
+    };
+    let text = encode(opts, Phase::Plan, &[Revenue]);
+    for (from, to) in [
+        ("256", "960"),
+        ("minimal", "high"),
+        ("global/flex", "global"),
+        ("fallbacks\":false", "fallbacks\":true"),
+        ("120", "999"),
+    ] {
+        assert!(
+            ValidatedPayload::check(text.replace(from, to), opts, Phase::Plan, &[Revenue]).is_err()
+        );
+    }
+}
+
+#[test]
 fn compose_rejects_indirect_identifiers_and_hidden_context() {
     let phase = Phase::compose(Focus::Highlights);
     let opts = default_opts();

@@ -19,6 +19,7 @@ const MODELS_LIMIT: usize = 512 * 1024;
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct CompletionMeta {
+    pub cost_rub: Option<serde_json::Number>,
     pub content: String,
     pub prompt_tokens: Option<u64>,
     pub completion_tokens: Option<u64>,
@@ -41,6 +42,7 @@ impl MockProvider {
             Phase::Compose(..) => json!({"claims":phase.options(ops).into_iter().step_by(2).map(|x|x.0).collect::<Vec<_>>(), "presentation":"SummaryFirst"}).to_string(),
         };
         CompletionMeta {
+            cost_rub: None,
             content,
             prompt_tokens: None,
             completion_tokens: None,
@@ -262,6 +264,9 @@ impl OpenAiCompatible {
     }
 
     fn models_destination(&self) -> String {
+        if self.profile.id == "polza" {
+            return format!("{}/models?type=chat", self.base_url);
+        }
         format!("{}/models", self.base_url)
     }
 
@@ -297,7 +302,9 @@ impl OpenAiCompatible {
                     .body(b.text().to_owned()),
                 None => self.client.get(&destination),
             };
-            if let Some(key) = &self.key {
+            if let Some(key) = &self.key
+                && (body.is_some() || self.profile.id != "polza")
+            {
                 request = request.bearer_auth(key.expose_secret());
             }
             if self.profile.id == "openrouter" {
@@ -317,6 +324,8 @@ impl OpenAiCompatible {
             let provider = self.profile.id;
             let limit = if body.is_some() {
                 RESPONSE_LIMIT
+            } else if self.profile.id == "polza" {
+                4 * 1024 * 1024
             } else {
                 MODELS_LIMIT
             };
@@ -457,6 +466,7 @@ struct CloudResponse {
 }
 #[derive(Deserialize)]
 struct Usage {
+    cost_rub: Option<serde_json::Number>,
     prompt_tokens: Option<u64>,
     completion_tokens: Option<u64>,
     total_tokens: Option<u64>,
@@ -504,6 +514,10 @@ fn read_completion(bytes: &[u8]) -> Result<CompletionMeta> {
         "invalid completion"
     );
     Ok(CompletionMeta {
+        cost_rub: usage
+            .as_ref()
+            .and_then(|u| u.cost_rub.clone())
+            .filter(|n| n.as_f64().is_some_and(|v| v >= 0.0)),
         content: msg.content,
         prompt_tokens: usage.as_ref().and_then(|u| u.prompt_tokens),
         completion_tokens: usage.as_ref().and_then(|u| u.completion_tokens),

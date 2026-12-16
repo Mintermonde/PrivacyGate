@@ -48,6 +48,7 @@ export function Providers({ onConnected }: { onConnected?: () => void }) {
     testConn.reset()
     setCustomApproved(false)
     setProviderId(id)
+    if (id === "polza") setRetries(0)
     setApiKey("")
     const profile = state.data?.registry.find(p => p.id === id)
     if (profile) {
@@ -168,8 +169,8 @@ export function Providers({ onConnected }: { onConnected?: () => void }) {
           className="mt-2 w-full" value={timeoutSecs} onChange={e => setTimeoutSecs(Number(e.target.value))} />
       </div>
       <div className="setting-line">
-        <label htmlFor="retries-input">Повторные попытки<small>От 0 до 2 при ошибке соединения</small></label>
-        <input id="retries-input" type="number" min={0} max={2}
+        <label htmlFor="retries-input">Повторные попытки<small>{providerId === "polza" ? "Для Polza.AI отключены" : "От 0 до 2 при ошибке соединения"}</small></label>
+        <input id="retries-input" type="number" min={0} max={2} disabled={providerId === "polza"}
           className="mt-2 w-full" value={retries} onChange={e => setRetries(Number(e.target.value))} />
       </div>
       <label className="setting-line">
@@ -181,7 +182,7 @@ export function Providers({ onConnected }: { onConnected?: () => void }) {
       {selected && (
         <div className="provider-details">
           <p><strong>Адрес</strong> · {providerId === "custom" ? (baseUrl || "не задан") : selected.base_url}</p>
-          <p><strong>Совместимость</strong> · {compatLabel[selected.compatibility_status]} · JSON Schema: {selected.supports_json_schema ? "да" : "fallback json_object"} · Tool Calling: {selected.supports_tool_calling ? "да" : "нет"}</p>
+          <p><strong>Совместимость</strong> · {compatLabel[selected.compatibility_status]} · JSON Schema: {selected.supports_json_schema && (providerId !== "polza" || model === selected.default_model) ? "да" : "fallback json_object"} · Tool Calling: {selected.supports_tool_calling ? "да" : "нет"}</p>
           <p className="row">
             {selected.retention_policy !== "local_only"
               ? <ShieldAlert size={16} className="text-amber-600" />
@@ -196,7 +197,7 @@ export function Providers({ onConnected }: { onConnected?: () => void }) {
           Подключить нейросеть
         </Button>
         <Button type="button" variant="outline" disabled={!current || model.trim() !== active.model || save.isPending || testConn.isPending} onClick={() => testConn.mutate(active.revision)}>
-          <Play />Проверить подключение (без данных БД)
+          <Play />{providerId === "polza" ? "Проверить подключение (1 платный запрос без данных БД)" : "Проверить подключение (без данных БД)"}
         </Button>
       </div>
 
@@ -210,6 +211,7 @@ export function Providers({ onConnected }: { onConnected?: () => void }) {
           {testConn.data.message} Провайдер: <strong>{testConn.data.provider}</strong> ({testConn.data.model}),
           задержка: <strong>{testConn.data.latency_ms} мс</strong>
           {testConn.data.prompt_tokens != null && `, токены: ${testConn.data.prompt_tokens} вх / ${testConn.data.completion_tokens ?? 0} вых`}.
+          {providerId === "polza" && (testConn.data.cost_rub != null ? ` Стоимость: ${testConn.data.cost_rub} ₽.` : " Стоимость не получена. Сверьте списание в Polza.AI.")}
         </div>
       )}
     </section>

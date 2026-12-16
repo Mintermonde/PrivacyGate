@@ -189,6 +189,7 @@ pub struct GatewayStatus {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ConnectionTestResult {
+    pub cost_rub: Option<serde_json::Number>,
     pub ok: bool,
     pub provider: String,
     pub model: String,
@@ -241,6 +242,10 @@ impl Gateway {
     }
 
     pub async fn from_config(cfg: GatewayConfig) -> Result<Self> {
+        if cfg.provider_id == "polza" {
+            Self::check_endpoint(&cfg)?;
+            ensure!(cfg.retries == 0, "Polza.AI retries must be zero");
+        }
         ensure!(cfg.min_group >= 2, "invalid privacy threshold");
         let profile =
             find_profile(&cfg.provider_id).ok_or_else(|| anyhow!("unknown cloud provider"))?;
@@ -419,6 +424,7 @@ impl Gateway {
             .await?;
         validate_answer(&meta.content, phase, &[Operation::Revenue])?;
         Ok(ConnectionTestResult {
+            cost_rub: meta.cost_rub,
             ok: true,
             provider: self.provider().to_owned(),
             model: self.model.clone(),
@@ -439,10 +445,15 @@ impl Gateway {
     ) -> Result<CompletionMeta> {
         stats.attempts += 1;
         let profile = self.profile();
+        let legacy_polza = profile.id == "polza" && self.model != profile.default_model;
         let opts = PayloadOptions {
             model: &self.model,
-            reasoning_control: profile.reasoning_control,
-            use_json_schema: profile.supports_json_schema,
+            reasoning_control: if legacy_polza {
+                registry::ReasoningControl::None
+            } else {
+                profile.reasoning_control
+            },
+            use_json_schema: profile.supports_json_schema && !legacy_polza,
             temperature_zero: self.temperature_zero && profile.id != "mock",
             goal,
         };
