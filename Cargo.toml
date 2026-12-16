@@ -17,6 +17,7 @@ chrono = "0.4"
 secrecy = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio","sqlite"] }
 tokio = { version = "1", features = ["macros","rt-multi-thread","net","sync","fs"] }
 tower-http = { version = "0.6", features = ["fs","timeout"] }
@@ -26,6 +27,10 @@ rust_decimal = "1"
 regex = "1"
 tracing = "0.1"
 tracing-subscriber = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+windows-dpapi = "0.2"
+zeroize = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

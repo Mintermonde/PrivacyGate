@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { CheckCircle2, Cpu, KeyRound, Play, RefreshCw, ShieldAlert, ShieldCheck } from "lucide-react"
+import { CheckCircle2, Play, RefreshCw, ShieldAlert, ShieldCheck } from "lucide-react"
 import { useApi, type ProviderProfile } from "./api"
-import { Button, Card, Failure, Loading } from "./components/ui"
+import { Button, Failure, Loading } from "./components/ui"
 
 const retentionLabel: Record<ProviderProfile["retention_policy"], string> = {
   local_only: "Локальный профиль",
@@ -17,7 +17,7 @@ const compatLabel: Record<ProviderProfile["compatibility_status"], string> = {
   configured_unverified: "Настроен, не проверен",
 }
 
-export function Providers() {
+export function Providers({ onConnected }: { onConnected?: () => void }) {
   const api = useApi()
   const client = useQueryClient()
   const state = useQuery({ queryKey: ["providers"], queryFn: api.providers })
@@ -69,12 +69,12 @@ export function Providers() {
         temperature_zero: tempZero,
         custom_admin_approved: customApproved,
       }, state.data!.active.revision),
-    onSuccess: () => {
+    onSuccess: async () => {
       fetchModels.reset()
       testConn.reset()
       setApiKey("")
-      client.invalidateQueries({ queryKey: ["providers"] })
-      client.invalidateQueries({ queryKey: ["health"] })
+      await Promise.all(["providers", "health"].map(key => client.invalidateQueries({ queryKey: [key] })))
+      onConnected?.()
     },
   })
 
@@ -90,113 +90,117 @@ export function Providers() {
   const models = current && fetchModels.variables === active.revision && fetchModels.data?.provider === providerId
     && fetchModels.data.base_url === active.base_url ? fetchModels.data.models : selected?.supported_models ?? []
 
-  return <div className="stack">
-    <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-      <Card><span className="text-xs text-muted">Активный провайдер</span><strong>{active.display_name}</strong></Card>
-      <Card><span className="text-xs text-muted">Активная модель</span><strong>{active.model}</strong></Card>
-      <Card><span className="text-xs text-muted">Сетевые вызовы</span><strong>{active.attempts}</strong></Card>
-      <Card><span className="text-xs text-muted">API-ключ</span><strong>{active.has_api_key ? "Задан" : "Не задан"}</strong></Card>
-    </div>
-
-    <Card>
-      <h2><Cpu />Настройка активного провайдера</h2>
-      <div className="grid gap-4 md:grid-cols-2">
-        <div>
-          <label htmlFor="provider-select">Провайдер / агрегатор</label>
-          <select id="provider-select" className="mt-2 w-full" value={providerId}
-            onChange={e => pickProvider(e.target.value)}>
-            {registry.map(p => (
-              <option key={p.id} value={p.id}>
-                [{p.priority}] {p.display_name}
-              </option>
-            ))}
-          </select>
-        </div>
-
-        <div>
-          <label htmlFor="model-input">Идентификатор модели</label>
-          <div className="row mt-2">
-            <input id="model-input" className="w-full" value={model} onChange={e => setModel(e.target.value)}
-              list="model-suggestions" placeholder="Например: qwen3:8b или gpt-4.1-mini" />
-            <datalist id="model-suggestions">
-              {models.map(m => (
-                <option key={m} value={m} />
-              ))}
-            </datalist>
-            {selected?.supports_models_endpoint && (
-              <Button type="button" variant="outline" disabled={!current || save.isPending || fetchModels.isPending}
-                onClick={() => fetchModels.mutate(active.revision)}>
-                <RefreshCw className={fetchModels.isPending ? "motion-safe:animate-spin" : ""} />Список
-              </Button>
-            )}
-          </div>
-        </div>
-
-        {providerId === "custom" && (
-          <div className="md:col-span-2 grid gap-3 rounded-lg border p-3">
-            <div>
-              <label htmlFor="custom-url">HTTPS Base URL (только корпоративный OpenAI-compatible endpoint)</label>
-              <input id="custom-url" className="mt-2 w-full" value={baseUrl}
-                onChange={e => setBaseUrl(e.target.value)} placeholder="https://llm.company.example/v1" />
-            </div>
-            <label className="row text-sm font-normal">
-              <input type="checkbox" checked={customApproved} onChange={e => setCustomApproved(e.target.checked)} />
-              Подтверждаю адрес. Требуется отдельное разрешение администратора на сервере.
-            </label>
-          </div>
-        )}
-
-        {selected?.requires_api_key && (
-          <div>
-            <label htmlFor="api-key-input"><KeyRound size={15} className="inline mr-1" />API-ключ (только запись, в UI не возвращается)</label>
-            <input id="api-key-input" type="password" className="mt-2 w-full" value={apiKey}
-              autoComplete="off" spellCheck={false}
-              onChange={e => setApiKey(e.target.value)} placeholder="Введите ключ провайдера" />
-          </div>
-        )}
-
-        <div className="grid grid-cols-2 gap-3">
-          <div>
-            <label htmlFor="timeout-input">Таймаут (сек)</label>
-            <input id="timeout-input" type="number" min={1} max={selected?.max_timeout_secs ?? 60}
-              className="mt-2 w-full" value={timeoutSecs} onChange={e => setTimeoutSecs(Number(e.target.value))} />
-          </div>
-          <div>
-            <label htmlFor="retries-input">Повторы (0–2)</label>
-            <input id="retries-input" type="number" min={0} max={2}
-              className="mt-2 w-full" value={retries} onChange={e => setRetries(Number(e.target.value))} />
-          </div>
-        </div>
-
-        <label className="row text-sm font-normal md:col-span-2">
-          <input type="checkbox" checked={tempZero} onChange={e => setTempZero(e.target.checked)} />
-          Детерминированная генерация (temperature = 0)
-        </label>
+  return <div className="providers">
+    {state.data?.restore_failed && <p role="alert" className="system-message">Не удалось восстановить часть подключений. Проверьте доступность провайдеров и учётную запись Windows. Сохранённые профили остались на диске.</p>}
+    <section>
+      <h2>Подключение</h2>
+      <div className="setting-line">
+        <span>Активная модель<small>{active.display_name} · Сетевых вызовов за сеанс — {active.attempts ?? 0}</small></span>
+        <strong>{active.model}</strong>
+      </div>
+      <div className="setting-line">
+        <span>API-ключ<small>{state.data.persistent
+          ? "Профили и ключи защищены учётной записью Windows"
+          : "Подключения доступны до остановки сервера"}</small></span>
+        <span>{active.has_api_key ? "Задан" : "Не задан"}</span>
+      </div>
+    </section>
+    <section>
+      <h2>Параметры модели</h2>
+      <div className="setting-line">
+        <label htmlFor="provider-select">Провайдер / агрегатор</label>
+        <select id="provider-select" className="mt-2 w-full" value={providerId}
+          onChange={e => pickProvider(e.target.value)}>
+          {registry.map(p => (
+            <option key={p.id} value={p.id}>
+              {p.display_name}
+            </option>
+          ))}
+        </select>
       </div>
 
+      <div className="setting-line">
+        <label htmlFor="model-input">Идентификатор модели</label>
+        <div className="row model-field">
+          <input id="model-input" className="w-full" value={model} onChange={e => setModel(e.target.value)}
+            list="model-suggestions" placeholder="Например: qwen3:8b или gpt-4.1-mini" />
+          <datalist id="model-suggestions">
+            {models.map(m => (
+              <option key={m} value={m} />
+            ))}
+          </datalist>
+          {selected?.supports_models_endpoint && (
+            <Button type="button" variant="outline" disabled={!current || save.isPending || fetchModels.isPending}
+              onClick={() => fetchModels.mutate(active.revision)}>
+              <RefreshCw className={fetchModels.isPending ? "motion-safe:animate-spin" : ""} />Список
+            </Button>
+          )}
+        </div>
+      </div>
+
+      {providerId === "custom" && (
+        <div className="grid gap-3 py-3">
+          <div>
+            <label htmlFor="custom-url">HTTPS Base URL (только корпоративный OpenAI-compatible endpoint)</label>
+            <input id="custom-url" className="mt-2 w-full" value={baseUrl}
+              onChange={e => setBaseUrl(e.target.value)} placeholder="https://llm.company.example/v1" />
+          </div>
+          <label className="row text-sm font-normal">
+            <input type="checkbox" checked={customApproved} onChange={e => setCustomApproved(e.target.checked)} />
+            Подтверждаю адрес. Требуется отдельное разрешение администратора на сервере.
+          </label>
+        </div>
+      )}
+
+      {selected?.requires_api_key && (
+        <div className="setting-line">
+          <label htmlFor="api-key-input">API-ключ<small>После сохранения ключ не отображается</small></label>
+          <input id="api-key-input" type="password" className="mt-2 w-full" value={apiKey}
+            autoComplete="off" spellCheck={false}
+            onChange={e => setApiKey(e.target.value)} placeholder={current && active.has_api_key && active.model === model && state.data?.persistent
+              ? "Оставьте пустым, чтобы использовать сохранённый ключ" : "Введите ключ провайдера"} />
+        </div>
+      )}
+
+      <div className="setting-line">
+        <label htmlFor="timeout-input">Время ожидания, с</label>
+        <input id="timeout-input" type="number" min={1} max={selected?.max_timeout_secs ?? 60}
+          className="mt-2 w-full" value={timeoutSecs} onChange={e => setTimeoutSecs(Number(e.target.value))} />
+      </div>
+      <div className="setting-line">
+        <label htmlFor="retries-input">Повторные попытки<small>От 0 до 2 при ошибке соединения</small></label>
+        <input id="retries-input" type="number" min={0} max={2}
+          className="mt-2 w-full" value={retries} onChange={e => setRetries(Number(e.target.value))} />
+      </div>
+      <label className="setting-line">
+        <span>Детерминированная генерация<small>Использовать температуру 0</small></span>
+        <input className="switch" type="checkbox" checked={tempZero} onChange={e => setTempZero(e.target.checked)} />
+      </label>
+    </section>
+    <section>
       {selected && (
-        <div className="rounded-lg bg-slate-50 p-3 text-sm grid gap-1">
-          <p><strong>Base URL:</strong> {providerId === "custom" ? (baseUrl || "не задан") : selected.base_url}</p>
-          <p><strong>Совместимость:</strong> {compatLabel[selected.compatibility_status]} · JSON Schema: {selected.supports_json_schema ? "да" : "fallback json_object"} · Tool Calling: {selected.supports_tool_calling ? "да" : "нет"}</p>
+        <div className="provider-details">
+          <p><strong>Адрес</strong> · {providerId === "custom" ? (baseUrl || "не задан") : selected.base_url}</p>
+          <p><strong>Совместимость</strong> · {compatLabel[selected.compatibility_status]} · JSON Schema: {selected.supports_json_schema ? "да" : "fallback json_object"} · Tool Calling: {selected.supports_tool_calling ? "да" : "нет"}</p>
           <p className="row">
             {selected.retention_policy !== "local_only"
               ? <ShieldAlert size={16} className="text-amber-600" />
               : <ShieldCheck size={16} className="text-primary" />}
-            <span><strong>Хранение данных:</strong> {retentionLabel[selected.retention_policy]} — {selected.privacy_notes}</span>
+            <span><strong>Хранение данных</strong> · {retentionLabel[selected.retention_policy]} — {selected.privacy_notes}</span>
           </p>
         </div>
       )}
 
-      <div className="row flex-wrap">
+      <div className="row flex-wrap justify-end">
         <Button type="button" disabled={save.isPending} onClick={() => save.mutate()}>
-          Применить без пересборки
+          Подключить нейросеть
         </Button>
         <Button type="button" variant="outline" disabled={!current || model.trim() !== active.model || save.isPending || testConn.isPending} onClick={() => testConn.mutate(active.revision)}>
           <Play />Проверить подключение (без данных БД)
         </Button>
       </div>
 
-      {!current && <p className="text-sm">Примените настройки, чтобы загрузить список моделей и проверить подключение.</p>}
+      {!current && <p className="text-sm">После подключения можно загрузить список моделей и проверить соединение.</p>}
       {save.isError && <Failure error={save.error} />}
       {save.isSuccess && <p className="row text-sm text-emerald-700"><CheckCircle2 size={16} />Провайдер и модель обновлены.</p>}
       {fetchModels.isError && <Failure error={fetchModels.error} />}
@@ -208,6 +212,6 @@ export function Providers() {
           {testConn.data.prompt_tokens != null && `, токены: ${testConn.data.prompt_tokens} вх / ${testConn.data.completion_tokens ?? 0} вых`}.
         </div>
       )}
-    </Card>
+    </section>
   </div>
 }

@@ -1,0 +1,8 @@
+.daylight {
+  position: absolute;
+  inset: 0;
+  opacity: .7;
+  pointer-events: none;
+  background: radial-gradient(ellipse at 70% 20%, #e1e2fa, #fafcff 70%);
+}
+.daylight canvas { display: block; width: 100%; height: 100%; }

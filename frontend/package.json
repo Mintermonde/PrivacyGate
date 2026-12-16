@@ -12,9 +12,11 @@
   },
   "dependencies": {
     "@fontsource-variable/manrope": "^5.2.0",
+    "@paper-design/shaders": "0.0.84",
     "@tanstack/react-query": "^5.90.0",
     "class-variance-authority": "^0.7.1",
     "lucide-react": "^1.0.0",
+    "motion": "^15.0.3",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
     "recharts": "^3.6.0"

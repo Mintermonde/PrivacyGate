@@ -1,143 +1,283 @@
-import { lazy, Suspense, useRef, useState } from "react"
-import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import { Fragment, lazy, Suspense, useLayoutEffect, useRef, useState } from "react"
+import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query"
 import {
-  ArrowUpRight, Boxes, ChartNoAxesCombined, Database, History, ListChecks, LockKeyhole,
-  MessageSquareText, ScanLine, Send, ShieldCheck, Wallet,
+  ArrowUp, Boxes, ChartNoAxesCombined, Database, Paperclip,
+  ScanLine, ShieldCheck, Wallet, UsersRound,
 } from "lucide-react"
-import { useApi, useHistory, type Result } from "./api"
-import { Button, Card, Failure, GridTable, Loading, Status } from "./components/ui"
+import { useApi, type Chat, type Health, type Result } from "./api"
+import { Button, GridTable, Loading, Status } from "./components/ui"
+import { AnimatePresence, motion, useReducedMotion } from "motion/react"
+import { ModelMenu } from "./ModelMenu"
+import { SystemMessage, type Notice } from "./SystemMessage"
+import { Backdrop } from "./Backdrop"
+import { Greeting } from "./Greeting"
+import { AnswerTools } from "./AnswerTools"
+import ThoughtLine from "./bits/ThoughtLine"
+import type { Preferences } from "./Appearance"
 
 const Chart = lazy(() => import("./Chart"))
 const examples = [
   [ChartNoAxesCombined, "Продажи", "Какая выручка за прошлый месяц?"],
   [Wallet, "Задолженность", "Кто из клиентов должен больше всего?"],
-  [Boxes, "Склад", "Покажи остатки товаров на сегодня"],
+  [Boxes, "Остатки", "Покажи остатки товаров на сегодня"],
+  [UsersRound, "Клиенты", "Покажи топ клиентов по выручке за прошлый месяц"],
 ] as const
 
 type Links = { inspect: (id: string) => void; source: (name: string) => void }
+type Props = Links & {
+  chat: Chat
+  prefs: Preferences
+  health: Health
+  question: string
+  notices: Notice[]
+  report: (text: string) => void
+  dismiss: (id: string) => void
+  policy?: string
+  edit: (text: string) => void
+  databases: () => void
+  settings: () => void
+}
 
-export function Workspace(links: Links) {
+export function Workspace({ chat, notices, report, dismiss, prefs, health, question, edit, policy, settings, databases, ...links }: Props) {
+  const reduce = useReducedMotion()
+  const still = reduce || !prefs.motion
   const api = useApi()
   const client = useQueryClient()
-  const history = useHistory()
-  const policy = useQuery({ queryKey: ["policy"], queryFn: api.policy })
-  const [selected, select] = useState("")
-  const [question, edit] = useState("")
   const input = useRef<HTMLTextAreaElement>(null)
-  const pending = useIsMutating({ mutationKey: ["ask"] }) > 0
+  const file = useRef<HTMLInputElement>(null)
+  const stream = useRef<HTMLDivElement>(null)
+  const legacy = !health.sources
+  const key = ["messages", chat.id]
+  const history = useQuery({ queryKey: key, queryFn: () => api.messages(chat), enabled: legacy || !!chat.id })
+  const results = history.data ?? []
+  const pending = useMutationState<string>({
+    filters: { mutationKey: ["ask", chat.id], status: "pending" },
+    select: mutation => mutation.state.variables as string,
+  })[0]
   const ask = useMutation({
-    mutationKey: ["ask"],
-    mutationFn: api.ask,
+    mutationKey: ["ask", chat.id],
+    mutationFn: async (text: string) => {
+      const start = performance.now()
+      const answer = await api.ask(text, chat)
+      return { ...answer,
+        elapsed: answer.elapsed ?? (performance.now() - start) / 1000,
+        completed_at: answer.completed_at ?? new Date().toISOString(),
+      }
+    },
     onSuccess: async result => {
-      await client.cancelQueries({ queryKey: ["history"] })
-      client.setQueryData<Result[]>(["history"], (old = []) =>
-        [result, ...old.filter(item => item.request_id !== result.request_id)])
+      await client.cancelQueries({ queryKey: key })
+      client.setQueryData<Result[]>(key, (old = []) =>
+        [{ ...result, database_id: legacy ? undefined : chat.source ?? undefined }, ...old.filter(item => item.request_id !== result.request_id)])
+      client.invalidateQueries({ queryKey: ["history"] })
+      client.invalidateQueries({ queryKey: ["chats"] })
       client.invalidateQueries({ queryKey: ["audit"] })
-      select(result.request_id)
       edit("")
     },
+    onError: error => {
+      report(error.message)
+      client.invalidateQueries({ queryKey: ["chats"] })
+    },
   })
-  const current = history.data?.find(item => item.request_id === selected) ?? history.data?.[0]
+  const empty = !results.length && !pending && !history.isLoading && !history.isError && !notices.length
+  const wasPending = useRef(false)
+  useLayoutEffect(() => {
+    if (wasPending.current && !pending && document.activeElement === document.body) input.current?.focus()
+    wasPending.current = !!pending
+  }, [pending])
+  useLayoutEffect(() => {
+    const node = stream.current
+    if (node) node.scrollTop = node.scrollHeight
+  }, [results[0]?.request_id, pending, notices.at(-1)?.id, history.error])
+  useLayoutEffect(() => {
+    if (!input.current) return
+    input.current.style.height = "auto"
+    input.current.style.height = input.current.scrollHeight + "px"
+  }, [question, pending, prefs.font, prefs.size, prefs.spacing])
   function fill(text: string) {
+    if (pending) return
+    if (ask.isError) ask.reset()
     edit(text)
     input.current?.focus()
   }
-  return <div className="split">
-    <div className="stack">
-      <Card>
-        <form className="grid gap-4" onSubmit={e => {
+  async function attach(attachment: File) {
+    try {
+      if (attachment.size > 16384) throw new Error()
+      const text = new TextDecoder("utf-8", { fatal: true }).decode(await attachment.arrayBuffer())
+      const next = [input.current?.value, text].filter(Boolean).join("\n")
+      if (!input.current) return
+      if (!text.trim() || text.includes("\0") || next.length > 4096) throw new Error()
+      fill(next)
+    } catch {
+      report("Выберите непустой текстовый файл UTF-8. Весь вопрос должен поместиться в 4096 символов.")
+    }
+  }
+  const database = chat.source && health.sources?.[chat.source]
+  const light = prefs.theme === "light"
+  const messages = (after?: string) => notices.filter(n => n.after === after)
+    .map(n => <SystemMessage text={n.text} key={n.id} dismiss={() => dismiss(n.id)} />)
+  const turns: (Result | undefined)[] = [...results].reverse()
+  if (pending) turns.push(undefined)
+  return <>
+    <AnimatePresence>
+      {empty && prefs.galaxy && <motion.div key="sky" className="sky" aria-hidden
+        initial={{ opacity: 0 }} animate={{ opacity: prefs.brightness / 100 }} exit={{ opacity: 0, transition: { duration: still ? 0 : .55 } }}
+        transition={{ duration: still ? 0 : 1.25, ease: "easeOut" }}>
+        <Backdrop prefs={prefs} still={still} />
+      </motion.div>}
+    </AnimatePresence>
+    <div className="workspace">
+      <AnimatePresence>
+        {empty && <motion.div key="intro" className="intro" initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }} exit={{ opacity: 0, filter: still ? "none" : "blur(5px)" }}
+          transition={{ duration: still ? 0 : .55, ease: "easeOut" }}>
+          <div className="greeting">
+            <Greeting key={chat.source} connected={!!database} light={light} still={still} />
+            {legacy && <p className="mt-2 text-muted">Запросов пока нет</p>}
+            <div className="examples">
+              {examples.map(([Icon, title, text]) => <button key={title} title={text} onClick={() => fill(text)}>
+                <Icon size={16} />{title}
+              </button>)}
+            </div>
+          </div>
+        </motion.div>}
+      </AnimatePresence>
+      <div className="stream" ref={stream}>
+        <div className="measure">
+          {messages()}
+          {turns.map((result, index) => <Fragment key={index}><article>
+            <div className="bubble reading">{result?.question ?? pending}</div>
+            <ThoughtLine working={!result} label="Анализирую данные" doneLabel={duration(result?.elapsed)}
+              glyph={result ? "none" : "sparkle"}
+              steps={result ? [
+                ...result.trace.operations.map(name => "Операция · " + name),
+                ...result.local_sources.map(name => "Источник · " + name),
+                result.privacy_summary,
+              ].filter(Boolean) : ["Запрос отправлен", "Ожидаю результат анализа"]}
+              fontSize={14} color="var(--color-muted)" glyphColor="var(--color-primary)"
+              showTimer={!result} elapsed={result?.elapsed}
+              shimmer={!still} breathDepth={still ? 0 : .45} settleDuration={still ? 0 : 350} />
+            {result && <Answer key={result.request_id} report={report} result={result} {...links} fill={fill}
+              origin={result.database_id && result.database_id !== chat.source
+                ? health.sources?.[result.database_id] ?? "Предыдущая база" : undefined} />}
+          </article>{result && messages(result.request_id)}</Fragment>)}
+          {history.isError && <SystemMessage text={history.error.message} retry={history.refetch} />}
+        </div>
+      </div>
+      <div className="dock measure">
+        {history.isFetching && !results.length && <Loading />}
+        <form className="composer" onSubmit={e => {
           e.preventDefault()
-          if (question.trim() && !pending) ask.mutate(question.trim())
+          if (!question.trim() || pending) return
+          if (!legacy && (!database || !chat.id)) { databases(); return }
+          ask.mutate(question.trim())
         }}>
-          <label className="row text-lg" htmlFor="question"><MessageSquareText className="text-primary" size={21} />Новый запрос</label>
-          <textarea id="question" ref={input} rows={4} value={question} spellCheck={false} autoComplete="off"
-            disabled={pending} onChange={e => edit(e.target.value)}
-            placeholder="Что вы хотите узнать о продажах, клиентах или запасах?"
-            onKeyDown={e => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) e.currentTarget.form?.requestSubmit() }} />
-          <div className="row justify-end">
-            <span className="hidden text-xs text-muted sm:block">Ctrl + Enter</span>
-            <Button disabled={!question.trim() || pending} className="w-full sm:w-auto"><Send />Отправить</Button>
+          <textarea aria-label="Новый запрос" ref={input} rows={1} value={pending ? "" : question} spellCheck={false}
+            maxLength={4096} autoComplete="off" disabled={!!pending} onChange={e => fill(e.target.value)}
+            placeholder="Задайте вопрос о данных…"
+            onKeyDown={e => {
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && !e.repeat) {
+                e.preventDefault()
+                e.currentTarget.form?.requestSubmit()
+              }
+            }} />
+          <div className="controls">
+            <input type="file" ref={file} hidden accept=".txt,.md,.csv,.json" onChange={e => {
+              const item = e.target.files?.[0]
+              if (item) void attach(item)
+              e.target.value = ""
+            }} />
+            <button type="button" className="icon" title="Вставить текст из файла" aria-label="Прикрепить текстовый файл"
+              disabled={!!pending} onClick={() => file.current?.click()}><Paperclip /></button>
+            {!legacy && <button type="button" className="db" data-linked={!!database} onClick={databases}
+              title={database || "Подключить базу данных"} aria-label={database ? "База данных " + database : "Подключить базу данных"}>
+              <Database size={18} /><span className="truncate">{database || "База данных"}</span>
+            </button>}
+            {question.length > 3600 && <small>{4096 - question.length}</small>}
+            <ModelMenu report={report} health={health} connect={settings} />
+            <button className="send" disabled={!question.trim() || !!pending} title="Отправить · Enter" aria-label="Отправить"><ArrowUp size={21} /></button>
           </div>
         </form>
-        {ask.isError && <Failure error={ask.error} />}
-        {pending && <Loading>Обрабатываем запрос…</Loading>}
-      </Card>
-      {current && !pending && <Answer result={current} {...links} fill={fill} />}
-      <section>
-        <h2 className="mb-3">Примеры запросов</h2>
-        <div className="grid gap-3 md:grid-cols-3">
-          {examples.map(([Icon, title, text]) => <button key={title} className="example" onClick={() => fill(text)} disabled={pending}>
-            <span className="row justify-between"><span className="tile size-9"><Icon size={19} /></span><ArrowUpRight size={17} className="text-muted" /></span>
-            <strong>{title}</strong><span className="text-[13px] text-muted">{text}</span>
-          </button>)}
-        </div>
-      </section>
-    </div>
-    <aside className="stack">
-      <Card>
-        <h2><History />История запросов</h2>
-        {history.isPending && <Loading />}
-        {history.isError && <Failure error={history.error} retry={history.refetch} />}
-        {history.data?.length === 0 && <div className="grid justify-items-center gap-2 py-7 text-center">
-          <ListChecks className="mb-2 text-muted" size={32} strokeWidth={1.5} />
-          <strong>Запросов пока нет</strong><p className="text-sm text-muted">Здесь появятся вопросы и ответы.</p>
+        {legacy && <div className="text-center text-xs text-muted">
+          {policy}
+          {results.map(r => <button className="block" key={r.request_id} onClick={() => fill(r.question)}>{r.question}</button>)}
         </div>}
-        <div className="max-h-[55vh] divide-y overflow-auto">
-          {history.data?.map(item => <button className="history" key={item.request_id}
-            aria-pressed={current === item} disabled={pending} onClick={() => {
-              select(item.request_id)
-              document.getElementById("answer")?.scrollIntoView({ block: "start" })
-            }}>
-            <span className="line-clamp-2">{item.question}</span><Status value={item.status} />
-          </button>)}
-        </div>
-      </Card>
-      <Card>
-        <h2><LockKeyhole />Политика защиты</h2>
-        {policy.isPending && <Loading />}
-        {policy.isError && <Failure error={policy.error} retry={policy.refetch} />}
-        {policy.data && <>
-          <p className="text-muted">{policy.data.description}</p>
-          <p className="text-xs font-semibold">Версия: {policy.data.version} · Мин. группа: {policy.data.min_group}</p>
-        </>}
-      </Card>
-    </aside>
-  </div>
+      </div>
+    </div>
+  </>
 }
 
-function Answer({ result, inspect, source, fill }: Links & { result: Result; fill: (text: string) => void }) {
+function duration(seconds?: number) {
+  if (seconds == null) return "Действия агента"
+  if (seconds < 1) return "Работа заняла меньше секунды"
+  const total = Math.round(seconds)
+  const minutes = Math.floor(total / 60)
+  return "Работа заняла " + [minutes && minutes + " мин", total % 60 && total % 60 + " с"].filter(Boolean).join(" ")
+}
+
+// Only render text and a small set of formatting marks. Never fetch model-provided URLs.
+function formattedLine(line: string) {
+  return line.split(/(\*\*[^*\n]+\*\*)/g).map((part, i) =>
+    i % 2 ? <strong key={i}>{part.slice(2, -2)}</strong> : part)
+}
+
+function AnswerText({ text }: { text: string }) {
+  const blocks = []
+  const lines = text.split(/\r?\n/)
+  const kind = (line: string) => /^\s*[-*•]\s+/.test(line) ? "ul" : /^\s*\d+[.)]\s+/.test(line) ? "ol" : "p"
+  for (let i = 0; i < lines.length;) {
+    if (!lines[i].trim()) { i++; continue }
+    const start = i
+    const Tag = kind(lines[i])
+    while (i < lines.length && lines[i].trim() && kind(lines[i]) === Tag) i++
+    const group = lines.slice(start, i)
+    blocks.push(Tag === "p"
+      ? <p key={start}>{formattedLine(group.join("\n"))}</p>
+      : <Tag key={start} start={Tag === "ol" ? parseInt(group[0], 10) : undefined}>
+          {group.map((line, j) => <li key={j}>{formattedLine(line.replace(/^\s*(?:[-*•]|\d+[.)])\s+/, ""))}</li>)}
+        </Tag>)
+  }
+  return <div aria-live="polite" className="answer-text reading">{blocks}</div>
+}
+
+function Answer({ report, result, inspect, source, fill, origin }: Links & { report: (text: string) => void; origin?: string; result: Result; fill: (text: string) => void }) {
+  const [details, setDetails] = useState(!result.database_id)
   const { columns, rows } = result.structured_data
   const chart = columns.length === 2 && rows.length > 1 && rows.length <= 20 &&
     rows.every(row => /^-?\d+([.,]\d+)?$/.test(row[1]) && Number.isFinite(Number(row[1].replace(",", "."))))
-  return <Card id="answer" aria-live="polite">
-    <div className="row flex-wrap justify-between"><h2>Ответ</h2><Status value={result.status} /></div>
-    <p className="whitespace-pre-wrap font-bold">{result.question}</p>
-    <p className="whitespace-pre-wrap text-base">{result.answer}</p>
-    {result.warnings.map((w, index) => <p className="rounded-lg bg-amber-50 p-3 text-amber-950" key={index}>{w}</p>)}
-    {(result.clarification_required || result.status === "clarify") &&
-      <Button variant="outline" onClick={() => fill(result.question)}>Уточнить вопрос</Button>}
-    {columns.length > 0 && <GridTable columns={columns} rows={rows} label="Результаты" />}
-    {chart && <Suspense fallback={<Loading />}><Chart title={columns[1]} rows={rows} /></Suspense>}
-    {result.local_sources.length > 0 && <div className="row flex-wrap">
-      <span className="text-muted">Источники:</span>
-      {result.local_sources.map((name, i) => <Button key={i} size="compact" variant="link" onClick={() => source(name)}><Database />{name}</Button>)}
-    </div>}
-    <div className="row flex-wrap justify-between border-t pt-3">
-      <div className="grid gap-1 min-w-36 flex-1 text-[13px] text-muted">
-        <p className="row"><ShieldCheck size={18} />{result.privacy_summary}</p>
-        {result.llm && (
-          <p className="text-xs">
-            <strong>{result.llm.source === "local" ? (result.llm.attempts ? "Локальное уточнение" : "Локальный ответ · LLM не требовалась")
-              : result.llm.fallback ? "Локальный fallback · ответ LLM не принят"
-              : result.llm.source === "model" ? "Ответ LLM · утверждения проверены"
-              : result.llm.source === "mock" ? "Симулятор · без LLM" : "Источник не зафиксирован"}</strong>
-            {result.llm.attempts > 0 && ` · ${result.llm.provider} (${result.llm.model}) · задержка ${result.llm.latency_ms} мс · проверено ${result.llm.validated}/${result.llm.attempts} · ошибок ${result.llm.failures}`}
-            {result.llm.total_tokens > 0 && ` · токены: ${result.llm.prompt_tokens} вх / ${result.llm.completion_tokens} вых`}
-            {` · сетевых запросов: ${result.llm.network_calls}`}
-          </p>
-        )}
-      </div>
-      <Button variant="outline" onClick={() => inspect(result.request_id)}><ScanLine />Открыть инспектор</Button>
+  if (result.status === "blocked" || result.status === "unsupported") {
+    return <SystemMessage text={[result.answer, ...result.warnings].filter(Boolean).join("\n") || "Запрос не выполнен."} />
+  }
+  return <div className="response">
+      {(origin || result.status !== "ok") && <div className="row">
+        {origin && <span className="row text-xs text-muted"><Database size={14} />{origin}</span>}
+        {result.status !== "ok" && <Status value={result.status} />}
+      </div>}
+      <AnswerText text={result.answer} />
+      {result.warnings.map((w, index) => <SystemMessage key={index} text={w} />)}
+      {(result.clarification_required || result.status === "clarify") &&
+        <Button variant="outline" onClick={() => fill(result.question)}>Уточнить вопрос</Button>}
+      {columns.length > 0 && <GridTable columns={columns} rows={rows} label="Результаты" />}
+      {chart && <Suspense fallback={<Loading />}><Chart title={columns[1]} rows={rows} /></Suspense>}
+      {result.local_sources.length > 0 && <div className="row flex-wrap">
+        <span className="text-muted">Источники:</span>
+        {result.local_sources.map((name, i) => <Button key={i} disabled={!!origin} size="compact" variant="link" onClick={() => source(name)}><Database />{name}</Button>)}
+      </div>}
+      {details && <div className="answer-details text-[13px] text-muted">
+          <p className="row"><ShieldCheck size={18} />{result.privacy_summary}</p>
+          {result.llm && (
+            <p className="text-xs">
+              <strong>{result.llm.source === "local" ? (result.llm.attempts ? "Локальное уточнение" : "Локальный ответ · LLM не требовалась")
+                : result.llm.fallback ? "Локальный fallback · ответ LLM не принят"
+                : result.llm.source === "model" ? "Ответ LLM · утверждения проверены"
+                : result.llm.source === "mock" ? "Симулятор · без LLM" : "Источник не зафиксирован"}</strong>
+              {result.llm.attempts > 0 && ` · ${result.llm.provider} (${result.llm.model}) · задержка ${result.llm.latency_ms} мс · проверено ${result.llm.validated}/${result.llm.attempts} · ошибок ${result.llm.failures}`}
+              {result.llm.total_tokens > 0 && ` · токены: ${result.llm.prompt_tokens} вх / ${result.llm.completion_tokens} вых`}
+              {` · сетевых запросов: ${result.llm.network_calls}`}
+            </p>
+          )}
+        <Button variant="link" onClick={() => inspect(result.request_id)}><ScanLine />Открыть инспектор</Button>
+      </div>}
+      <AnswerTools result={result} inspect={inspect} fill={fill} report={report}
+        details={details} toggle={() => setDetails(!details)} />
     </div>
-  </Card>
 }

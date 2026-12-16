@@ -208,15 +208,22 @@ fn bind(out: &mut LocalAnswer, mut facts: Vec<LocalFact>, plan: &ValidatedRespon
     Ok(())
 }
 
-pub async fn ask(app: &App, gw: &gateway::Gateway, question: String) -> Result<LocalAnswer> {
+pub async fn ask(
+    app: &App,
+    db: &sqlx::SqlitePool,
+    gw: &gateway::Gateway,
+    question: String,
+) -> Result<LocalAnswer> {
     let id = Uuid::new_v4();
     let scoped_ref = RequestScopedRef::from_nonce(id.as_u128());
     let mut q = engine::parse(question, app.today);
     let blocked = engine::prohibited(&q.text);
     if !blocked && !q.ops.is_empty() && q.clarify.is_none() {
-        engine::resolve(&app.db, &mut q).await?;
+        engine::resolve(db, &mut q).await?;
     }
     let mut out = LocalAnswer {
+        completed_at: None,
+        elapsed: None,
         request_id: id.to_string(),
         trace_id: id.to_string(),
         question: q.raw.expose_local().clone(),
@@ -306,7 +313,7 @@ pub async fn ask(app: &App, gw: &gateway::Gateway, question: String) -> Result<L
     out.trace.plan = plan.0.iter().map(|op| format!("{op:?}")).collect();
     let mut facts = Vec::new();
     for &op in &plan.0 {
-        facts.push(engine::execute(&app.db, &q, &intent, op).await?);
+        facts.push(engine::execute(db, &q, &intent, op).await?);
         out.trace.operations.push(format!("{op:?}"));
     }
     let disclosure = {
@@ -469,6 +476,8 @@ mod tests {
         )
         .unwrap();
         let mut out = LocalAnswer {
+            completed_at: None,
+            elapsed: None,
             request_id: "r".into(),
             question: "q".into(),
             status: Status::Ok,

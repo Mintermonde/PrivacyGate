@@ -1,21 +1,21 @@
-import { useState } from "react"
+import { useEffect, useState } from "react"
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Database, ListChecks, Play, Table2 } from "lucide-react"
-import { useApi, type Report } from "./api"
+import { useApi, type Chat, type Report } from "./api"
 import { Button, Card, date, Facts, Failure, GridTable, Loading, Status } from "./components/ui"
 
-export function Sources({ selected }: { selected: string }) {
+export function Sources({ selected, chat, onError }: { selected: string; chat: Chat; onError: (message: string) => void }) {
   const api = useApi()
-  const schema = useQuery({ queryKey: ["schema"], queryFn: api.schema })
-  const stats = useQuery({ queryKey: ["stats"], queryFn: api.stats })
+  const schema = useQuery({ queryKey: ["schema", chat.id, chat.source], queryFn: () => api.schema(chat) })
+  const stats = useQuery({ queryKey: ["stats", chat.id, chat.source], queryFn: () => api.stats(chat) })
   const [filter, setFilter] = useState("")
+  const error = stats.error ?? schema.error
+  useEffect(() => { if (error) onError(error.message) }, [error, onError])
   const data = stats.data ?? schema.data
   const rows = data?.tables.filter(row => row.name.toLowerCase().includes(filter.trim().toLowerCase()))
     .map(row => [selected === row.name ? <mark>{row.name}</mark> : row.name, row.count.toLocaleString("ru-RU")])
   return <div className="stack">
     {(schema.isPending || stats.isPending) && <Loading />}
-    {schema.isError && <Failure error={schema.error} retry={schema.refetch} />}
-    {stats.isError && <Failure error={stats.error} retry={stats.refetch} />}
     {data && <>
       <Card>
         <h2><Database />{data.source}</h2>
@@ -49,7 +49,7 @@ function Metrics({ report }: { report: Report }) {
   return <>
     {report.provider && <p>{report.provider} · {report.model} · принято этапов: {report.validated} · ошибок LLM: {report.failures} · fallback: {report.fallbacks}</p>}
     <dl className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-      {measurements.map(([title, metric]) => <div key={title} className="rounded-xl border bg-white p-5 shadow-xs">
+      {measurements.map(([title, metric]) => <div key={title} className="rounded-xl border bg-panel p-5 shadow-xs">
         <dt>{title}</dt><dd className="text-xl font-extrabold">{metric}</dd>
       </div>)}
     </dl>

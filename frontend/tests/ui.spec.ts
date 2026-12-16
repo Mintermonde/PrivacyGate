@@ -59,6 +59,12 @@ test("вход, ответ, источники, инспектор, журнал
   await page.goto("/")
   await fits(page)
   expect(calls).toHaveLength(0)
+  await page.getByText("Где взять токен?").click()
+  await expect(page.getByText("PrivacyGate.cmd", { exact: true })).toBeVisible()
+  await page.getByText("Где взять токен?").click()
+  await button(page, "Включить светлую тему").click()
+  await expect(page.locator(".login")).toHaveAttribute("data-theme", "light")
+  await button(page, "Включить чёрную тему").click()
   const token = page.getByLabel("Токен доступа")
   await token.fill("synthetic")
   await button(page, "Показать токен").click()
@@ -141,4 +147,30 @@ test("одноразовый фрагмент, отчёт, перезагруз�
   await expect(page.getByText("test-4")).toBeVisible()
   await page.reload()
   await expect(page.getByLabel("Токен доступа")).toHaveValue("")
+})
+
+test("переход темы меняет цвета по кадрам без снимка страницы", async ({ page }) => {
+  await mock(page)
+  await page.addInitScript(() => Object.defineProperty(document, "startViewTransition", { value: undefined }))
+  await page.goto("/")
+  const login = page.locator(".login")
+  await expect(login).toBeVisible()
+  for (const theme of ["light", "black"]) {
+    const colors = await login.evaluate(async element => {
+      const samples = new Set([getComputedStyle(element).backgroundColor])
+      element.querySelector<HTMLButtonElement>(".access-theme")!.click()
+      const start = performance.now()
+      while (performance.now() - start < 600) {
+        await new Promise(requestAnimationFrame)
+        samples.add(getComputedStyle(element).backgroundColor)
+      }
+      return samples.size
+    })
+    expect(colors).toBeGreaterThan(2)
+    await expect(login).toHaveAttribute("data-theme", theme)
+  }
+  await page.emulateMedia({ reducedMotion: "reduce" })
+  await button(page, "Включить светлую тему").click()
+  await expect(login).toHaveCSS("background-color", "rgb(247, 248, 251)")
+  await expect(page.locator("[data-theme-change]")).toHaveCount(0)
 })

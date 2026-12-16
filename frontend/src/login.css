@@ -1,0 +1,131 @@
+.login {
+  --text: #f4f4f5;
+  --secondary: #a6a6ac;
+  --edge: #39393c;
+  --error: #ffa199;
+  --surface: #151517;
+  --color-primary: var(--text);
+  --color-muted: var(--secondary);
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  place-items: center;
+  min-height: 100dvh;
+  padding: 82px 22px;
+  color: var(--text);
+  background: var(--base);
+}
+.login[data-theme=light] {
+  --text: #1d1e2b;
+  --secondary: #545768;
+  --edge: #cacbd6;
+  --surface: #fff;
+  --error: #a22434;
+  color-scheme: light;
+}
+.access-sky {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: -1;
+}
+.access-sky::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  color: var(--base);
+  background: radial-gradient(ellipse 430px 410px, currentColor 8%, color-mix(in srgb,currentColor 84%,transparent) 44%, transparent);
+}
+.login section { width: min(100%, 364px); text-align: center; }
+.login .gate { display: block; width: 58px; margin: 0 auto 23px; stroke-width: 5.3; }
+.login[data-theme=light] .gate { color: #585397; }
+.login h1 { font-size: clamp(26px, 5vw, 32px); font-weight: 650; letter-spacing: -.05em; }
+.login form { margin-top: 36px; text-align: left; }
+.login label { display: block; margin: 0 0 8px 3px; font-size: 13px; font-weight: 610; }
+.access-input {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-height: 50px;
+  padding: 3px 4px 3px 16px;
+  border-radius: 15px;
+  color: var(--secondary);
+  background: var(--surface);
+  border: 1px solid var(--edge);
+  transition: border-color .2s, box-shadow .2s;
+}
+.access-input:focus-within { border-color: var(--secondary); box-shadow: 0 0 0 3px color-mix(in srgb,var(--text) 9%,transparent); }
+.access-input:has([aria-invalid=true]) { border-color: var(--error); }
+.access-input input {
+  flex: 1;
+  background: transparent;
+  min-height: 40px;
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  color: var(--text);
+  font-size: 15px;
+  box-shadow: none;
+}
+.access-input input::placeholder { color: var(--secondary); }
+.login button { display: inline-grid; place-items: center; }
+.access-input button,.access-theme { width: 40px; height: 40px; border-radius: 11px; }
+.access-theme {
+  position: absolute;
+  top: 24px;
+  right: 24px;
+  border-radius: 50%;
+  border: 1px solid var(--edge);
+  background: color-mix(in srgb,var(--surface) 75%,transparent);
+}
+.access-theme svg,.access-input button svg { width: 18px; height: 18px; }
+.access-theme svg { transition: transform .36s ease; }
+.access-theme:hover svg { transform: rotate(30deg); }
+.access-input button:hover,.access-theme:hover { background: color-mix(in srgb,var(--surface),var(--text) 9%); color: var(--text); }
+.access-submit {
+  width: 100%;
+  margin-top: 16px;
+  height: 48px;
+  border-radius: 15px;
+  font-size: 15px;
+  font-weight: 680;
+  background: var(--text);
+  color: var(--base);
+}
+.access-submit:hover { background: color-mix(in srgb,var(--text) 90%,var(--base)); transform: translateY(-1px); }
+#access-note,.login .row,.login summary {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  color: var(--secondary);
+}
+#access-note { font-size: 12.5px; margin: 16px 0 0; }
+.login details { margin-top: 27px; }
+.login summary { width: fit-content; margin: auto; font-size: 13px; list-style: none; }
+.login summary::-webkit-details-marker { display:none; }
+.login summary:hover,.login details[open] summary { color: var(--text); }
+.login summary svg { transition: transform .2s; }
+.login details[open] svg { transform: rotate(180deg); }
+.login details p { margin-top: 9px; color: var(--secondary); font-size: 13px; text-wrap: pretty; }
+.login details :is(strong,code) { color: var(--text); font-weight: 600; }
+.access-error { color: var(--error); font-size: 14px; margin-top: 10px; }
+.access-back { margin-top: 18px; font-size: 14px; }
+@media (prefers-reduced-motion:no-preference) {
+  .login[data-motion=true] .gate path { stroke-dasharray: 1; animation: draw-gate .82s cubic-bezier(.19,.7,.25,1) backwards; }
+  .gate path:nth-child(2) { animation-delay: 65ms !important; }
+  .gate path:nth-child(3) { animation-delay: 130ms !important; }
+  .login[data-motion=true] section,.login[data-motion=true] .access-sky { animation: access-in .45s ease-out; }
+}
+@keyframes draw-gate { from { stroke-dashoffset: 1; } }
+@keyframes access-in { from { opacity: 0; } }
+.login[data-motion=false] * { transition: none; }
+@media (max-width:560px) {
+  .access-theme { top: 16px; right: 16px; }
+  .access-input input { font-size: 16px; }
+}
+@media (max-height:560px) {
+  .login { padding-block: 36px; }
+  .login .gate { width: 40px; margin-bottom: 12px; }
+  .login form,.login details { margin-top: 16px; }
+}

@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest"
 import { cleanup, fireEvent, render, screen } from "@testing-library/react"
+import { greetingOptions } from "../src/Greeting"
 import { App } from "../src/App"
 import { health, policy, result } from "./fixtures"
 
@@ -67,4 +68,17 @@ it("не обращается за моделями к другому актив
   fireEvent.click(nav)
   fireEvent.change(await screen.findByLabelText("Провайдер / агрегатор"), { target: { value: "ollama" } })
   expect((screen.getByRole("button", { name: "Список" }) as HTMLButtonElement).disabled).toBe(true)
+})
+
+it("подбирает фразы по местному времени, дню недели и подключению", () => {
+  const monday = new Date(2026, 11, 7, 8)
+  const morning = greetingOptions(monday, false)
+  expect(morning).toContain("Доброе утро! С чего начнём?")
+  expect(morning).toContain("С чего начнём неделю?")
+  expect(morning).toContain("С какой базы начнём?")
+  const night = greetingOptions(new Date(2026, 11, 31, 23), true)
+  expect(night).toContain("Подведём итоги месяца?")
+  expect(night).toContain("С чего начнём этой ночью?")
+  expect(night).not.toContain("С какой базы начнём?")
+  expect(night).not.toContain("Доброе утро! С чего начнём?")
 })

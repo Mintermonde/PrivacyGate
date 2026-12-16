@@ -73,7 +73,7 @@ pub struct Table {
 #[derive(Serialize, ToSchema)]
 pub struct Schema {
     connected: bool,
-    source: &'static str,
+    source: String,
     reference_date: String,
     as_of: String,
     schema_valid: bool,
@@ -117,7 +117,10 @@ pub async fn open(file: &Path, reference_date: chrono::NaiveDate) -> Result<(Sql
         db,
         Schema {
             connected: true,
-            source: "company.sqlite · SQLite (read-only)",
+            source: format!(
+                "{} · SQLite (только чтение)",
+                file.file_name().unwrap_or_default().to_string_lossy()
+            ),
             reference_date: reference_date.to_string(),
             as_of,
             schema_valid: true,
@@ -127,15 +130,42 @@ pub async fn open(file: &Path, reference_date: chrono::NaiveDate) -> Result<(Sql
 }
 
 pub async fn history_db() -> Result<SqlitePool> {
-    // Keep an operator's history only for the lifetime of the process.
+    open_history(Path::new(".private/chats.sqlite3")).await
+}
+
+pub async fn open_history(file: &Path) -> Result<SqlitePool> {
     let db = SqlitePoolOptions::new()
         .max_connections(1)
-        .idle_timeout(None)
-        .max_lifetime(None)
-        .connect("sqlite::memory:")
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(file)
+                .create_if_missing(true)
+                .pragma("secure_delete", "ON")
+                .pragma("trusted_schema", "OFF"),
+        )
         .await?;
-    sqlx::query("CREATE TABLE history(id TEXT PRIMARY KEY, result TEXT NOT NULL)")
-        .execute(&db)
+    let mut tx = db.begin().await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS chats(
+        id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', pinned INTEGER DEFAULT 0,
+        archived INTEGER NOT NULL DEFAULT 0, source TEXT,
+        created TEXT DEFAULT CURRENT_TIMESTAMP, updated INTEGER DEFAULT 0)",
+    )
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS history(
+        id TEXT PRIMARY KEY, result TEXT NOT NULL, chat TEXT NOT NULL, source TEXT NOT NULL)",
+    )
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("CREATE INDEX IF NOT EXISTS chat_history ON history(chat)")
+        .execute(&mut *tx)
         .await?;
+    sqlx::query("INSERT INTO chats(id) SELECT ? WHERE NOT EXISTS (SELECT 1 FROM chats)")
+        .bind(uuid::Uuid::new_v4().to_string())
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     Ok(db)
 }

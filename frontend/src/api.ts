@@ -2,7 +2,10 @@ import { createContext, useContext } from "react"
 import { useQuery } from "@tanstack/react-query"
 
 // Контракт v1: docs/API_CONTRACT.md
-export type Health = { provider: string; model?: string; attempts?: number; connected: boolean; reference_date: string }
+export type Credential = string | { tab: string }
+export type Chat = { archived?: boolean; id: string; title: string; source: string | null; pinned: boolean; created: string }
+export type Change = { archived: boolean } | { source: string | null } | { pinned: boolean } | { title: string }
+export type Health = { sources?: Record<string, string>; provider: string; model?: string; attempts?: number; connected: boolean; reference_date: string }
 export type LlmMetrics = {
   provider: string
   model: string
@@ -55,7 +58,7 @@ export type GatewayStatus = {
   compatibility_status: string
   attempts: number
 }
-export type ProvidersState = { active: GatewayStatus; registry: ProviderProfile[] }
+export type ProvidersState = { persistent?: boolean; restore_failed?: boolean; connected?: GatewayStatus[]; active: GatewayStatus; registry: ProviderProfile[] }
 export type SelectProviderInput = {
   provider_id: string
   base_url?: string
@@ -77,6 +80,9 @@ export type ConnectionTestResult = {
 }
 export type Policy = { version: string; description: string; min_group: number }
 export type Result = {
+  database_id?: string
+  elapsed?: number
+  completed_at?: string
   request_id: string
   question: string
   status: "ok" | "clarify" | "unsupported" | "blocked" | "partial"
@@ -137,7 +143,12 @@ export type Report = {
   cases: { id: string; status: string }[]
 }
 
-export function createApi(token: string, expired: () => void) {
+function scope(chat?: Chat): Record<string, string> {
+  if (!chat?.id) return {}
+  return { "X-Chat-Id": chat.id, ...(chat.source && { "X-Database-Id": chat.source }) }
+}
+
+export function createApi(token: Credential, expired: () => void) {
   const session = new AbortController()
   async function request(path: string, init?: RequestInit) {
     let response: Response
@@ -145,7 +156,7 @@ export function createApi(token: string, expired: () => void) {
       response = await fetch(`/api/${path}`, {
         ...init, signal: session.signal, mode: "same-origin", redirect: "error", cache: "no-store",
         headers: {
-          Authorization: `Bearer ${token}`,
+          ...(typeof token === "string" ? { Authorization: "Bearer " + token } : { "X-PrivacyGate-Tab": token.tab }),
           ...(init?.body && { "Content-Type": "application/json" }),
           ...init?.headers,
         },
@@ -156,11 +167,18 @@ export function createApi(token: string, expired: () => void) {
     if (response.status === 401 || response.status === 403) {
       if (!session.signal.aborted) {
         session.abort()
+        if (typeof token !== "string") sessionStorage.removeItem("pg-tab")
         expired()
       }
       throw new Error("Доступ запрещён. Проверьте токен.")
     }
     if (!response.ok) {
+      if (response.status === 422 && path.startsWith("chats/")) {
+        throw new Error("Не удалось открыть базу. Проверьте права на чтение и совместимость схемы SQLite с PrivacyGate.")
+      }
+      if (response.status === 409 && path === "chat/query") {
+        throw new Error("Проверьте выбранную базу и дождитесь завершения тестирования. Затем повторите запрос.")
+      }
       const error = await response.json().catch(() => null)
       const message = error?.message ?? error?.error
       throw new Error(typeof message === "string" ? message : `Не удалось выполнить запрос (HTTP ${response.status}).`)
@@ -172,10 +190,28 @@ export function createApi(token: string, expired: () => void) {
     return response.json().catch(() => { throw new Error("Сервер вернул некорректный ответ.") })
   }
   return {
-    close: () => session.abort(),
+    close: () => {
+      session.abort()
+      if (typeof token !== "string") {
+        sessionStorage.removeItem("pg-tab")
+        void fetch("/desktop/close", { method: "POST", mode: "same-origin", redirect: "error",
+          headers: { "X-PrivacyGate-Tab": token.tab }, keepalive: true }).catch(() => undefined)
+      }
+    },
+    remove: (id: string) => request("chats/" + encodeURIComponent(id), { method: "DELETE" }),
+    activate: (revision: string, active: string) => json<GatewayStatus>("providers/activate", {
+      method: "POST", headers: { "X-Provider-Revision": active }, body: JSON.stringify({ revision }),
+    }),
     health: () => json<Health>("health"),
     history: () => json<Result[]>("chat/history"),
-    ask: (question: string) => json<Result>("chat/query", { method: "POST", body: JSON.stringify({ question }) }),
+    chats: () => json<Chat[]>("chats"),
+    create: () => json<Chat>("chats", { method: "POST" }),
+    update: (id: string, change: Change) =>
+      json<Chat>("chats/" + encodeURIComponent(id), { method: "PATCH", body: JSON.stringify(change) }),
+    messages: (chat: Chat) => json<Result[]>("chat/history", { headers: scope(chat) }),
+    ask: (question: string, chat: Chat) => json<Result>("chat/query", {
+      method: "POST", headers: scope(chat), body: JSON.stringify({ question }),
+    }),
     trace: (id: string) => json<Result>(`queries/${encodeURIComponent(id)}/trace`),
     audit: () => json<Audit[]>("audit"),
     exportLog: async () => {
@@ -190,8 +226,8 @@ export function createApi(token: string, expired: () => void) {
       setTimeout(() => URL.revokeObjectURL(url), 1000)
     },
     policy: () => json<Policy>("privacy/policy"),
-    schema: () => json<Source>("data/schema"),
-    stats: () => json<Source>("data/statistics"),
+    schema: (chat: Chat) => json<Source>("data/schema", { headers: scope(chat) }),
+    stats: (chat: Chat) => json<Source>("data/statistics", { headers: scope(chat) }),
     report: () => json<Report | null>("benchmark/results"),
     run: () => json<Report>("benchmark/run", { method: "POST" }),
     providers: () => json<ProvidersState>("providers"),

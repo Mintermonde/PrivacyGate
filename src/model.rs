@@ -70,6 +70,10 @@ pub struct LlmMetrics {
 // Only this projection crosses the authenticated local HTTP boundary.
 #[derive(Serialize, Deserialize, ToSchema)]
 pub struct LocalAnswer {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed: Option<f64>,
     pub request_id: String,
     pub question: String,
     pub status: Status,

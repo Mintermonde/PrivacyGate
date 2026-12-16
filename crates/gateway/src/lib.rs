@@ -313,6 +313,10 @@ impl Gateway {
         self.provider.profile()
     }
 
+    pub fn renew_revision(&mut self) {
+        self.revision = Uuid::new_v4();
+    }
+
     pub fn status(&self) -> GatewayStatus {
         let p = self.profile();
         GatewayStatus {
@@ -348,7 +352,7 @@ impl Gateway {
         Ok(models)
     }
 
-    pub async fn reconfigure(&self, cfg: GatewayConfig) -> Result<Self> {
+    fn check_endpoint(cfg: &GatewayConfig) -> Result<()> {
         let profile =
             find_profile(&cfg.provider_id).ok_or_else(|| anyhow!("unknown cloud provider"))?;
         let url = cfg
@@ -367,6 +371,26 @@ impl Gateway {
         } else if !profile.allow_http_loopback {
             ensure!(url == profile.base_url, "unexpected endpoint");
         }
+        Ok(())
+    }
+
+    /// The local encrypted profile already passed the catalog check at selection.
+    /// Always recheck endpoint permissions and rebuild the validated HTTP client.
+    pub async fn restore(cfg: GatewayConfig) -> Result<Self> {
+        Self::check_endpoint(&cfg)?;
+        Self::from_config(cfg).await
+    }
+
+    pub async fn reconfigure(&self, cfg: GatewayConfig) -> Result<Self> {
+        Self::check_endpoint(&cfg)?;
+        let profile =
+            find_profile(&cfg.provider_id).ok_or_else(|| anyhow!("unknown cloud provider"))?;
+        let url = cfg
+            .base_url
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(profile.base_url)
+            .trim_end_matches('/');
         if let Some(model) = cfg.model.as_ref().filter(|s| !s.is_empty()) {
             let current = self.provider() == profile.id && self.provider.base_url() == url;
             ensure!(

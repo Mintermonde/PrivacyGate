@@ -8,8 +8,8 @@ const buttonVariants = cva(
   {
     variants: {
       variant: {
-        default: "bg-primary text-white hover:bg-[#005d4d]",
-        outline: "border bg-white shadow-xs hover:bg-accent hover:text-primary",
+        default: "bg-primary text-graphite hover:bg-white",
+        outline: "border bg-panel shadow-xs hover:bg-accent hover:text-primary",
         ghost: "hover:bg-accent hover:text-primary",
         link: "text-primary underline-offset-4 hover:underline",
       },
@@ -25,7 +25,7 @@ export function Button({ className, variant, size, ...props }:
 }
 
 export function Card({ className = "", ...props }: ComponentProps<"div">) {
-  return <div data-slot="card" className={`flex min-w-0 flex-col gap-4 rounded-2xl border bg-white p-5 shadow-xs sm:p-6 ${className}`} {...props} />
+  return <div data-slot="card" className={`flex min-w-0 flex-col gap-4 rounded-2xl border bg-panel p-5 shadow-xs sm:p-6 ${className}`} {...props} />
 }
 
 export function Loading({ children = "Загрузка…" }: { children?: ReactNode }) {
@@ -33,7 +33,7 @@ export function Loading({ children = "Загрузка…" }: { children?: React
 }
 
 export function Failure({ error, retry }: { error: Error; retry?: () => void }) {
-  return <div role="alert" className="row flex-wrap rounded-lg bg-red-50 px-3 py-2 text-red-900">
+  return <div role="alert" className="row flex-wrap rounded-lg bg-red-400/10 px-3 py-2 text-red-200">
     <CircleAlert size={18} /><span className="min-w-32 flex-1">{error.message}</span>
     {retry && <Button variant="outline" onClick={retry}><RefreshCw />Повторить</Button>}
   </div>

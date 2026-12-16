@@ -1,8 +1,11 @@
 #![forbid(unsafe_code)]
 mod benchmark;
+mod chats;
 mod data;
+mod desktop;
 mod model;
 mod pipeline;
+mod profiles;
 
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -30,11 +33,13 @@ use uuid::Uuid;
 
 struct App {
     gateway: RwLock<Gateway>,
-    db: SqlitePool,
+    saved: tokio::sync::Mutex<Vec<Gateway>>,
+    store: profiles::Store,
+    restore_failed: bool,
+    databases: chats::Catalog,
     history: SqlitePool,
     today: NaiveDate,
     dataset: PathBuf,
-    schema: data::Schema,
     report: RwLock<Option<benchmark::Report>>,
     scopes: tokio::sync::Mutex<Vec<engine::ScopeFingerprint>>,
 }
@@ -45,9 +50,25 @@ const INTERNAL: StatusCode = StatusCode::INTERNAL_SERVER_ERROR;
 #[derive(OpenApi)]
 #[openapi(
     paths(
-        health, schema, statistics, query, history, trace, audit, export, run, results, policy
+        health,
+        schema,
+        statistics,
+        query,
+        history,
+        trace,
+        audit,
+        export,
+        run,
+        results,
+        policy,
+        chats::list,
+        chats::create,
+        chats::update,
+        chats::remove
     ),
     components(schemas(
+        chats::Chat,
+        chats::Change,
         Question,
         LocalAnswer,
         Grid,
@@ -66,6 +87,7 @@ struct ApiDoc;
 
 #[derive(Serialize, ToSchema)]
 struct Health {
+    sources: std::collections::BTreeMap<String, String>,
     provider: String,
     model: String,
     attempts: u64,
@@ -80,19 +102,29 @@ async fn health(State(app): State<Shared>) -> Json<Health> {
         provider: gw.provider().into(),
         model: gw.model().into(),
         attempts: gw.attempts(),
-        connected: sqlx::query("SELECT 1").execute(&app.db).await.is_ok(),
+        sources: app
+            .databases
+            .values()
+            .map(|db| (db.id.clone(), db.name.clone()))
+            .collect(),
+        connected: match app.databases.get("default") {
+            Some(db) => db.available().await,
+            None => false,
+        },
         reference_date: app.today.to_string(),
     })
 }
 
 #[utoipa::path(get,path="/api/data/schema",responses((status=200,body=data::Schema)))]
-async fn schema(State(app): State<Shared>) -> Response {
-    Json(&app.schema).into_response()
+async fn schema(State(app): State<Shared>, headers: HeaderMap) -> Result<Response, StatusCode> {
+    let (_, source) = chats::binding(&app.history, &headers).await?;
+    let db = chats::connection(&app, &source).await?;
+    Ok(Json(&db.schema).into_response())
 }
 
 #[utoipa::path(get,path="/api/data/statistics",responses((status=200,body=data::Schema)))]
-async fn statistics(app: State<Shared>) -> Response {
-    schema(app).await
+async fn statistics(app: State<Shared>, headers: HeaderMap) -> Result<Response, StatusCode> {
+    schema(app, headers).await
 }
 
 #[derive(Serialize, ToSchema)]
@@ -115,6 +147,9 @@ async fn policy(State(app): State<Shared>) -> Json<Policy> {
 #[derive(Serialize)]
 struct ProvidersState {
     active: GatewayStatus,
+    connected: Vec<GatewayStatus>,
+    restore_failed: bool,
+    persistent: bool,
     registry: &'static [ProviderProfile],
 }
 
@@ -135,6 +170,9 @@ async fn providers_get(State(app): State<Shared>) -> Json<ProvidersState> {
     let gw = app.gateway.read().await;
     Json(ProvidersState {
         active: gw.status(),
+        restore_failed: app.restore_failed,
+        persistent: cfg!(windows),
+        connected: app.saved.lock().await.iter().map(Gateway::status).collect(),
         registry: REGISTRY,
     })
 }
@@ -154,7 +192,7 @@ async fn providers_select(
     let min_group = active.min_group();
     let default_timeout =
         gateway::registry::find_profile(&input.provider_id).map_or(20, |p| p.default_timeout_secs);
-    let cfg = GatewayConfig {
+    let mut cfg = GatewayConfig {
         provider_id: input.provider_id,
         base_url: input.base_url,
         model: input.model,
@@ -168,15 +206,59 @@ async fn providers_select(
         temperature_zero: input.temperature_zero.unwrap_or(true),
         custom_admin_approved: input.custom_admin_approved == Some(true),
     };
-    let next = active.reconfigure(cfg).await.map_err(|e| {
+    let storage_error = |_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(
+                serde_json::json!({"error":"Не удалось сохранить профиль. Проверьте доступ к файлу .private/providers.dpapi и учётную запись Windows."}),
+            ),
+        )
+    };
+    app.store.reuse_key(&mut cfg).map_err(storage_error)?;
+    let next = active.reconfigure(cfg.clone()).await.map_err(|e| {
         (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
         )
     })?;
-    let status = next.status();
-    *active = next;
-    Ok(Json(status))
+    app.store.select(&next, Some(&cfg)).map_err(storage_error)?;
+    let mut saved = app.saved.lock().await;
+    saved.retain(|g| !same_model(g, &next));
+    if same_model(&active, &next) {
+        *active = next;
+    } else {
+        saved.push(std::mem::replace(&mut *active, next));
+    }
+    Ok(Json(active.status()))
+}
+
+fn same_model(a: &Gateway, b: &Gateway) -> bool {
+    a.provider() == b.provider()
+        && a.model() == b.model()
+        && a.status().base_url == b.status().base_url
+}
+
+#[derive(serde::Deserialize)]
+struct Activate {
+    revision: String,
+}
+
+async fn activate(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    Json(input): Json<Activate>,
+) -> Api<GatewayStatus> {
+    let mut active = app.gateway.try_write().map_err(|_| StatusCode::CONFLICT)?;
+    check_revision(&active, &headers)?;
+    let mut saved = app.saved.lock().await;
+    let other = saved
+        .iter_mut()
+        .find(|g| g.status().revision == input.revision)
+        .ok_or(StatusCode::CONFLICT)?;
+    app.store.select(other, None).map_err(|_| INTERNAL)?;
+    std::mem::swap(&mut *active, other);
+    active.renew_revision();
+    Ok(Json(active.status()))
 }
 
 fn check_revision(gw: &Gateway, headers: &HeaderMap) -> Result<(), StatusCode> {
@@ -242,6 +324,7 @@ async fn query(
     headers: HeaderMap,
     Json(input): Json<Question>,
 ) -> Api<LocalAnswer> {
+    let started = std::time::Instant::now();
     let question = input.question.trim();
     if question.is_empty() || question.chars().count() > 4096 || question.contains('\0') {
         return Err(StatusCode::BAD_REQUEST);
@@ -249,25 +332,61 @@ async fn query(
     let _guard = app.report.try_read().map_err(|_| StatusCode::CONFLICT)?;
     let gw = app.gateway.read().await;
     check_revision(&gw, &headers)?;
-    let out = pipeline::ask(&app, &gw, question.into())
+    let (chat, source) = chats::binding(&app.history, &headers).await?;
+    let db = chats::connection(&app, &source).await?;
+    let mut out = pipeline::ask(&app, &db.pool, &gw, question.into())
         .await
         .map_err(|_| INTERNAL)?;
+    out.completed_at = Some(chrono::Utc::now().to_rfc3339());
+    out.elapsed = Some(started.elapsed().as_secs_f64());
     let json = serde_json::to_string(&out).map_err(|_| INTERNAL)?;
     let mut tx = app.history.begin().await.map_err(|_| INTERNAL)?;
-    sqlx::query("INSERT INTO history VALUES(?,?)")
+    // A request may have finished after the operator deleted the chat.
+    if chat != "legacy"
+        && sqlx::query_scalar::<_, i64>("SELECT 1 FROM chats WHERE id=?")
+            .bind(&chat)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|_| INTERNAL)?
+            .is_none()
+    {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    sqlx::query("INSERT INTO history VALUES(?,?,?,?)")
         .bind(&out.request_id)
         .bind(json)
+        .bind(&chat)
+        .bind(&source)
         .execute(&mut *tx)
         .await
         .map_err(|_| INTERNAL)?;
-    sqlx::query("DELETE FROM history WHERE rowid NOT IN (SELECT rowid FROM history ORDER BY rowid DESC LIMIT 25)").execute(&mut *tx).await.map_err(|_|INTERNAL)?;
+    sqlx::query(
+        "UPDATE chats SET updated=last_insert_rowid(),
+                 title=CASE WHEN title='' THEN ? ELSE title END WHERE id=?",
+    )
+    .bind(question.chars().take(80).collect::<String>())
+    .bind(&chat)
+    .execute(&mut *tx)
+    .await
+    .map_err(|_| INTERNAL)?;
+    if chat == "legacy" {
+        sqlx::query(
+            "DELETE FROM history WHERE chat='legacy' AND rowid NOT IN
+                     (SELECT rowid FROM history WHERE chat='legacy' ORDER BY rowid DESC LIMIT 25)",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| INTERNAL)?;
+    }
     tx.commit().await.map_err(|_| INTERNAL)?;
     Ok(Json(out))
 }
 
 #[utoipa::path(get,path="/api/chat/history",responses((status=200,body=[LocalAnswer])))]
-async fn history(State(app): State<Shared>) -> Api<Vec<LocalAnswer>> {
-    let rows: Vec<String> = sqlx::query_scalar("SELECT result FROM history ORDER BY rowid DESC")
+async fn history(State(app): State<Shared>, headers: HeaderMap) -> Api<Vec<serde_json::Value>> {
+    let chat = chats::chat_id(&headers)?;
+    let rows: Vec<String> = sqlx::query_scalar("SELECT json_set(result,'$.database_id',source) FROM history WHERE (? IS NULL OR chat=?) ORDER BY rowid DESC LIMIT CASE WHEN ? IS NULL THEN 25 ELSE -1 END")
+        .bind(chat).bind(chat).bind(chat)
         .fetch_all(&app.history)
         .await
         .map_err(|_| INTERNAL)?;
@@ -374,17 +493,23 @@ async fn local_only(req: Request, next: Next) -> Response {
     response
 }
 
-fn routes(app: Shared, token: SecretString) -> Router {
+fn routes(app: Shared, token: SecretString, desktop: Arc<desktop::Session>) -> Router {
     let api = Router::new()
         .route("/health", get(health))
         .route("/data/schema", get(schema))
         .route("/data/statistics", get(statistics))
+        .route("/chats", get(chats::list).post(chats::create))
+        .route(
+            "/chats/{id}",
+            axum::routing::patch(chats::update).delete(chats::remove),
+        )
         .route("/chat/query", post(query))
         .route("/chat/history", get(history))
         .route("/queries/{id}/trace", get(trace))
         .route("/privacy/policy", get(policy))
         .route("/providers", get(providers_get))
         .route("/providers/select", post(providers_select))
+        .route("/providers/activate", post(activate))
         .route("/providers/test", post(providers_test))
         .route("/providers/models", get(providers_models))
         .route("/audit", get(audit))
@@ -397,6 +522,18 @@ fn routes(app: Shared, token: SecretString) -> Router {
         .with_state(app);
     Router::new()
         .nest("/api", api)
+        .route(
+            "/desktop/open",
+            post(desktop::open).with_state(desktop.clone()),
+        )
+        .route(
+            "/desktop/close",
+            post(desktop::close).with_state(desktop.clone()),
+        )
+        .layer(middleware::from_fn_with_state(
+            desktop,
+            desktop::authenticate,
+        ))
         .fallback_service(ServeDir::new("frontend/dist"))
         .layer(middleware::from_fn(local_only))
 }
@@ -416,15 +553,26 @@ async fn main() -> Result<()> {
         .unwrap_or_else(|_| "2026-12-01".into())
         .parse()
         .context("Invalid REFERENCE_DATE")?;
-    let (db, schema) = data::open(&dataset, today).await?;
+    let databases = chats::catalog(&dataset)?;
     let gateway = Gateway::from_env()
         .await
         .map_err(|_| anyhow::anyhow!("Check provider configuration"))?;
+    let store = profiles::Store(".private/providers.dpapi".into());
+    let (gateway, saved, restore_failed) = if env::var_os("CLOUD_PROVIDER").is_some()
+        && env::var("PRIVACYGATE_DESKTOP").as_deref() != Ok("1")
+    {
+        // Explicit command-line and isolated acceptance profiles take precedence.
+        (gateway, Vec::new(), false)
+    } else {
+        store.restore(gateway).await
+    };
     let provider_label = gateway.provider().to_owned();
     let app = Arc::new(App {
         gateway: RwLock::new(gateway),
-        db,
-        schema,
+        saved: tokio::sync::Mutex::new(saved),
+        store,
+        restore_failed,
+        databases,
         today,
         dataset,
         history: data::history_db().await?,
@@ -448,7 +596,11 @@ async fn main() -> Result<()> {
         "Set a strong local token (24+ printable ASCII characters without spaces)"
     );
     tracing::info!("PrivacyGate http://127.0.0.1:8787 · {}", provider_label);
-    axum::serve(listener, routes(app, token.into())).await?;
+    let desktop = desktop::Session::new(&token);
+    if env::var("PRIVACYGATE_DESKTOP").as_deref() == Ok("1") {
+        desktop.launch();
+    }
+    axum::serve(listener, routes(app, token.into(), Arc::new(desktop))).await?;
     Ok(())
 }
 
