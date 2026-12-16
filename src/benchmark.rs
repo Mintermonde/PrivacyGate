@@ -255,13 +255,14 @@ fn markers(v: &Value, list: &mut Vec<String>) {
 
 pub async fn run(app: &App, gw: &gateway::Gateway) -> Result<Report> {
     let start = Instant::now();
-    let db = &app
+    let default = app
         .databases
+        .read()
+        .await
         .get("default")
-        .ok_or_else(|| anyhow::anyhow!("No benchmark dataset"))?
-        .connect(app.today)
-        .await?
-        .pool;
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("No benchmark dataset"))?;
+    let db = &default.connect(app.today).await?.pool;
     let before = gw.attempts();
     let path = app.dataset.with_file_name("examples.json");
     let examples: Vec<Example> = serde_json::from_slice(&tokio::fs::read(path).await?)?;

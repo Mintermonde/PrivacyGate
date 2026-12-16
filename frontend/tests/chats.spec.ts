@@ -98,3 +98,58 @@ test("история, закрепление и выбор базы изолир
   expect(calls).toEqual(["one"])
   expect(await page.evaluate(() => [localStorage.length, sessionStorage.length])).toEqual([0, 0])
 })
+
+test("менеджер источников данных: проверка, переименование, удаление без автопереключения", async ({ page }) => {
+  const sources = [
+    { id: "a", name: "alpha.sqlite", kind: "sqlite", read_only: true, available: true, schema_valid: true, managed: true },
+    { id: "b", name: "beta.sqlite", kind: "sqlite", read_only: true, available: false, schema_valid: null, managed: true },
+  ]
+  const chats = [{ id: "one", title: "Основной", pinned: false, source: "a", created: "2031-02-01 10:00:00" }]
+  await page.route("**/api/**", async route => {
+    const req = route.request()
+    const path = new URL(req.url()).pathname
+    expect(req.headers().authorization).toBe("Bearer synthetic")
+    if (path === "/api/health") {
+      const active = Object.fromEntries(sources.filter(s => s.available).map(s => [s.id, s.name]))
+      return route.fulfill({ json: { ...health, revision: "active-revision", sources: active } })
+    }
+    if (path === "/api/privacy/policy") return route.fulfill({ json: policy })
+    if (path === "/api/chats") return route.fulfill({ json: chats })
+    if (path === "/api/chat/history") return route.fulfill({ json: [] })
+    if (path === "/api/sources") return route.fulfill({ json: sources })
+    if (path === "/api/sources/a/check") {
+      return route.fulfill({ json: { ok: true, available: true, schema_valid: true, message: "Подключение в режиме чтения и схема проверены." } })
+    }
+    if (path === "/api/sources/a" && req.method() === "PATCH") {
+      sources[0].name = req.postDataJSON().name
+      return route.fulfill({ json: sources[0] })
+    }
+    if (path === "/api/sources/a" && req.method() === "DELETE") {
+      sources.shift()
+      return route.fulfill({ status: 204 })
+    }
+    throw new Error("Неизвестный маршрут: " + path)
+  })
+  await page.goto("/#token=synthetic")
+  await expect(page.getByRole("button", { name: "База данных alpha.sqlite" })).toBeVisible()
+  const menu = page.getByRole("button", { name: "Открыть меню", exact: true })
+  if (await menu.isVisible()) await menu.click()
+  await page.getByRole("button", { name: "Настройки" }).click()
+  await page.getByRole("button", { name: "Источники данных" }).click()
+  await expect(page.getByText("alpha.sqlite", { exact: true })).toBeVisible()
+  await expect(page.getByText("Недоступен")).toBeVisible()
+  await page.getByRole("button", { name: "Добавить источник" }).click()
+  await expect(page.locator("#source-kind option[value='postgres']")).toContainText("В разработке")
+  await page.getByRole("button", { name: "Отмена" }).click()
+  await page.getByRole("button", { name: "Проверить" }).first().click()
+  await expect(page.getByText("Подключение в режиме чтения и схема проверены.")).toBeVisible()
+  await page.getByRole("button", { name: "Переименовать" }).first().click()
+  await page.getByLabel("Название источника").fill("Рабочая база")
+  await page.getByRole("button", { name: "Сохранить" }).click()
+  await expect(page.getByText("Рабочая база", { exact: true })).toBeVisible()
+  await page.getByRole("button", { name: "Удалить" }).first().click()
+  await expect(page.getByText("Рабочая база", { exact: true })).toHaveCount(0)
+  // Return to chat and verify chat kept its binding without auto-switching to another DB.
+  await page.getByRole("button", { name: "Вернуться в чат" }).click()
+  await expect(page.getByRole("button", { name: "Подключить базу данных" })).toBeVisible()
+})

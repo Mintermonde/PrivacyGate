@@ -25,4 +25,7 @@
    - Обновлены `crates/gateway/src/privacy.rs` (`reasoning_effort: "none"`, `json_schema`/`json_object`, безопасные структурные флаги `ctx:`), `src/pipeline.rs` (`LlmMetrics`, участие LLM в `Plan` и `Compose` без скрытого fallback на `MockProvider`) и `src/main.rs` (`/api/providers*` без пересборки).
    - Добавлен UI-раздел «LLM-провайдеры» (`frontend/src/Providers.tsx`) и отображение модели, задержки, токенов и сетевых вызовов.
    - Проверены: Rust `40/40`, `fmt`/`clippy` PASS, `frontend` build/Vitest/Playwright PASS, `Argus` `73/73` на `MockProvider` и `73/73` на локальной `Ollama (qwen3:8b)` с аудитом `.private/audit.jsonl` (0 утечек).
-   - Обновлены `README.md`, `.env.example`, `docs/GATEWAY.md`, `docs/PRIVACY_EXPLANATION.md`, `docs/REQUIREMENTS_MATRIX.md`, `docs/TEST_REPORT.md`, `docs/PROGRESS.md`.
+8. **Iteration 08 (выполнено — RC.2 и Data Source Manager):**
+   - Восстановлены и доведены незакоммиченные изменения Astra (`build.rs`, `src/chats.rs`, `src/main.rs`, `src/native.rs`, `src/benchmark.rs`, `.gitignore`).
+   - Реализован Data Source Manager: эндпоинты `/api/sources`, `/api/sources/{id}/check`, `/api/sources/{id}` (`PATCH`/`DELETE`), хранение путей и имён под DPAPI (`selected_databases`, `source_names`), UI-раздел «Источники данных» (`frontend/src/DataSources.tsx`), интеграция `pick_database` и кнопки «База данных» в чате (`Shell.tsx`) без перезапуска сервера.
+   - Проверки: `fmt`/`clippy` PASS, Rust `59/59`, Native `12/12`, Vitest `4/4`, Playwright `12/12`, Argus Mock `73/73`, `release.ps1` + `release-smoke.ps1` PASS.

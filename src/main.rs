@@ -40,7 +40,7 @@ struct App {
     saved: tokio::sync::Mutex<Vec<Gateway>>,
     store: profiles::Store,
     restore_failed: bool,
-    databases: chats::Catalog,
+    databases: RwLock<chats::Catalog>,
     history: SqlitePool,
     today: NaiveDate,
     dataset: PathBuf,
@@ -103,17 +103,18 @@ struct Health {
 #[utoipa::path(get,path="/api/health",responses((status=200,body=Health)))]
 async fn health(State(app): State<Shared>) -> Json<Health> {
     let gw = app.gateway.read().await;
+    let databases = app.databases.read().await;
     Json(Health {
         revision: gw.status().revision,
         provider: gw.provider().into(),
         model: gw.model().into(),
         attempts: gw.attempts(),
-        sources: app
-            .databases
+        sources: databases
             .values()
-            .map(|db| (db.id.clone(), db.name.clone()))
+            .filter(|db| db.present())
+            .map(|db| (db.id.clone(), db.display_name()))
             .collect(),
-        connected: match app.databases.get("default") {
+        connected: match databases.get("default") {
             Some(db) => db.available().await,
             None => false,
         },
@@ -523,6 +524,12 @@ fn routes(app: Shared, token: SecretString, desktop: Arc<desktop::Session>) -> R
     let port = desktop.port;
     let api = Router::new()
         .route("/health", get(health))
+        .route("/sources", get(chats::list_sources))
+        .route(
+            "/sources/{id}",
+            axum::routing::patch(chats::rename_source).delete(chats::remove_source),
+        )
+        .route("/sources/{id}/check", post(chats::check_source))
         .route("/data/schema", get(schema))
         .route("/data/statistics", get(statistics))
         .route("/chats", get(chats::list).post(chats::create))
@@ -588,7 +595,7 @@ async fn main() -> Result<()> {
     let _lock = standalone::prepare()?;
     let launch =
         env::var("PRIVACYGATE_DESKTOP").map_or(cfg!(feature = "standalone"), |flag| flag == "1");
-    let (listener, router, desktop) = backend(launch).await?;
+    let (listener, router, desktop, _) = backend(launch).await?;
     if launch {
         desktop.launch();
     }
@@ -599,7 +606,14 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn backend(launch: bool) -> Result<(tokio::net::TcpListener, Router, Arc<desktop::Session>)> {
+async fn backend(
+    launch: bool,
+) -> Result<(
+    tokio::net::TcpListener,
+    Router,
+    Arc<desktop::Session>,
+    Shared,
+)> {
     std::fs::create_dir_all(".private")?;
     let dataset = PathBuf::from(
         env::var_os("PRIVACYGATE_DB")
@@ -609,7 +623,8 @@ async fn backend(launch: bool) -> Result<(tokio::net::TcpListener, Router, Arc<d
         .unwrap_or_else(|_| "2026-12-01".into())
         .parse()
         .context("Invalid REFERENCE_DATE")?;
-    let databases = chats::catalog(&dataset)?;
+    let history = data::history_db().await?;
+    let databases = chats::catalog(&dataset, &history).await?;
     let gateway = Gateway::from_env()
         .await
         .map_err(|_| anyhow::anyhow!("Check provider configuration"))?;
@@ -626,10 +641,10 @@ async fn backend(launch: bool) -> Result<(tokio::net::TcpListener, Router, Arc<d
         saved: tokio::sync::Mutex::new(saved),
         store,
         restore_failed,
-        databases,
+        databases: RwLock::new(databases),
         today,
         dataset,
-        history: data::history_db().await?,
+        history,
         report: RwLock::new(None),
         scopes: tokio::sync::Mutex::new(Vec::new()),
     });
@@ -671,8 +686,9 @@ async fn backend(launch: bool) -> Result<(tokio::net::TcpListener, Router, Arc<d
     let desktop = Arc::new(desktop::Session::new(&token, port));
     Ok((
         listener,
-        routes(app, token.into(), desktop.clone()),
+        routes(app.clone(), token.into(), desktop.clone()),
         desktop,
+        app,
     ))
 }
 

@@ -5,7 +5,7 @@ import {
   Menu, Archive, Pencil, Palette, Plus, RefreshCw, ScanLine, Search, Settings2,
   ShieldCheck, X,
 } from "lucide-react"
-import { useApi, type Change, type Chat, type Health, type Result } from "./api"
+import { pickDatabase, useApi, type Change, type Chat, type Health, type Result } from "./api"
 import { Button, Card, Loading } from "./components/ui"
 import { SystemMessage, type Notice } from "./SystemMessage"
 import { Brand } from "./Identity"
@@ -14,6 +14,7 @@ import { dragWindow, WindowControls } from "./WindowControls"
 import { AuditLog, Inspector } from "./Security"
 import { Benchmark, Sources } from "./Reports"
 import { Providers } from "./Providers"
+import { DataSources } from "./DataSources"
 import { ChatRow } from "./ChatRow"
 import { Appearance, ThemeToggle, useAppearance } from "./Appearance"
 import "./settings.css"
@@ -21,13 +22,14 @@ import "./settings.css"
 const tools = {
   appearance: ["Оформление", Palette, "Тема, текст и фон нового чата", "цвет шрифт чёрная светлая размер анимация звёзды движение ширина"],
   providers: ["LLM-провайдеры", Cpu, "Подключение нейросети для всех чатов", "модель ключ api соединение таймаут повторы ollama"],
+  sources: ["Источники данных", Database, "Подключение и проверка локальных баз SQLite", "база данных sqlite источник схема"],
   inspect: ["Инспектор", ScanLine, "Проверка безопасности и исходящих запросов", "трафик данные защита политика"],
   audit: ["Журнал аудита", ClipboardList, "История отправки запросов провайдерам", "экспорт jsonl статус"],
   benchmark: ["Тестирование", FlaskConical, "Проверка точности и скорости ответов", "тесты отчёт задержка"],
 } as const
 const sections = [
   ["Приложение", ["appearance", "providers"]],
-  ["Данные и безопасность", ["inspect", "audit"]],
+  ["Данные и безопасность", ["sources", "inspect", "audit"]],
   ["Диагностика", ["benchmark"]],
 ] as const
 type Page = "chat" | "info" | keyof typeof tools
@@ -170,14 +172,25 @@ export function Shell({ health, logout }: { health: Health; logout: () => void }
     confirmation.current?.showModal()
   }
   function update(target: Chat, change: Change) { action.mutate({ target, change }) }
+  const [pickerError, setPickerError] = useState("")
+  const pickFile = useMutation({
+    mutationFn: async () => {
+      setPickerError("")
+      const id = await pickDatabase()
+      if (!id) return null
+      await client.invalidateQueries({ queryKey: ["health"] })
+      await client.invalidateQueries({ queryKey: ["sources"] })
+      return id
+    },
+    onSuccess: id => {
+      if (id) update(chat, { source: id })
+    },
+    onError: err => setPickerError(err instanceof Error ? err.message : "Не удалось подключить базу."),
+  })
   function databases() {
     if (action.isPending) return
     action.reset()
-    if (!Object.keys(health.sources ?? {}).length && !chat.source) {
-      report("Нет доступных баз. Добавьте совместимый файл SQLite в .private/databases и перезапустите сервер.")
-      open("chat")
-      return
-    }
+    setPickerError("")
     picker.current?.showModal()
   }
   function newChat() {
@@ -341,6 +354,7 @@ export function Shell({ health, logout }: { health: Health; logout: () => void }
                 <WindowControls />
               </header>
               {page === "providers" && <Providers onConnected={() => open("chat")} />}
+              {page === "sources" && <DataSources />}
               {page === "appearance" && <Appearance {...appearance} />}
               {page === "inspect" && <Inspector id={traceId} setId={setTraceId} audit={id => open("audit", chat, id)} />}
               {page === "audit" && <AuditLog key={traceId} request={traceId} inspect={inspect} />}
@@ -360,7 +374,7 @@ export function Shell({ health, logout }: { health: Health; logout: () => void }
       </div>
     </dialog>
     <dialog ref={picker} className="picker" aria-label="Подключение базы данных"
-      onClose={() => { if (action.isError) action.reset() }}
+      onClose={() => { if (action.isError) action.reset(); setPickerError("") }}
       onClick={e => { if (e.target === e.currentTarget) picker.current?.close() }}>
       <div>
         <div className="row justify-between"><h2>База данных</h2>
@@ -372,9 +386,21 @@ export function Shell({ health, logout }: { health: Health; logout: () => void }
             onClick={() => chat.source === id ? picker.current?.close() : update(chat, { source: id })}>
             <Database size={19} />{name}<span>{chat.source === id ? "Подключена" : "SQLite"}</span>
           </button>)}
-        {!Object.keys(health.sources ?? {}).length && <p>Нет доступных баз. Поместите совместимый файл SQLite в .private/databases и перезапустите сервер.</p>}
-        {chat.source && <Button className="mt-4" variant="ghost" disabled={busy || action.isPending}
-          onClick={() => update(chat, { source: null })}>Отключить базу</Button>}
+        {!Object.keys(health.sources ?? {}).length && <p className="mb-4 text-muted">Сохранённых источников пока нет. Выберите файл SQLite для подключения.</p>}
+        {pickerError && <SystemMessage text={pickerError} dismiss={() => setPickerError("")} />}
+        <div className="row flex-wrap mt-4 justify-between">
+          <div className="row flex-wrap">
+            <Button variant="outline" disabled={busy || action.isPending || pickFile.isPending}
+              onClick={() => pickFile.mutate()}>
+              <Plus size={16} />{pickFile.isPending ? "Проверка…" : "Добавить источник…"}
+            </Button>
+            <Button variant="ghost" onClick={() => { picker.current?.close(); open("sources") }}>
+              Настройки источников
+            </Button>
+          </div>
+          {chat.source && <Button variant="ghost" disabled={busy || action.isPending}
+            onClick={() => update(chat, { source: null })}>Отключить базу</Button>}
+        </div>
       </div>
     </dialog>
   </div>

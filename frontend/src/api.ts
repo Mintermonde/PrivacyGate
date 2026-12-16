@@ -1,5 +1,6 @@
 import { createContext, useContext } from "react"
 import { useQuery } from "@tanstack/react-query"
+import { invoke, isTauri } from "@tauri-apps/api/core"
 
 // Контракт v1: docs/API_CONTRACT.md
 export type Credential = string | { tab: string }
@@ -240,10 +241,42 @@ export function createApi(token: Credential, expired: () => void) {
     providerModels: (revision: string) => json<{ models: string[]; provider: string; base_url: string }>("providers/models", {
       headers: { "X-Provider-Revision": revision },
     }),
+    sources: () => json<DataSourceItem[]>("sources"),
+    checkSource: (id: string) => json<SourceCheckResult>(`sources/${encodeURIComponent(id)}/check`, { method: "POST" }),
+    renameSource: (id: string, name: string) =>
+      json<DataSourceItem>(`sources/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ name }) }),
+    removeSource: (id: string) => request(`sources/${encodeURIComponent(id)}`, { method: "DELETE" }),
   }
 }
 
 export const Api = createContext<ReturnType<typeof createApi> | null>(null)
+
+export type DataSourceItem = {
+  id: string
+  name: string
+  kind: string
+  read_only: boolean
+  available: boolean
+  schema_valid?: boolean | null
+  managed: boolean
+}
+export type SourceCheckResult = {
+  ok: boolean
+  available: boolean
+  schema_valid: boolean
+  message: string
+}
+
+export async function pickDatabase(): Promise<string | null> {
+  if (!isTauri()) {
+    throw new Error("Выбор локального файла SQLite доступен в desktop-приложении PrivacyGate.")
+  }
+  try {
+    return await invoke<string | null>("pick_database")
+  } catch (error) {
+    throw new Error(typeof error === "string" ? error : "Не удалось подключить выбранный файл SQLite.")
+  }
+}
 export const useApi = () => useContext(Api)!
 export function useHistory() {
   return useQuery({ queryKey: ["history"], queryFn: useApi().history })

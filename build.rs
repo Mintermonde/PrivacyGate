@@ -53,7 +53,11 @@ fn main() {
     )
     .unwrap();
     #[cfg(feature = "native")]
-    tauri_build::build();
+    tauri_build::try_build(
+        tauri_build::Attributes::new()
+            .app_manifest(tauri_build::AppManifest::new().commands(&["pick_database"])),
+    )
+    .unwrap();
     if !cfg!(feature = "native") && env::var("TARGET").unwrap() == "x86_64-pc-windows-gnu" {
         println!("cargo:rerun-if-changed=windows.rc");
         println!("cargo:rerun-if-changed=gate.ico");

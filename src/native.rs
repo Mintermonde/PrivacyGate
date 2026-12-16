@@ -11,13 +11,36 @@ pub fn error(message: &str) -> ! {
     std::process::exit(1)
 }
 
+#[tauri::command]
+async fn pick_database(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, crate::Shared>,
+) -> Result<Option<String>, String> {
+    let Some(file) = rfd::AsyncFileDialog::new()
+        .set_parent(&window)
+        .set_title("Подключить базу SQLite")
+        .add_filter("SQLite", &["db", "sqlite", "sqlite3"])
+        .pick_file()
+        .await
+    else {
+        return Ok(None);
+    };
+    crate::chats::register(&state, file.path())
+        .await
+        .map(Some)
+        .map_err(|_| {
+            "Не удалось подключить файл: проверьте, что это неповреждённая совместимая база SQLite."
+                .into()
+        })
+}
+
 pub fn run() {
     let _lock = crate::standalone::prepare().unwrap_or_else(|_| {
         error("Закройте другой экземпляр PrivacyGate или проверьте доступ к каталогу профиля.")
     });
     let runtime = tokio::runtime::Runtime::new()
         .unwrap_or_else(|_| error("Не удалось запустить локальный сервер."));
-    let (listener, router, session) = runtime.block_on(crate::backend(true)).unwrap_or_else(|_| {
+    let (listener, router, session, state) = runtime.block_on(crate::backend(true)).unwrap_or_else(|_| {
         error("Не удалось запустить сервер PrivacyGate. Проверьте порт, настройки и доступ к локальным данным.")
     });
     let url = tauri::Url::parse(&format!("http://127.0.0.1:{}/", session.port)).unwrap();
@@ -30,6 +53,8 @@ pub fn run() {
             .await
     });
     let app = tauri::Builder::default()
+        .manage(state)
+        .invoke_handler(tauri::generate_handler![pick_database])
         .build(tauri::generate_context!())
         .unwrap_or_else(|_| error("Не удалось создать приложение PrivacyGate."));
     app.add_capability(
@@ -37,6 +62,7 @@ pub fn run() {
             .window("main")
             .local(false)
             .remote(url.to_string())
+            .permission("allow-pick-database")
             .permission("core:window:allow-start-dragging")
             .permission("core:window:allow-minimize")
             .permission("core:window:allow-toggle-maximize")
