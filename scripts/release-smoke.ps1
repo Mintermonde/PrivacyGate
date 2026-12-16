@@ -1,10 +1,11 @@
-param([switch]$OpenBrowser)
 $ErrorActionPreference = 'Stop'
 Set-Location "$PSScriptRoot/.."
-$exe = Get-Item dist/v1.0.0-rc.1/PrivacyGate.exe
+$exe = Get-Item dist/v1.0.0-rc.2/desktop/PrivacyGate.exe
 if ((Get-FileHash $exe.FullName).Hash -cne ((Get-Content "$($exe.FullName).sha256") -split ' ')[0]) { throw 'Invalid checksum' }
 $dir = New-Item -ItemType Directory -Path ".private/rc-$([guid]::NewGuid())"
 Copy-Item $exe.FullName $dir.FullName
+Copy-Item "$($exe.DirectoryName)/WebView2Loader.dll" $dir.FullName
+$profile = "$($dir.FullName)/PrivacyGate/.private"
 $start = New-Object System.Diagnostics.ProcessStartInfo
 $start.FileName = Join-Path $dir.FullName 'PrivacyGate.exe'
 $start.WorkingDirectory = $dir.FullName
@@ -13,10 +14,10 @@ $start.RedirectStandardInput = $true
 $start.RedirectStandardOutput = $true
 $start.RedirectStandardError = $true
 foreach($name in @($start.EnvironmentVariables.Keys)){
-    if ($name -match '^(CLOUD_|PRIVACYGATE_|POLZA_|REFERENCE_DATE$)') { $start.EnvironmentVariables.Remove($name) }
+    if ($name -match '^(CLOUD_|PRIVACYGATE_|POLZA_|WEBVIEW2_|REFERENCE_DATE$)') { $start.EnvironmentVariables.Remove($name) }
 }
 $start.EnvironmentVariables['LOCALAPPDATA'] = $dir.FullName
-$start.EnvironmentVariables['PRIVACYGATE_DESKTOP'] = if ($OpenBrowser) {'1'} else {'0'}
+$start.EnvironmentVariables['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS'] = '--remote-debugging-port=0'
 $start.EnvironmentVariables['CLOUD_PROVIDER'] = 'mock'
 $start.EnvironmentVariables['PRIVACYGATE_TOKEN'] = [guid]::NewGuid().ToString('N')
 $headers = @{ Authorization="Bearer $($start.EnvironmentVariables['PRIVACYGATE_TOKEN'])" }
@@ -24,15 +25,24 @@ $busy = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
 $busy.Start()
 $start.EnvironmentVariables['PRIVACYGATE_PORT'] = [string]$busy.LocalEndpoint.Port
 try {
-    foreach($pass in 1,2){
+    foreach($pass in 1,2,3){
+        if ($pass -eq 2) {
+            node --no-warnings frontend/tests/webview.mjs seed $profile
+            if ($LASTEXITCODE) { throw 'Synthetic schema creation failed' }
+        }
+        Remove-Item "$profile/WebView2/EBWebView/DevToolsActivePort" -ErrorAction SilentlyContinue
         $server = [Diagnostics.Process]::Start($start)
         try {
             for($i=0;$i -lt 50;$i++){
                 if ($server.HasExited) { throw 'Release startup failed' }
                 $listeners = @(Get-NetTCPConnection -OwningProcess $server.Id -State Listen -ErrorAction SilentlyContinue)
-                if ($listeners.Count) { break }
+                $server.Refresh()
+                if ($listeners.Count -and $server.MainWindowTitle -eq 'PrivacyGate' -and (Test-Path "$profile/WebView2/EBWebView/DevToolsActivePort")) { break }
                 Start-Sleep -Milliseconds 150
             }
+            if ($server.MainWindowTitle -ne 'PrivacyGate') { throw 'Missing desktop window' }
+            $children = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($server.Id)"
+            if ($children.Name -notcontains 'msedgewebview2.exe' -or ($children.Name -match '^(conhost|rundll32|chrome|msedge|firefox|cmd)\.exe$')) { throw 'Unexpected desktop processes' }
             if ($listeners.Count -ne 1 -or $listeners[0].LocalAddress -ne '127.0.0.1' -or $listeners[0].LocalPort -eq $busy.LocalEndpoint.Port) { throw 'Invalid listener' }
             $url = "http://127.0.0.1:$($listeners[0].LocalPort)"
             $page = Invoke-WebRequest $url -UseBasicParsing
@@ -45,28 +55,37 @@ try {
             if ($health.connected -or $health.provider -ne 'mock' -or $health.attempts) { throw 'Unexpected startup configuration' }
             $chats = Invoke-RestMethod "$url/api/chats" -Headers $headers
             if ($pass -eq 1) {
+                $second = [Diagnostics.Process]::Start($start)
+                try {
+                    if (!$second.WaitForInputIdle(10000)) { throw 'Duplicate instance did not show an error' }
+                    $second.Refresh()
+                    if ($second.MainWindowTitle -ne 'PrivacyGate' -or (Get-NetTCPConnection -OwningProcess $second.Id -State Listen -ErrorAction SilentlyContinue)) { throw 'Second instance started' }
+                    if (!$second.CloseMainWindow() -or !$second.WaitForExit(5000) -or !$second.ExitCode) { throw 'Duplicate instance not rejected' }
+                } finally {
+                    if (!$second.HasExited) { $second.Kill() }
+                    $second.Dispose()
+                }
                 $chat = Invoke-RestMethod "$url/api/chats" -Method Post -Headers $headers
                 Invoke-RestMethod "$url/api/chats/$($chat.id)" -Method Patch -Headers $headers -ContentType application/json -Body '{"title":"Synthetic RC"}' | Out-Null
-                if ($OpenBrowser) {
-                    do {
-                        $line = $server.StandardOutput.ReadLineAsync()
-                        if (!$line.Wait(20000) -or $null -eq $line.Result) { throw 'Browser sign-in not confirmed' }
-                    } until ($line.Result.Contains('Desktop session authenticated'))
-                    'PASS: default browser authenticated with desktop session'
-                }
-                $start.EnvironmentVariables['PRIVACYGATE_DESKTOP']='0'
-            } elseif ($chats.Count -ne 2 -or $chats.title -notcontains 'Synthetic RC') { throw 'Chat did not survive restart' }
-            $server.StandardInput.WriteLine('exit')
+            } elseif ($chats.Count -ne $pass -or $chats.title -notcontains 'Synthetic RC') { throw 'Chat did not survive restart' }
+            node --no-warnings frontend/tests/webview.mjs $pass $profile $url $busy.LocalEndpoint.Port
+            if ($busy.Pending()) { throw 'Connected to occupied port' }
+            if ($LASTEXITCODE) { throw 'WebView2 checks failed' }
+            if (!$server.CloseMainWindow()) { throw 'Close failed' }
             if (!$server.WaitForExit(10000) -or $server.ExitCode) { throw 'Shutdown failed' }
+            if (Get-NetTCPConnection -State Listen -LocalPort $listeners[0].LocalPort -ErrorAction SilentlyContinue) { throw 'Port still busy' }
         } finally {
-            if (!$server.HasExited) { $server.Kill() }
+            if (!$server.HasExited) { $server.Kill(); $server.WaitForExit() }
             $server.Dispose()
         }
     }
     $root = Join-Path $dir.FullName 'PrivacyGate'
     if (!(Get-Acl $root).AreAccessRulesProtected -or (Test-Path "$root/.private/access-token")) { throw 'Unexpected profile protection' }
-    'PASS: checksum, isolated EXE, busy port, loopback, embedded UI, authorization, offline Mock, persisted chat, ACL, shutdown'
+    'PASS: checksum, portable WebView2, busy port, loopback, embedded UI, authorization, offline Mock, persisted chat, ACL, shutdown'
 } finally {
     $busy.Stop()
-    Remove-Item -LiteralPath $dir.FullName -Recurse -Force
+    for ($i=0; $i -lt 20; $i++) {
+        try { Remove-Item -LiteralPath $dir.FullName -Recurse -Force; break }
+        catch [System.IO.IOException] { if ($i -eq 19) { throw }; Start-Sleep -Milliseconds 250 }
+    }
 }

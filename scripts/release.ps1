@@ -1,3 +1,4 @@
+param([switch]$Browser)
 $ErrorActionPreference = 'Stop'
 Set-Location "$PSScriptRoot/.."
 if (!(rustc -vV | Select-String '^host: x86_64-pc-windows-gnu$')) { throw 'Use the x86_64-pc-windows-gnu toolchain' }
@@ -6,19 +7,32 @@ npm.cmd --prefix frontend ci --no-audit --no-fund
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 npm.cmd --prefix frontend run build
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
-cargo build --locked --profile distribution --features standalone --bin privacygate
+$feature = if ($Browser) { 'standalone' } else { 'native' }
+cargo build --locked --profile distribution --features $feature --bin privacygate
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
 $src = Get-Item target/distribution/privacygate.exe
 $version = $src.VersionInfo.ProductVersion
-if ($version -ne '1.0.0-rc.1') { throw 'Missing or stale Windows version resource' }
+if ($version -ne '1.0.0-rc.2') { throw 'Missing or stale Windows version resource' }
 $imports = objdump.exe -p $src.FullName | Select-String 'DLL Name:\s*(\S+)' | ForEach-Object { $_.Matches[0].Groups[1].Value }
-if ($LASTEXITCODE -or !$imports -or ($imports | Where-Object { $_ -notmatch '^(api-ms-win-|ext-ms-win-)' -and !(Test-Path "$env:SystemRoot\System32\$_") })) {
+if ($LASTEXITCODE -or !$imports -or ($imports | Where-Object { $_ -notmatch '^(api-ms-win-|ext-ms-win-)' -and $_ -ne 'WebView2Loader.dll' -and !(Test-Path "$env:SystemRoot\System32\$_") })) {
     throw 'Check non-system runtime dependencies'
 }
-$dir = New-Item -ItemType Directory -Force "dist/v$version"
+$mode = if ($Browser) { 'browser' } else { 'desktop' }
+$dir = New-Item -ItemType Directory -Force "dist/v$version/$mode"
+if (!$Browser) {
+    $loader = Get-Item target/distribution/WebView2Loader.dll
+    $signature = Get-AuthenticodeSignature $loader.FullName
+    if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation,') { throw 'Invalid WebView2 loader' }
+    Copy-Item $loader.FullName $dir.FullName -Force
+}
 $file = Join-Path $dir.FullName 'PrivacyGate.exe'
 Copy-Item $src.FullName $file -Force
 $hash = (Get-FileHash $file -Algorithm SHA256).Hash
 "$hash  PrivacyGate.exe" | Set-Content "$file.sha256" -Encoding ASCII
+if (!$Browser) {
+    $zip = "dist/v$version/PrivacyGate-$version-x64.zip"
+    Compress-Archive -LiteralPath $file, "$($dir.FullName)/WebView2Loader.dll" -DestinationPath $zip -Force
+    "$((Get-FileHash $zip).Hash)  $(Split-Path $zip -Leaf)" | Set-Content "$zip.sha256" -Encoding ASCII
+}
 [pscustomobject]@{File=$file; Bytes=$src.Length; SHA256=$hash} | Format-List

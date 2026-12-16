@@ -1,0 +1,81 @@
+import { chromium } from "@playwright/test"
+import { DatabaseSync } from "node:sqlite"
+import { mkdirSync, readFileSync } from "node:fs"
+
+const [, , pass, profile, url, busy] = process.argv
+if (pass === "seed") {
+  mkdirSync(`${profile}/databases`, { recursive: true })
+  const db = new DatabaseSync(`${profile}/databases/synthetic.sqlite`)
+  const schema = readFileSync("src/data.rs", "utf8").split("];")[0]
+  const tables = [...schema.matchAll(/\(\s*"([^"]+)",\s*"([^"]+)"/g)]
+  if (tables.length !== 15) throw Error("Unexpected schema")
+  for (const [, table, fields] of tables)
+    db.exec(`CREATE TABLE "${table}" (${fields.split(" ").map(f => `"${f}" TEXT`).join(",")})`)
+  db.close()
+  process.exit()
+}
+
+let stage = "connect"
+try {
+  const port = Number(readFileSync(`${profile}/WebView2/EBWebView/DevToolsActivePort`, "utf8").split("\n")[0])
+  const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`, { timeout: 10000 })
+  const page = browser.contexts()[0].pages().find(p => p.url() === `${url}/`)
+  stage = "sign-in"
+  page.setDefaultTimeout(15000)
+  const button = name => page.getByRole("button", { name, exact: true })
+  const input = page.getByLabel("Новый запрос")
+  await input.waitFor()
+  if (pass === "1") {
+    stage = "reload"
+    await page.reload()
+    stage = "session after reload"
+    await input.waitFor()
+    stage = "popup"
+    const dest = `http://127.0.0.1:${busy}/`
+    await page.evaluate(url => { window.open(url) }, dest)
+    stage = "navigation"
+    await page.evaluate(url => { location.assign(url) }, dest)
+    await button("Настройки").click()
+    await button("Инспектор").waitFor()
+    stage = "origin"
+    if (page.url() !== `${url}/`) throw Error()
+    stage = "window count"
+    if (page.context().pages().length !== 1) throw Error()
+  }
+  if (pass === "2") {
+    stage = "create"
+    await Promise.all([page.waitForResponse(r => r.url() === `${url}/api/chats` && r.request().method() === "POST" && r.ok()), page.locator("button.new:visible").click()])
+    stage = "attach"
+    const [chooser] = await Promise.all([page.waitForEvent("filechooser"), button("Прикрепить текстовый файл").click()])
+    await chooser.setFiles({ name: "test.txt", mimeType: "text/plain", buffer: Buffer.from("synthetic") })
+    await page.waitForFunction(() => document.querySelector("textarea")?.value.includes("synthetic"))
+    stage = "database"
+    await button("Подключить базу данных").click()
+    await page.locator(".db-option").filter({ hasText: "synthetic.sqlite" }).click()
+    await button("База данных synthetic.sqlite").waitFor()
+    stage = "query"
+    await input.fill("Какая выручка за ноябрь 2026 года?")
+    await Promise.all([page.waitForResponse(r => r.url() === `${url}/api/chat/query` && r.ok()), button("Отправить").click()])
+    stage = "providers"
+    await button("Настройки").click()
+    await button("LLM-провайдеры").click()
+    await page.getByRole("heading", { name: "Параметры модели" }).waitFor()
+    stage = "inspector"
+    await button("Инспектор").click()
+    await button("Перейти в журнал").click()
+    stage = "audit"
+    await page.getByLabel("Поиск по журналу").waitFor()
+  }
+  if (pass === "3") {
+    stage = "history"
+    await page.getByRole("navigation", { name: "Список чатов" }).getByText(/выручка/).first().click()
+    await button("База данных synthetic.sqlite").waitFor()
+    await page.getByText("Какая выручка за ноябрь 2026 года?", { exact: true }).last().waitFor()
+  }
+  await browser.close()
+  console.log(`WebView2 pass ${pass}: OK`)
+} catch (error) {
+  console.error(error.message.match(/net::ERR_[A-Z_]+|Timeout|Target closed|Protocol error|interrupted|not supported|closed|detached/)?.[0] ?? "assertion")
+  console.error(`WebView2 pass ${pass}: failed at ${stage}`)
+  process.exit(1)
+}

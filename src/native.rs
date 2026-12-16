@@ -35,6 +35,11 @@ pub fn run() {
         .inner_size(1280., 820.)
         .resizable(true)
         .data_directory(std::env::current_dir().unwrap().join(".private/WebView2"))
+        // Navigation cancellation can race speculative connections. Only our listener goes direct.
+        .additional_browser_args(&format!(
+            "--proxy-server=127.0.0.1:0 --proxy-bypass-list=<-loopback>;http://127.0.0.1:{} --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection",
+            session.port
+        ))
         .devtools(false)
         .disable_drag_drop_handler()
         .on_navigation(move |dest| dest == &url)
