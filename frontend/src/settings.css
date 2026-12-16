@@ -39,6 +39,8 @@
   margin: 0 auto; align-items: start;
 }
 .settings-heading { display: flex; justify-content: space-between; gap: 12px; }
+.settings-heading:has(.window-controls) { position: sticky; top: 0; z-index: 1; background: var(--surface); align-items: center; }
+.settings-heading:has(.window-controls) > div:first-child { margin-right: auto; }
 .settings-heading h1 { font-weight: 600; font-size: 25px; letter-spacing: -.025em; }
 .settings-heading p { margin-top: 5px; color: var(--color-muted); }
 .tools h2 { font-size: 14px; font-weight: 600; letter-spacing: 0; }

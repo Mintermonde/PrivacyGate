@@ -55,6 +55,15 @@ kbd { font: 500 11px var(--font-sans); color: var(--color-muted); margin-left: a
 .bar .chat-theme { margin-left:auto; border-radius:50%; }
 .bar .chat-theme:hover svg { transform:rotate(25deg); }
 .bar strong { font-weight: 630; letter-spacing: -.02em; }
+.bar:has(.window-controls) { padding-right: 10px; }
+.window-controls { display: flex; flex: none; align-items: center; gap: 2px; color: inherit; }
+.window-controls button { display: grid; place-items: center; width: clamp(32px, 4vw, 42px); height: 34px; border-radius: 8px; }
+.window-controls button:hover { background: color-mix(in srgb, currentColor 9%, transparent); }
+.window-controls button:last-child:hover { background: #c42b1c; color: white; }
+.window-controls svg { width: 15px; height: 15px; }
+.window-controls button:nth-child(2) svg { width: 13px; height: 13px; }
+.login > .window-controls, .center > .window-controls { position: fixed; top: 16px; right: 10px; z-index: 1; }
+.login:has(.window-controls) .access-theme { top: 13px; right: calc(26px + clamp(96px, 12vw, 126px)); }
 .mobile { display: none; }
 .drawer { width: min(320px,90vw); height: 100dvh; max-height: 100dvh; margin: 0; }
 .drawer[open] { animation: slide .22s ease-out; }

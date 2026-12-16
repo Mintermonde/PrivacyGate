@@ -1,4 +1,6 @@
-use tauri::{WebviewUrl, WebviewWindowBuilder, webview::NewWindowResponse};
+use tauri::{
+    Manager, WebviewUrl, WebviewWindowBuilder, ipc::CapabilityBuilder, webview::NewWindowResponse,
+};
 
 pub fn error(message: &str) -> ! {
     rfd::MessageDialog::new()
@@ -30,8 +32,21 @@ pub fn run() {
     let app = tauri::Builder::default()
         .build(tauri::generate_context!())
         .unwrap_or_else(|_| error("Не удалось создать приложение PrivacyGate."));
+    app.add_capability(
+        CapabilityBuilder::new("window-controls")
+            .window("main")
+            .local(false)
+            .remote(url.to_string())
+            .permission("core:window:allow-start-dragging")
+            .permission("core:window:allow-minimize")
+            .permission("core:window:allow-toggle-maximize")
+            .permission("core:window:allow-is-maximized")
+            .permission("core:window:allow-close"),
+    )
+    .unwrap_or_else(|_| error("Не удалось настроить управление окном PrivacyGate."));
     WebviewWindowBuilder::new(&app, "main", WebviewUrl::External(url.clone()))
         .title("PrivacyGate")
+        .decorations(false)
         .inner_size(1280., 820.)
         .resizable(true)
         .data_directory(std::env::current_dir().unwrap().join(".private/WebView2"))

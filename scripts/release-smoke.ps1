@@ -30,6 +30,7 @@ try {
             node --no-warnings frontend/tests/webview.mjs seed $profile
             if ($LASTEXITCODE) { throw 'Synthetic schema creation failed' }
         }
+        if ($pass -eq 3) { $start.EnvironmentVariables['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS'] += ' --force-device-scale-factor=1.25' }
         Remove-Item "$profile/WebView2/EBWebView/DevToolsActivePort" -ErrorAction SilentlyContinue
         $server = [Diagnostics.Process]::Start($start)
         try {
@@ -71,7 +72,14 @@ try {
             node --no-warnings frontend/tests/webview.mjs $pass $profile $url $busy.LocalEndpoint.Port
             if ($busy.Pending()) { throw 'Connected to occupied port' }
             if ($LASTEXITCODE) { throw 'WebView2 checks failed' }
-            if (!$server.CloseMainWindow()) { throw 'Close failed' }
+            if ($pass -eq 2) {
+                Add-Type -AssemblyName UIAutomationClient
+                $window = [Windows.Automation.AutomationElement]::FromHandle($server.MainWindowHandle)
+                $pattern = $window.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern)
+                if ($pattern.Current.WindowVisualState -ne 'Minimized') { throw 'Minimize failed' }
+                $pattern.SetWindowVisualState('Normal')
+            }
+            if ($pass -ne 3 -and !$server.CloseMainWindow()) { throw 'Close failed' }
             if (!$server.WaitForExit(10000) -or $server.ExitCode) { throw 'Shutdown failed' }
             if (Get-NetTCPConnection -State Listen -LocalPort $listeners[0].LocalPort -ErrorAction SilentlyContinue) { throw 'Port still busy' }
         } finally {

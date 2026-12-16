@@ -10,6 +10,7 @@ import { Button, Card, Loading } from "./components/ui"
 import { SystemMessage, type Notice } from "./SystemMessage"
 import { Brand } from "./Identity"
 import { Workspace } from "./Workspace"
+import { dragWindow, WindowControls } from "./WindowControls"
 import { AuditLog, Inspector } from "./Security"
 import { Benchmark, Sources } from "./Reports"
 import { Providers } from "./Providers"
@@ -283,19 +284,20 @@ export function Shell({ health, logout }: { health: Health; logout: () => void }
     </div>
     <button className="settings-exit" onClick={logout}><LogOut />Выйти</button>
   </nav>
-  if (!legacy && list.isPending) return <main className="center"><Loading /></main>
-  if (!legacy && list.data?.length === 0) return <main className="center"><Button onClick={newChat}>Создать первый чат</Button>{action.isError && <SystemMessage text={action.error.message} />}</main>
-  if (list.isError && !list.data) return <main className="center"><SystemMessage text={list.error.message} retry={list.refetch} /></main>
+  if (!legacy && list.isPending) return <main className="center"><WindowControls /><Loading /></main>
+  if (!legacy && list.data?.length === 0) return <main className="center"><WindowControls /><Button onClick={newChat}>Создать первый чат</Button>{action.isError && <SystemMessage text={action.error.message} />}</main>
+  if (list.isError && !list.data) return <main className="center"><WindowControls /><SystemMessage text={list.error.message} retry={list.refetch} /></main>
   return <div className="shell" data-settings={isTool || undefined} style={appearance.style} data-theme={appearance.prefs.theme} data-motion={appearance.prefs.motion}>
     <a className="skip" href="#main">К содержимому</a>
     <aside>{isTool ? settingsNav : nav}</aside>
     {!isTool && <dialog aria-label="Навигация" ref={drawer} className="drawer" onClick={e => { if (e.target === e.currentTarget) drawer.current?.close() }}>{nav}</dialog>}
     <main id="main" ref={main} tabIndex={-1}>
-      {!isTool && <header className="bar">
+      {!isTool && <header className="bar" onMouseDown={dragWindow}>
         <button className="icon mobile" aria-label="Открыть меню" onClick={() => drawer.current?.showModal()}><Menu /></button>
         {page !== "chat" && <button className="icon" aria-label="Вернуться в чат" title="Вернуться в чат" onClick={() => open("chat")}><ArrowLeft /></button>}
         <strong className="truncate">{label(chat)}</strong>
         <ThemeToggle className="icon chat-theme" prefs={appearance.prefs} change={appearance.change} />
+        <WindowControls />
       </header>}
       {page === "chat" ? <Workspace key={chat.id} chat={chat} prefs={appearance.prefs} health={health} databases={databases}
         notices={notices[chat.id] ?? []} report={report} dismiss={dismiss}
@@ -332,10 +334,11 @@ export function Shell({ health, logout }: { health: Health; logout: () => void }
                 <p className="text-muted">Минимальный размер группы — {policy.data.min_group}</p>
               </Card>}
             </> : <>
-              <header className="settings-heading">
+              <header className="settings-heading" onMouseDown={dragWindow}>
                 <div><h1>{tools[page][0]}</h1><p>{tools[page][2]}</p></div>
                 {page !== "appearance" && <button className="icon" aria-label="Обновить данные" title="Обновить данные"
                   onClick={() => client.invalidateQueries()}><RefreshCw /></button>}
+                <WindowControls />
               </header>
               {page === "providers" && <Providers onConnected={() => open("chat")} />}
               {page === "appearance" && <Appearance {...appearance} />}

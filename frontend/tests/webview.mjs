@@ -26,6 +26,18 @@ try {
   const input = page.getByLabel("Новый запрос")
   await input.waitFor()
   if (pass === "1") {
+    stage = "window controls"
+    const bar = page.locator(".bar")
+    await bar.getByRole("button", { name: "Развернуть", exact: true }).click()
+    stage = "maximize"
+    await button("Восстановить").waitFor()
+    stage = "double-click restore"
+    await bar.dblclick({ position: { x: 16, y: 20 } })
+    await button("Развернуть").waitFor()
+    stage = "light theme"
+    await button("Включить светлую тему").click()
+    await page.locator('.shell[data-theme="light"] .bar .window-controls').waitFor()
+    await button("Включить чёрную тему").click()
     stage = "reload"
     await page.reload()
     stage = "session after reload"
@@ -65,12 +77,19 @@ try {
     await button("Перейти в журнал").click()
     stage = "audit"
     await page.getByLabel("Поиск по журналу").waitFor()
+    stage = "minimize from settings"
+    await button("Свернуть").click()
   }
   if (pass === "3") {
+    stage = "scaled controls"
+    if (!await page.locator(".bar .window-controls").evaluate(el =>
+      devicePixelRatio === 1.25 && el.getBoundingClientRect().right <= innerWidth)) throw Error()
     stage = "history"
     await page.getByRole("navigation", { name: "Список чатов" }).getByText(/выручка/).first().click()
     await button("База данных synthetic.sqlite").waitFor()
     await page.getByText("Какая выручка за ноябрь 2026 года?", { exact: true }).last().waitFor()
+    stage = "close"
+    await button("Закрыть окно").click()
   }
   await browser.close()
   console.log(`WebView2 pass ${pass}: OK`)

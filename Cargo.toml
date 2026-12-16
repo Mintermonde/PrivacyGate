@@ -40,7 +40,7 @@ tracing = "0.1"
 tracing-subscriber = "0.3"
 
 [target.'cfg(windows)'.dependencies]
-tauri = { version = "2", optional = true, default-features = false, features = ["wry", "custom-protocol"] }
+tauri = { version = "2", optional = true, default-features = false, features = ["wry", "custom-protocol", "dynamic-acl"] }
 rfd = { version = "0.17", optional = true }
 windows-dpapi = "0.2"
 zeroize = { version = "1", features = ["derive"] }
