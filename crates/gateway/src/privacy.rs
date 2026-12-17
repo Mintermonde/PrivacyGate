@@ -1,4 +1,4 @@
-use crate::{Claim, Focus, Goal};
+use crate::{Claim, Focus, Goal, SafeSignal, SafeSignals};
 use anyhow::{Result, ensure};
 use engine::Operation;
 use std::fmt::Write;
@@ -43,6 +43,7 @@ pub(super) struct PayloadOptions<'a> {
     pub polza: Option<PolzaPayload<'a>>,
     pub use_json_schema: bool,
     pub goals: &'a [Goal],
+    pub signals: SafeSignals,
 }
 
 pub fn valid_route_id(name: &str) -> bool {
@@ -220,11 +221,17 @@ impl Phase {
     }
 
     pub fn for_goals(focus: Focus, goals: &[Goal]) -> Self {
+        Self::for_goals_and_signals(focus, goals, SafeSignals::default())
+    }
+
+    pub fn for_goals_and_signals(focus: Focus, goals: &[Goal], _signals: SafeSignals) -> Self {
         let bytes = uuid::Uuid::new_v4().into_bytes();
-        let purpose = goals
-            .iter()
-            .copied()
-            .find(|g| matches!(g, Goal::Recommend | Goal::ExplainMargin | Goal::Review));
+        let purpose = goals.iter().copied().find(|g| {
+            matches!(
+                g,
+                Goal::Recommend | Goal::ExplainMargin | Goal::Review | Goal::Analyze
+            )
+        });
         Self::Compose(
             focus,
             std::array::from_fn(|i| b'a' + bytes[i] % 26),
@@ -233,6 +240,14 @@ impl Phase {
     }
 
     pub fn options(self, ops: &[Operation]) -> Vec<(String, usize, Claim)> {
+        self.options_with_signals(ops, SafeSignals::default())
+    }
+
+    pub fn options_with_signals(
+        self,
+        ops: &[Operation],
+        signals: SafeSignals,
+    ) -> Vec<(String, usize, Claim)> {
         let Self::Compose(focus, nonce, purpose) = self else {
             return vec![];
         };
@@ -244,6 +259,33 @@ impl Phase {
                 (Operation::Margin, Some(Goal::Review)) => [Claim::PriceMix, Claim::UnitCost],
                 (Operation::Messages, Some(Goal::Review)) => [Claim::Prevention, Claim::FollowUp],
                 (_, Some(Goal::Review)) => return vec![],
+                (Operation::Debt, Some(Goal::Analyze)) => {
+                    if signals.has(SafeSignal::BaselineCompared) {
+                        [Claim::BaselineShift, Claim::ScenarioSensitivity]
+                    } else if signals.has(SafeSignal::RepaymentScenario) {
+                        [Claim::ScenarioSensitivity, Claim::ConcentrationDriver]
+                    } else {
+                        [Claim::ConcentrationDriver, Claim::NextStepNarrow]
+                    }
+                }
+                (
+                    Operation::Profit | Operation::Margin | Operation::Revenue,
+                    Some(Goal::Analyze),
+                ) => {
+                    if signals.has(SafeSignal::CounterfactualGain)
+                        || signals.has(SafeSignal::CounterfactualGap)
+                    {
+                        [Claim::CounterfactualVariance, Claim::CostStructure]
+                    } else if signals.has(SafeSignal::UnitRatioActive) {
+                        [Claim::CostStructure, Claim::Range]
+                    } else {
+                        [Claim::CostStructure, Claim::Breakdown]
+                    }
+                }
+                (Operation::Stock | Operation::Shortage, Some(Goal::Analyze)) => {
+                    [Claim::InventoryCoverage, Claim::NextStepNarrow]
+                }
+                (_, Some(Goal::Analyze)) => [Claim::Breakdown, Claim::NextStepNarrow],
                 (Operation::Messages, Some(Goal::Recommend)) => {
                     [Claim::Prevention, Claim::FollowUp]
                 }
@@ -267,13 +309,16 @@ impl Phase {
             Self::Compose(_, _, Some(Goal::Review)) => {
                 "Choose a verification method for the abstract financial or service review. Prefer a test that can be performed with the indicated measure alone. Aging requires due dates; StressTest estimates delayed cash. PriceMix compares like products; UnitCost checks input prices. Prevention measures recurrence; FollowUp checks resolution. Return JSON with order [0], fact_0 one exact supplied ref:method, presentation Steps and relation Verification. No assertions or free text."
             }
+            Self::Compose(_, _, Some(Goal::Analyze)) => {
+                "Select an analytical framing claim strictly from the supplied ref:claim enum choices based on goals and safe structural signals (never invent numbers or free text). ScenarioSensitivity highlights repayment sensitivity; ConcentrationDriver highlights top-share concentration; CostStructure explains unit cost ratio and gross margin basis; CounterfactualVariance contrasts actual profit with benchmark margin; BaselineShift highlights change from initial selection; InventoryCoverage summarizes stock posture; NextStepNarrow proposes a follow-up drilldown. Choose presentation and relation matching the structure."
+            }
             Self::Compose(..) => {
                 "Compose the answer as JSON. order is an array of every zero-based fact index once, most relevant first. For each fact_i choose ONE exact ref:predicate from its allowed enum. Peak and Low select extreme values, Range compares bounds, Breakdown cites components, First cites a record, Coverage counts rows, Sources cites evidence, Check recommends verification, DueDate and Proof request payment follow-up. Choose presentation (SummaryFirst, TableFirst or Steps) and relation (SingleSummary, CompareMetrics, OrderVsRealization, PeriodDynamics or Verification) from goals and semantics. No free text."
             }
         }
     }
 
-    fn schema_and_end(self, ops: &[Operation]) -> String {
+    fn schema_and_end_with_signals(self, ops: &[Operation], signals: SafeSignals) -> String {
         let n = ops.len();
         match self {
             Self::Plan => serde_json::json!({
@@ -288,7 +333,7 @@ impl Phase {
             .to_string()
                 + "}}}",
             Self::Compose(..) => {
-                let options = self.options(ops);
+                let options = self.options_with_signals(ops, signals);
                 let mut props = serde_json::Map::new();
                 props.insert(
                     "order".into(),
@@ -339,7 +384,7 @@ impl Phase {
         }
     }
 
-    fn context(self, goals: &[Goal], ops: &[Operation]) -> String {
+    fn context(self, goals: &[Goal], ops: &[Operation], signals: SafeSignals) -> String {
         let mut text = if goals.len() == 1 {
             format!("goal={:?};", goals[0])
         } else {
@@ -353,7 +398,11 @@ impl Phase {
         if let Self::Compose(focus, ..) = self {
             write!(text, "focus={focus:?};").unwrap();
         }
-        let options = self.options(ops);
+        if !signals.is_empty() {
+            let sigs = signals.names().join(",");
+            write!(text, "signals={sigs};").unwrap();
+        }
+        let options = self.options_with_signals(ops, signals);
         for (i, &op) in ops.iter().enumerate() {
             write!(text, "{i}:{}", tool(op)).unwrap();
             for (choice, _, _) in options.iter().filter(|x| x.1 == i) {
@@ -371,10 +420,10 @@ fn encode(opts: PayloadOptions<'_>, phase: Phase, ops: &[Operation]) -> Result<S
     let mut body = encode_options_prefix(opts)?;
     body.push_str(phase.instructions());
     body.push_str(USER);
-    body.push_str(&phase.context(opts.goals, ops));
+    body.push_str(&phase.context(opts.goals, ops, opts.signals));
     if opts.use_json_schema {
         body.push_str(FORMAT_SCHEMA);
-        body.push_str(&phase.schema_and_end(ops));
+        body.push_str(&phase.schema_and_end_with_signals(ops, opts.signals));
     } else {
         body.push_str(FORMAT_JSON_OBJECT);
     }
@@ -421,7 +470,7 @@ impl ValidatedPayload {
             .and_then(|s| s.strip_prefix(USER))
             .ok_or_else(|| anyhow::anyhow!("invalid payload envelope"))?;
         let content = if opts.use_json_schema {
-            rest.strip_suffix(&phase.schema_and_end(ops))
+            rest.strip_suffix(&phase.schema_and_end_with_signals(ops, opts.signals))
                 .and_then(|s| s.strip_suffix(FORMAT_SCHEMA))
         } else {
             rest.strip_suffix(FORMAT_JSON_OBJECT)
@@ -436,7 +485,7 @@ impl ValidatedPayload {
             "forbidden payload content"
         );
         ensure!(
-            content == phase.context(opts.goals, ops),
+            content == phase.context(opts.goals, ops, opts.signals),
             "invalid typed fact context"
         );
         Ok(Self(text))

@@ -128,6 +128,7 @@ async fn execute(
     out.trace.intent = out.trace.plan.join(", ");
     ensure!(plan::check_keys(db, &branches).await?);
     let mut empty = 0;
+    let mut disclosure_ok = true;
     let mut parts = vec![];
     for (index, branch) in branches.iter().enumerate() {
         let q = &branch.request;
@@ -194,6 +195,7 @@ async fn execute(
         if let Err(risk) =
             engine::DisclosureGuard::evaluate(&branch.permit, &facts, &scopes, gw.min_group())
         {
+            disclosure_ok = false;
             out.privacy_summary = format!("{} Значения остаются на устройстве.", risk.summary());
         }
         scopes.extend(facts.iter().filter_map(|f| f.disclosure.scope_key.clone()));
@@ -255,7 +257,12 @@ async fn execute(
         "COMPLETE"
     }
     .into();
-    if out.trace.coverage == "COMPLETE" && branches.len() == 1 {
+    if out.trace.coverage == "PARTIAL" {
+        out.llm.mode_label = "Partial result".into();
+        out.llm.model_contribution =
+            "Часть условий или периодов не подтверждена; выполнен безопасный частичный расчёт."
+                .into();
+    } else if out.trace.coverage == "COMPLETE" && branches.len() == 1 {
         let q = &branches[0].request;
         let op = if q.semantic.recommend && q.ops.contains(&Messages) {
             Some(Messages)
@@ -268,10 +275,215 @@ async fn execute(
         };
         if let Some(op) = op {
             review(gw, id, op, out).await;
+        } else if !disclosure_ok && gw.provider() != "mock" {
+            out.llm.mode_label = "Policy blocked".into();
+            out.llm.model_contribution =
+                "Передача аналитических сигналов ограничена политикой приватности (min_group); ответ сформирован полностью локально."
+                    .into();
+        } else if disclosure_ok
+            && q.ops.len() == 1
+            && (q.semantic.scenario.is_some()
+                || q.semantic.unit_ratio.is_some()
+                || q.semantic.compare_baseline
+                || gw.is_local_loopback()
+                || (gw.provider() != "mock"
+                    && q.ops.iter().any(|o| {
+                        matches!(
+                            o,
+                            Revenue | Profit | Margin | Markup | Debt | Stock | Shortage
+                        )
+                    })))
+        {
+            analyze_safe(gw, id, q, out).await;
         }
         return Ok(Some(context));
+    } else if out.trace.coverage == "COMPLETE" {
+        out.llm.mode_label = "Local deterministic answer".into();
+        out.llm.model_contribution =
+            "Многосекционный детерминированный расчёт выполнен локально.".into();
     }
     Ok(None)
+}
+
+async fn analyze_safe(gw: &Gateway, id: Uuid, q: &Request, out: &mut LocalAnswer) {
+    use gateway::{Claim, SafeSignal, SafeSignals};
+    let mut signals = SafeSignals::default();
+    if let Some(share_m) = out
+        .sections
+        .first()
+        .and_then(|s| s.metrics.iter().find(|m| m.kind == "share"))
+        && let Ok(pct) = share_m.value.parse::<Decimal>()
+    {
+        if pct > Decimal::from(50) {
+            signals.set(SafeSignal::HighConcentration);
+        } else if pct > Decimal::ZERO {
+            signals.set(SafeSignal::ModerateConcentration);
+        }
+    }
+    if matches!(
+        q.semantic.scenario.as_ref().map(|s| &s.kind),
+        Some(engine::ScenarioKind::DebtRepayment { .. })
+    ) {
+        signals.set(SafeSignal::RepaymentScenario);
+    }
+    if q.semantic.post_filter.is_some() {
+        signals.set(SafeSignal::PostFiltered);
+    }
+    if q.semantic.unit_ratio.is_some() {
+        signals.set(SafeSignal::UnitRatioActive);
+    }
+    if q.semantic.compare_baseline {
+        signals.set(SafeSignal::BaselineCompared);
+    }
+    if out.answer.contains("отклонение: +") {
+        signals.set(SafeSignal::CounterfactualGain);
+    } else if out.answer.contains("отклонение: -") {
+        signals.set(SafeSignal::CounterfactualGap);
+    }
+    if q.is_count(Stock) || q.semantic.goals.count {
+        signals.set(SafeSignal::CountOnly);
+    }
+    if q.ops.contains(&Stock) && q.semantic.filtered() {
+        signals.set(SafeSignal::InventoryRisk);
+    }
+    if q.semantic.compare && out.structured_data.rows.len() == 2 {
+        if out.answer.contains("рост") {
+            signals.set(SafeSignal::PeriodGrowth);
+        } else if out.answer.contains("снижение") {
+            signals.set(SafeSignal::PeriodDecline);
+        }
+    }
+
+    let mut stats = GatewayCallStats::default();
+    let res = gw
+        .analyze_safe_structure(
+            id,
+            &q.ops,
+            signals,
+            &[Goal::Analyze],
+            Focus::Evidence,
+            &mut stats,
+        )
+        .await;
+    let ok = res.is_ok();
+    out.trace.validation = if ok { "VALIDATED" } else { "REJECTED" }.into();
+    out.trace.security = if stats.network_calls > 0 {
+        "TYPED_ONLY"
+    } else {
+        "LOCAL"
+    }
+    .into();
+    out.trace.decision =
+        "Аналитическая интерпретация по закрытым структурным сигналам без передачи сумм, дат и ПДн."
+            .into();
+    out.trace.audit_ids = stats.audit_ids;
+    out.trace.fallback_used = !ok;
+    let is_mock = gw.provider() == "mock";
+    let err_code = res.as_ref().err().map(gateway::classify_error);
+    let err_http = res.as_ref().err().and_then(gateway::extract_http_status);
+    out.llm = LlmMetrics {
+        provider: gw.provider().to_owned(),
+        model: gw.model().to_owned(),
+        costs_rub: stats.costs_rub.iter().filter_map(|n| n.as_f64()).collect(),
+        latency_ms: stats.latency_ms,
+        prompt_tokens: stats.prompt_tokens,
+        completion_tokens: stats.completion_tokens,
+        total_tokens: stats.total_tokens,
+        network_calls: stats.network_calls,
+        attempts: stats.attempts,
+        responses: stats.responses,
+        payload_verified: ok,
+        validated: u64::from(ok),
+        failures: stats.attempts - u64::from(ok),
+        plan_valid: false,
+        answer_valid: ok,
+        fallback: !ok,
+        source: if !ok {
+            "fallback"
+        } else if is_mock {
+            "mock"
+        } else {
+            "model"
+        }
+        .into(),
+        mode_label: if !ok {
+            if err_code == Some("provider_unavailable") {
+                "Model unavailable"
+            } else if err_code == Some("payload_blocked") {
+                "Policy blocked"
+            } else {
+                "Validation rejected"
+            }
+        } else if is_mock {
+            "Cloud verification suggestion"
+        } else if gw.is_local_loopback() {
+            "Local LLM-assisted answer"
+        } else {
+            "Cloud LLM-assisted answer"
+        }
+        .into(),
+        model_contribution: if ok {
+            "Модель выбрала аналитический фокус, уточнение допущений и следующий шаг по закрытым сигналам."
+                .into()
+        } else {
+            "Модель не подтвердила структуру; приведён проверенный локальный расчёт.".into()
+        },
+    };
+    match res {
+        Ok(comp) => {
+            if let Some(&claim) = comp.claims.first() {
+                let insight = match claim {
+                    Claim::ScenarioSensitivity => {
+                        "Аналитический фокус (чувствительность сценария): проверьте устойчивость поступления при снижении доли возврата и изменении порога отсечения контрагентов."
+                    }
+                    Claim::ConcentrationDriver => {
+                        "Аналитический фокус (концентрация базы): сопоставьте долю выбранной группы с остальной совокупностью; концентрация задолженности определяет устойчивость денежного потока."
+                    }
+                    Claim::CostStructure => {
+                        "Аналитический фокус (структура себестоимости): удельная себестоимость рассчитана на базе учётных закупочных цен номенклатуры без косвенных расходов; отдельные беззакупочные позиции учитываются с нулевой базой."
+                    }
+                    Claim::CounterfactualVariance => {
+                        "Аналитический фокус (маржинальное отклонение): различие между фактической и расчётной прибылью отражает сдвиг маржинальности или ассортимента; при необходимости детализируйте вклад по группам товаров."
+                    }
+                    Claim::BaselineShift => {
+                        "Аналитический фокус (сдвиг относительно исходной выборки): проверьте, за счёт каких исключённых участников или пересмотра ставки изменился ожидаемый результат."
+                    }
+                    Claim::InventoryCoverage => {
+                        "Аналитический фокус (складское покрытие): оцените критичные позиции по складам или проверьте потребность в дозакупке (дефицит)."
+                    }
+                    Claim::NextStepNarrow => {
+                        "Следующий шаг: сузьте выборку (топ-N / порог суммы) или сравните результат с предыдущим периодом в том же диалоге."
+                    }
+                    _ => {
+                        "Аналитический вывод сформирован по проверенным локальным данным с сохранением ограничений учётной базы."
+                    }
+                };
+                out.trace.relation = format!("{:?}", comp.relation);
+                out.trace.claims.push(BoundClaim {
+                    fact: 0,
+                    predicate: format!("{claim:?}"),
+                    metric: None,
+                    statement: insight.into(),
+                });
+                if !out.answer.contains(insight) {
+                    out.answer.push('\n');
+                    out.answer.push_str(insight);
+                    if let Some(sec) = out.sections.first_mut() {
+                        sec.summary = out.answer.clone();
+                    }
+                }
+            }
+        }
+        Err(_) => {
+            out.trace.failure_stage = Some("Analyze".into());
+            out.trace.http_status = err_http;
+            out.trace.rejection_reason = err_code.map(str::to_owned);
+            out.warnings.push(format!(
+                "{} Показан локальный расчёт без предложения модели.",
+                gateway::safe_error_message(err_code.unwrap_or("validation_failed"), err_http)
+            ));
+        }
+    }
 }
 
 async fn review(gw: &Gateway, id: Uuid, op: engine::Operation, out: &mut LocalAnswer) {
@@ -330,6 +542,21 @@ async fn review(gw: &Gateway, id: Uuid, op: engine::Operation, out: &mut LocalAn
             "model"
         }
         .into(),
+        mode_label: if !ok {
+            "Validation rejected"
+        } else if gw.provider() == "mock" {
+            "Cloud verification suggestion"
+        } else if gw.is_local_loopback() {
+            "Local LLM-assisted answer"
+        } else {
+            "Cloud LLM-assisted answer"
+        }
+        .into(),
+        model_contribution: if ok {
+            "Модель выбрала метод аналитической проверки из допустимых вариантов.".into()
+        } else {
+            "Ответ модели отклонён; показан локальный расчёт.".into()
+        },
     };
     match method {
         Ok((claim, text)) => {

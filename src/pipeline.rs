@@ -155,6 +155,13 @@ fn statement(fact: &LocalFact, claim: Claim) -> Result<String> {
             "{}\nПеред использованием сверьте результат с исходными записями.",
             fact.answer
         ),
+        ConcentrationDriver
+        | ScenarioSensitivity
+        | CostStructure
+        | CounterfactualVariance
+        | BaselineShift
+        | InventoryCoverage
+        | NextStepNarrow => fact.answer.clone(),
     };
     Ok(text)
 }
@@ -554,6 +561,11 @@ pub(crate) fn initial(q: &engine::Request, id: Uuid, gw: &gateway::Gateway) -> L
         },
         llm: LlmMetrics {
             source: "local".into(),
+            mode_label: if q.semantic.blocked {
+                "Policy blocked".into()
+            } else {
+                "Local deterministic answer".into()
+            },
             provider: gw.provider().to_owned(),
             model: gw.model().to_owned(),
             ..Default::default()
@@ -780,6 +792,31 @@ async fn run(
         failures: attempts - validated,
         plan_valid: !local,
         answer_valid,
+        mode_label: if fallback {
+            if out.trace.rejection_reason.as_deref() == Some("provider_unavailable") {
+                "Model unavailable"
+            } else if out.trace.rejection_reason.as_deref() == Some("payload_blocked") {
+                "Policy blocked"
+            } else {
+                "Validation rejected"
+            }
+        } else if clarify {
+            "Local deterministic answer"
+        } else if is_mock {
+            "Cloud verification suggestion"
+        } else if gw.is_local_loopback() {
+            "Local LLM-assisted answer"
+        } else {
+            "Cloud LLM-assisted answer"
+        }
+        .into(),
+        model_contribution: if fallback {
+            "Ответ модели отклонён; применён локальный расчёт.".into()
+        } else if !local && answer_valid {
+            "Модель выбрала порядок фактов, фокус анализа и структуру подач.".into()
+        } else {
+            "Локальный детерминированный расчёт без участия внешней модели.".into()
+        },
     };
     let policy_note = match disclosure {
         Ok(_) => "агрегат прошёл min_group",

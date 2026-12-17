@@ -22,6 +22,8 @@ export type LlmMetrics = {
   fallback: boolean
   payload_verified: boolean
   answer_valid?: boolean
+  mode_label?: string
+  model_contribution?: string
 }
 export type ProviderProfile = {
   id: string

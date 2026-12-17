@@ -113,6 +113,8 @@ pub struct LlmMetrics {
     pub failures: u64,
     pub plan_valid: bool,
     pub answer_valid: bool,
+    pub mode_label: String,
+    pub model_contribution: String,
 }
 
 // Only this projection crosses the authenticated local HTTP boundary.

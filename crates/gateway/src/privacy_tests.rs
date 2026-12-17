@@ -12,6 +12,7 @@ fn default_opts() -> PayloadOptions<'static> {
         polza: None,
         use_json_schema: true,
         goals: &[Goal::Result],
+        signals: SafeSignals::default(),
     }
 }
 
@@ -126,5 +127,33 @@ proptest! {
         let mut body = plan();
         body.insert_str(offset % (body.len() + 1), &extra);
         prop_assert!(!validate(body));
+    }
+}
+
+#[test]
+fn safe_signals_payload_never_admits_canaries_or_raw_values() {
+    let mut signals = SafeSignals::default();
+    signals.set(SafeSignal::HighConcentration);
+    signals.set(SafeSignal::RepaymentScenario);
+    let phase = Phase::for_goals_and_signals(Focus::Evidence, &[Goal::Analyze], signals);
+    let opts = PayloadOptions {
+        goals: &[Goal::Analyze],
+        signals,
+        ..default_opts()
+    };
+    let payload = ValidatedPayload::new(opts, phase, &[Debt]).unwrap();
+    let wire = payload.text();
+    assert!(wire.contains("signals=HighConcentration,RepaymentScenario;"));
+    for canary in ["2026", "CANARY", "ООО Ромашка", "1234", "dGVzdA==", "4142"] {
+        assert!(!wire.contains(canary));
+        assert!(
+            ValidatedPayload::check(
+                wire.replace("HighConcentration", canary),
+                opts,
+                phase,
+                &[Debt]
+            )
+            .is_err()
+        );
     }
 }

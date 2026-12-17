@@ -146,12 +146,17 @@ pub(super) enum CloudProvider {
 pub(super) struct MockProvider;
 
 impl MockProvider {
-    fn complete(&self, phase: Phase, ops: &[engine::Operation]) -> CompletionMeta {
+    pub(super) fn complete(
+        &self,
+        phase: Phase,
+        ops: &[engine::Operation],
+        signals: crate::SafeSignals,
+    ) -> CompletionMeta {
         let order: Vec<_> = (0..ops.len()).collect();
         let content = match phase {
             Phase::Plan => json!({"order":order,"focus":"Evidence"}).to_string(),
             Phase::Compose(..) => {
-                let options = phase.options(ops);
+                let options = phase.options_with_signals(ops, signals);
                 let mut obj = serde_json::Map::new();
                 obj.insert("order".into(), json!(order));
                 for i in 0..ops.len() {
@@ -838,6 +843,7 @@ impl CloudProvider {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn complete(
         &self,
         journal: &Journal,
@@ -845,10 +851,11 @@ impl CloudProvider {
         body: &ValidatedPayload,
         phase: Phase,
         ops: &[engine::Operation],
+        signals: crate::SafeSignals,
         stats: &mut GatewayCallStats,
     ) -> Result<CompletionMeta> {
         let remote = match self {
-            Self::Mock(mock) => return Ok(mock.complete(phase, ops)),
+            Self::Mock(mock) => return Ok(mock.complete(phase, ops, signals)),
             Self::Remote(remote) => remote,
         };
         let started = Instant::now();

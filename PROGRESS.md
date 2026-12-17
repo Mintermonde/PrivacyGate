@@ -6,6 +6,8 @@ B. Проведён read-only аудит структуры и целостно�
 
 C. Реализован композиционный модуль типизированных выражений `crates/engine/src/expr.rs` (`Expr`, `ExprEnv`, `apply_scenario`, копеечная выверка остатка). Обобщён парсинг числительных, дробей (`четверть`/`половина`/`треть`/`a/b`), процентов, удельных отношений (`на каждые N ₽ выручки`), контрфактов маржи и пост-сценарных предикатов с инверсией отрицаний в `semantic.rs` / `intake.rs`. Расширены `dialogue::Context` (`BaselineSnapshot`) и `plan::Obligation` (`DerivedRatio`, `Scenario`, `Counterfactual`, `PostFilter`, `BaselineComparison`). В `accounting::inventory()` убрана избыточная выгрузка таблицы при чистом `Count`. Зафиксированы [docs/ANALYTICAL_ENGINE.md](docs/ANALYTICAL_ENGINE.md) и [docs/SEMANTIC_IR.md](docs/SEMANTIC_IR.md). Подтверждены `engine` (34/34), `gateway` (33/33), `privacygate` (`rc7_tests` R01–R03 + Stock count + non-COMPLETE PASS) и `semantic.mjs` (185/185).
 
+D–E. Расширен закрытый словарь LLM (`SafeSignal`, `Goal::Analyze`, 7 аналитических вариантов `Claim`) с проверкой побайтовой грамматики в `ValidatedPayload::check` и жёсткой блокировкой `DisclosureGuard` до сети (`Policy blocked` для узких выборок с ПДн). Реализован сравнительный прогон `Mock` vs `Ollama qwen3:8b` (`0` fallback, `6` чистых записей аудита, `0` утечек, токены 162–181 вх. / 45–53 вых., 1.2–4.4 с; [docs/LLM_INTELLIGENCE_REPORT.md](docs/LLM_INTELLIGENCE_REPORT.md)). Обновлены `model.rs`, `pipeline.rs`, `report.rs` и `frontend/src/Security.tsx` (явные `mode_label`, `model_contribution`, неподтверждённые `obligations`). Добавлены тесты канареек Base64/hex/split-token (`intake.rs`, `privacy_tests.rs`). Зафиксирована [docs/SECURITY_ARCHITECTURE.md](docs/SECURITY_ARCHITECTURE.md).
+
 ---
 
 # Iteration 10 · RC.6

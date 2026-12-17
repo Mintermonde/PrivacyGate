@@ -58,7 +58,7 @@ impl<'de> Deserialize<'de> for Presentation {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Goal {
     Result,
     Compare,
@@ -68,6 +68,65 @@ pub enum Goal {
     ExplainMargin,
     CustomerTotals,
     Review,
+    Analyze,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u16)]
+pub enum SafeSignal {
+    HighConcentration = 1 << 0,
+    ModerateConcentration = 1 << 1,
+    RepaymentScenario = 1 << 2,
+    PostFiltered = 1 << 3,
+    CounterfactualGain = 1 << 4,
+    CounterfactualGap = 1 << 5,
+    UnitRatioActive = 1 << 6,
+    PeriodGrowth = 1 << 7,
+    PeriodDecline = 1 << 8,
+    ZeroCostCaveat = 1 << 9,
+    CountOnly = 1 << 10,
+    BaselineCompared = 1 << 11,
+    InventoryRisk = 1 << 12,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SafeSignals(pub u16);
+
+impl SafeSignals {
+    pub fn set(&mut self, sig: SafeSignal) {
+        self.0 |= sig as u16;
+    }
+
+    pub fn has(self, sig: SafeSignal) -> bool {
+        (self.0 & (sig as u16)) != 0
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub fn names(self) -> Vec<&'static str> {
+        use SafeSignal::*;
+        [
+            (HighConcentration, "HighConcentration"),
+            (ModerateConcentration, "ModerateConcentration"),
+            (RepaymentScenario, "RepaymentScenario"),
+            (PostFiltered, "PostFiltered"),
+            (CounterfactualGain, "CounterfactualGain"),
+            (CounterfactualGap, "CounterfactualGap"),
+            (UnitRatioActive, "UnitRatioActive"),
+            (PeriodGrowth, "PeriodGrowth"),
+            (PeriodDecline, "PeriodDecline"),
+            (ZeroCostCaveat, "ZeroCostCaveat"),
+            (CountOnly, "CountOnly"),
+            (BaselineCompared, "BaselineCompared"),
+            (InventoryRisk, "InventoryRisk"),
+        ]
+        .into_iter()
+        .filter(|(s, _)| self.has(*s))
+        .map(|(_, label)| label)
+        .collect()
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -96,6 +155,13 @@ pub enum Claim {
     StressTest,
     PriceMix,
     UnitCost,
+    ConcentrationDriver,
+    ScenarioSensitivity,
+    CostStructure,
+    CounterfactualVariance,
+    BaselineShift,
+    InventoryCoverage,
+    NextStepNarrow,
 }
 
 impl Focus {
@@ -158,6 +224,15 @@ pub struct Composition {
 }
 
 fn validate_answer(text: &str, phase: Phase, ops: &[Operation]) -> Result<Composition> {
+    validate_answer_with_signals(text, phase, ops, SafeSignals::default())
+}
+
+fn validate_answer_with_signals(
+    text: &str,
+    phase: Phase,
+    ops: &[Operation],
+    signals: SafeSignals,
+) -> Result<Composition> {
     let raw: serde_json::Value = decode(text)?;
     let obj = raw
         .as_object()
@@ -193,7 +268,7 @@ fn validate_answer(text: &str, phase: Phase, ops: &[Operation]) -> Result<Compos
         );
     }
 
-    let options = phase.options(ops);
+    let options = phase.options_with_signals(ops, signals);
     let mut fact_claims = Vec::with_capacity(ops.len());
     for i in 0..ops.len() {
         let key = format!("fact_{i}");
@@ -836,11 +911,28 @@ impl Gateway {
         })
     }
 
+    pub fn is_local_loopback(&self) -> bool {
+        self.profile().id == "ollama"
+    }
+
     async fn request(
         &self,
         id: Uuid,
         phase: Phase,
         ops: &[Operation],
+        goals: &[Goal],
+        stats: &mut GatewayCallStats,
+    ) -> Result<CompletionMeta> {
+        self.request_with_signals(id, phase, ops, SafeSignals::default(), goals, stats)
+            .await
+    }
+
+    async fn request_with_signals(
+        &self,
+        id: Uuid,
+        phase: Phase,
+        ops: &[Operation],
+        signals: SafeSignals,
         goals: &[Goal],
         stats: &mut GatewayCallStats,
     ) -> Result<CompletionMeta> {
@@ -958,6 +1050,7 @@ impl Gateway {
             polza,
             use_json_schema,
             goals,
+            signals,
         };
         let payload = match ValidatedPayload::new(opts, phase, ops) {
             Ok(payload) => payload,
@@ -969,7 +1062,7 @@ impl Gateway {
         let start = std::time::Instant::now();
         let result = self
             .provider
-            .complete(&self.journal, id, &payload, phase, ops, stats)
+            .complete(&self.journal, id, &payload, phase, ops, signals, stats)
             .await;
         stats.latency_ms += start.elapsed().as_millis() as u64;
         if let Ok(meta) = &result {
@@ -1016,6 +1109,22 @@ impl Gateway {
         let phase = Phase::for_goals(focus, goals);
         let meta = self.request(id, phase, ops, goals, stats).await?;
         validate_answer(&meta.content, phase, ops)
+    }
+
+    pub async fn analyze_safe_structure(
+        &self,
+        id: Uuid,
+        ops: &[Operation],
+        signals: SafeSignals,
+        goals: &[Goal],
+        focus: Focus,
+        stats: &mut GatewayCallStats,
+    ) -> Result<Composition> {
+        let phase = Phase::for_goals_and_signals(focus, goals, signals);
+        let meta = self
+            .request_with_signals(id, phase, ops, signals, goals, stats)
+            .await?;
+        validate_answer_with_signals(&meta.content, phase, ops, signals)
     }
 
     pub async fn plan_with_context(

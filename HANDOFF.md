@@ -1,14 +1,15 @@
 # RC.7 · iteration-11
 
-**Текущий этап:** Stage C завершён, переход к Stage D (интеллектуальная полезность LLM и безопасная семантическая проекция).  
+**Текущий этап:** Stages D–E завершены, переход к Stage F (независимая матрица приёмки: ≥50 реальная БД, ≥50 синтетика, ≥1000 генеративных, ≥20 мутационных, Argus, Playwright).  
 **Базовый коммит:** `12ddf2f` (от `iteration-10`).  
-**Ключевые документы этапов A–C:** [docs/RC7_ARCHITECTURE_AUDIT.md](docs/RC7_ARCHITECTURE_AUDIT.md), [docs/DATA_INTEGRITY_AUDIT.md](docs/DATA_INTEGRITY_AUDIT.md), [docs/METRIC_DEFINITIONS.md](docs/METRIC_DEFINITIONS.md), [docs/INDEPENDENT_ORACLE_REPORT.md](docs/INDEPENDENT_ORACLE_REPORT.md), [docs/ANALYTICAL_ENGINE.md](docs/ANALYTICAL_ENGINE.md), [docs/SEMANTIC_IR.md](docs/SEMANTIC_IR.md).
+**Ключевые документы этапов A–E:** [docs/RC7_ARCHITECTURE_AUDIT.md](docs/RC7_ARCHITECTURE_AUDIT.md), [docs/DATA_INTEGRITY_AUDIT.md](docs/DATA_INTEGRITY_AUDIT.md), [docs/METRIC_DEFINITIONS.md](docs/METRIC_DEFINITIONS.md), [docs/INDEPENDENT_ORACLE_REPORT.md](docs/INDEPENDENT_ORACLE_REPORT.md), [docs/ANALYTICAL_ENGINE.md](docs/ANALYTICAL_ENGINE.md), [docs/SEMANTIC_IR.md](docs/SEMANTIC_IR.md), [docs/LLM_INTELLIGENCE_REPORT.md](docs/LLM_INTELLIGENCE_REPORT.md), [docs/SECURITY_ARCHITECTURE.md](docs/SECURITY_ARCHITECTURE.md).
 
 ## План этапов RC.7
 - **A (done):** Архитектурный аудит RC.6 и фиксация первопричин R01–R06.
 - **B (done):** Read-only аудит структуры и целостности БД + независимый Python `Decimal` Oracle (`54/54`, `51/51`, `1000/1000`).
 - **C (done):** Универсальный композиционный движок выражений (`Expr`), раздельные знаменатели, структурный контекст диалога, проверка `R01–R03` и `semantic.mjs` (185/185).
-- **D (next):** Содержательная безопасная проекция и композиция LLM + контур локального IR-ассистирования с валидацией.
+- **D–E (done):** Содержательная безопасная проекция (`SafeSignal`, `Goal::Analyze`), честный замер `Mock` vs `Ollama qwen3:8b`, закрытие ложных `COMPLETE`, статусы `Inspector` и canary-тесты.
+- **F (next):** Матрица независимой приёмки (реальная БД, синтетика, генеративные, мутационные, Argus 73/73, Playwright `--workers=1`, Vitest, `native`).
 - **D:** Содержательная безопасная проекция и композиция LLM + контур локального IR-ассистирования с валидацией.
 - **E:** Исключение ложных `COMPLETE`, подавление лишних таблиц при `Count`, статусы `Inspector`.
 - **F:** Независимая приёмка (≥50 реальная БД локально, ≥50 синтетика, ≥1000 генеративных, ≥20 мутационных, Argus, Playwright, Rust/Vitest).

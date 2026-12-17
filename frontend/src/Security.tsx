@@ -58,7 +58,7 @@ function Trace({ result, audit }: { result: Result; audit: (request: string) => 
         <dt>Выбранный план</dt><dd><Steps values={trace.plan} /></dd>
         <dt>Локальные операции</dt><dd><Steps values={trace.operations} /></dd>
         <dt>Решение политики</dt><dd><strong>{trace.decision}</strong><p className="mt-1 text-muted">{result.privacy_summary}</p></dd>
-        <dt>Полнота запроса</dt><dd>{trace.coverage || "Не оценивалась"}</dd>
+        <dt>Полнота и статус ответа</dt><dd>{trace.coverage || "Не оценивалась"}{trace.obligations?.some(o => !o.satisfied) ? ` · не подтверждено: ${trace.obligations.filter(o => !o.satisfied).map(o => `${o.operation}:${o.requirement}`).join(", ")}` : ""}</dd>
         {trace.execution && <>
           <dt>Исполнение</dt><dd>{trace.execution}</dd>
           <dt>Проверка ответа модели</dt><dd>{trace.validation}</dd>
@@ -67,7 +67,8 @@ function Trace({ result, audit }: { result: Result; audit: (request: string) => 
         {!!trace.obligations?.length && <><dt>Проверка условий</dt><dd>
           <Steps values={trace.obligations.map(o => `${o.branch+1}. ${o.operation}: ${o.requirement} — ${o.satisfied ? "подтверждено" : "не подтверждено"}`)} />
         </dd></>}
-        <dt>Источник и сеть</dt><dd>{result.llm?.source || "Не указан"} · сетевых запросов: {result.llm?.network_calls ?? "нет сведений"}</dd>
+        <dt>Режим ИИ и сеть</dt><dd>{result.llm?.mode_label || result.llm?.source || "Local deterministic answer"}{result.llm?.provider ? ` (${result.llm.provider}${result.llm.model ? ` · ${result.llm.model}` : ""})` : ""} · сетевых запросов: {result.llm?.network_calls ?? 0}</dd>
+        {result.llm?.model_contribution ? <><dt>Вклад модели</dt><dd>{result.llm.model_contribution}</dd></> : null}
         <dt>Утверждения и fallback</dt><dd>{trace.fallback_used
           ? `Использован локальный fallback (${trace.failure_stage ?? "этап"}${trace.http_status ? ` · HTTP ${trace.http_status}` : ""}: ${trace.rejection_reason ? `${rejectionLabel[trace.rejection_reason] ?? trace.rejection_reason} [${trace.rejection_reason}]` : "ошибка"})`
           : !result.llm?.network_calls ? (result.llm?.source === "mock" ? "Симулятор без вызова модели" : "Модель не вызывалась")
