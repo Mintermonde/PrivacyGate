@@ -1,16 +1,21 @@
 # RC.8 · iteration-12
 
-**Текущий этап:** Stage A завершён, переход к Stages B–C (Cloud-first семантическая архитектура + композиционный движок с независимыми фильтрами и `Orders JOIN Debt`).  
-**Базовый коммит:** `f4f7508` (от `iteration-11`, RC.7).  
-**Ключевые документы RC.8:** [docs/RC8_ARCHITECTURE_AUDIT.md](docs/RC8_ARCHITECTURE_AUDIT.md).
+**Текущий этап:** Собрана и локально проверена `PrivacyGate Desktop v1.0.0-rc.8`; итоговый статус **PARTIAL** из-за ограничений текущей среды (нет Python, Ollama, `.private/uchebnye-dannye/company.sqlite` и `.git`).  
+**Базовый коммит:** `f4f7508` (от `iteration-11`, RC.7) / контрольные точки `b4e85f2`, `57f386a`, `a6c9b9b`.  
+**Релизные артефакты (`dist/v1.0.0-rc.8/`):** `desktop/PrivacyGate.exe`, `desktop/WebView2Loader.dll`, `PrivacyGate-1.0.0-rc.8-x64.zip`, `SHA256SUMS.txt`.  
+**Ключевые документы RC.8:** [docs/RC8_ARCHITECTURE_AUDIT.md](docs/RC8_ARCHITECTURE_AUDIT.md), [docs/RC8_ACCEPTANCE_REPORT.md](docs/RC8_ACCEPTANCE_REPORT.md), [docs/PRIVACY_EXPLANATION.md](docs/PRIVACY_EXPLANATION.md), [RELEASE_NOTES.md](RELEASE_NOTES.md).
 
 ## План этапов RC.8
 - **A (done):** Архитектурный аудит RC.7 и точное установление причин 11 дефектов.
-- **B (next):** Cloud-first Semantic Architecture (`CloudSemanticRequest` + `SafeEvidenceBundle` + содержательный планировщик и проверяемый аналитический синтез LLM).
-- **C:** Универсальный вычислительный движок (независимые фильтры, `Orders JOIN Debt`, закупочная стоимость vs дефицит, аудит `NULL`/`0` цен, маржинальные/затратные сценарии).
-- **D–E:** Полноценное наследование контекста диалога (включая `PARTIAL` и смену формата), аналитический вывод (факты / вычисления / гипотезы / рекомендации / пробелы).
-- **F–H:** Независимый SQL+Oracle аудит (`NULL` vs `0` vs N/A), безопасность и канарейки новых каналов, типизированные `column_units` в `Grid`, компактные таблицы и дедупликация предупреждений.
-- **I–K:** Сравнение `Local` vs `Ollama` vs `Polza` (в пределах бюджета), holdout-тесты обобщения, полный прогон, сборка `v1.0.0-rc.8` EXE/ZIP и push `iteration-12`.
+- **B (done):** Cloud-first Semantic Architecture (`SafeSemanticRequest` + `SafeEvidenceBundle` + проверяемый аналитический синтез LLM).
+- **C (done):** Универсальный вычислительный движок (независимые фильтры, `Orders JOIN Debt`, закупочная стоимость vs дефицит, исправление `ORDER_FILTER`, аудит `NULL`/`0` цен, маржинальные/затратные сценарии).
+- **D–E (done):** Полноценное наследование контекста диалога (включая `PARTIAL` и смену формата), аналитический вывод (факты / вычисления / гипотезы / рекомендации / пробелы).
+- **F–H (done):** Независимая проверка (`semantic.mjs` 185/185, `composite.mjs mock` 12/12, Node BigInt Oracle 58/58, loopback LLM 0 утечек 16/16), типизированные `column_units` в `Grid`, компактные таблицы и дедупликация предупреждений.
+- **I–K (partial):** Сборка `v1.0.0-rc.8` EXE/ZIP/SHA-256 и `release-smoke.ps1` (3/3 WebView2) пройдены; **осталось выполнить на машине приёмки с Python, Ollama, `.private/uchebnye-dannye/company.sqlite` и git-репозиторием**:
+  1. `python scripts/rc8_acceptance.py --provider both` (с живой `Ollama qwen3:8b`);
+  2. `python scripts/oracle.py --synthetic-suite --real-db .private/uchebnye-dannye/company.sqlite --generative 1000 --seed 20261217` и `python scripts/mutation_test.py`;
+  3. `scripts/local-acceptance.ps1 -Provider mock` и `-Provider ollama` (`Argus 73/73` на реальной БД);
+  4. Перенести изменения в git-клон ветки `iteration-12`, проверить `git diff --staged` и выполнить `commit` + `push` в `iteration-12` (без merge в `main`).
 
 ---
 

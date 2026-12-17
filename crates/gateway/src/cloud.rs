@@ -619,7 +619,26 @@ pub(crate) fn mock_synthesis_response(bundle: &SafeEvidenceBundle) -> String {
         .iter()
         .map(|p| p.token.as_str())
         .collect();
-    let primary = tokens.first().copied().unwrap_or("{{F0}}");
+    let primary_spec = bundle
+        .placeholders
+        .iter()
+        .find(|p| {
+            !matches!(
+                p.role,
+                EvidenceRole::PeriodTarget
+                    | EvidenceRole::PeriodReference
+                    | EvidenceRole::NullCostCount
+                    | EvidenceRole::ZeroCostCount
+            )
+        })
+        .or_else(|| bundle.placeholders.first());
+    let primary = primary_spec.map_or("{{F0}}", |p| p.token.as_str());
+    let only_audit_counts = primary_spec.is_some_and(|p| {
+        matches!(
+            p.role,
+            EvidenceRole::NullCostCount | EvidenceRole::ZeroCostCount
+        )
+    });
     let joined = tokens.join(", ");
     let headline = format!("Итоговый расчёт по подтверждённым показателям: {joined}.");
     let facts: Vec<String> = bundle
@@ -628,12 +647,24 @@ pub(crate) fn mock_synthesis_response(bundle: &SafeEvidenceBundle) -> String {
         .take(5)
         .map(|p| format!("Подтверждён показатель ({:?}): {}.", p.role, p.token))
         .collect();
-    let analysis = format!(
-        "Аналитический разбор опирается строго на проверенные агрегаты ({primary}); различия показателей отражают структуру операций без смешения знаменателей."
-    );
-    let hypotheses = vec![format!(
-        "Гипотеза для проверки: проверьте вклад ключевых позиций и структуру ассортимента, формирующих {primary}."
-    )];
+    let analysis = if only_audit_counts {
+        format!(
+            "Аналитический разбор зафиксировал ограничения полноты по служебным проверкам цен ({primary}); часть итоговых показателей не может быть подтверждена до устранения пробелов."
+        )
+    } else {
+        format!(
+            "Аналитический разбор опирается строго на проверенные агрегаты ({primary}); различия показателей отражают структуру операций без смешения знаменателей."
+        )
+    };
+    let hypotheses = vec![if only_audit_counts {
+        format!(
+            "Гипотеза для проверки: проверьте заполнение закупочных цен и связей строк заказов (счётчик проверки: {primary})."
+        )
+    } else {
+        format!(
+            "Гипотеза для проверки: проверьте вклад ключевых позиций и структуру ассортимента, формирующих {primary}."
+        )
+    }];
     let recommendations = if bundle.wants_recommendation || bundle.wants_risks {
         vec![format!(
             "Рекомендация: детализируйте драйверы {primary} и выполните дополнительную проверку качества исходных цен и оплат."

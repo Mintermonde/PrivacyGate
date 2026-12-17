@@ -430,10 +430,15 @@ fn intent(s: &str) -> Vec<Operation> {
         push(&mut ops, Sales);
     }
 
+    static ORDER_FILTER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:заказ\w*|сум\w+\s+заказ\w*)\s+(?:не\s+(?:менее|более|меньше|больше|ниже|выше)|свыше|более|больше|менее|меньше|выше|ниже|превыша\w+|от\s+\d|>=|<=|>|<|≥|≤)").unwrap()
+    });
     let order_scoped =
         largest || messages || invoice || debt || shortage || reconciliation || reminder;
-    let order_filter = has(&["при заказ", "по заказ", "заказам"])
-        || (has(&["заказ"]) && has(&["свыше", "более", "больше", "менее", "меньше"]));
+    let order_filter = ORDER_FILTER.is_match(s)
+        || (has(&["сумм"])
+            && has(&["заказ"])
+            && has(&["свыше", "более", "больше", "менее", "меньше"]));
     if (!order_scoped || counts.contains(&Orders) || order_filter)
         && has(&["заказ", "сс-", "ип-", "истори покуп"])
         && (ops.is_empty()
