@@ -65,6 +65,24 @@ fn statement(fact: &LocalFact, claim: Claim) -> Result<String> {
             .join("; ")
     };
     let text = match claim {
+        Prevention | FollowUp => {
+            let Some(top) = fact.rows.first() else {
+                return Ok(fact.answer.clone());
+            };
+            let action = if claim == Prevention {
+                top.get(2)
+                    .ok_or_else(|| anyhow::anyhow!("missing action"))?
+                    .as_str()
+            } else {
+                "Связаться с заявителями и проверить результат после обработки обращения."
+            };
+            format!("{}\n{}: {action}", fact.answer, top[0])
+        }
+        Efficiency => fact.answer.clone(),
+        EfficiencyBasis => format!(
+            "{} Критерий: валовая прибыль / выручка × 100%.",
+            fact.answer
+        ),
         Range | Peak | Low | Breakdown => {
             let col = fact
                 .metric
@@ -233,10 +251,7 @@ fn bind(
             Operation::Revenue | Operation::Average | Operation::Profit
         )
     });
-    if (plan.relation == Relation::OrderVsRealization || (has_orders && has_realizations))
-        && !out.clarification_required
-        && answers.len() > 1
-    {
+    if has_orders && has_realizations && !out.clarification_required && answers.len() > 1 {
         answers.push(
             "Примечание: выручка и средний чек рассчитаны по проведённым реализациям, а количество заказов — по проведённым заказам клиентов за указанный период."
                 .into(),
@@ -338,13 +353,16 @@ fn validate_fact(q: &engine::Request, op: Operation, f: &LocalFact) -> Option<&'
     {
         return Some("Не все причины или меры представлены.");
     }
-    if matches!(op, Revenue | Profit | Average | Margin | Markup) && ir.group == Group::Period {
+    if matches!(op, Revenue | Profit | Average | Margin | Markup | Trend)
+        && ir.group == Group::Period
+    {
         let label = match op {
             Revenue => "Выручка",
             Profit => "Валовая прибыль",
             Average => "Средний чек",
             Margin => "Маржинальность",
-            _ => "Наценка",
+            Markup => "Наценка",
+            _ => "Период",
         };
         if !has(label)
             || op == Profit && ir.cost && !has("Себестоимость")
@@ -354,15 +372,45 @@ fn validate_fact(q: &engine::Request, op: Operation, f: &LocalFact) -> Option<&'
         {
             return Some("Не подтверждены все финансовые показатели и выводы.");
         }
-        if periods.iter().any(|(a, b)| {
-            !f.rows
-                .iter()
-                .any(|r| r[0] == format!("{a} — {b}") || r[0] == a[..7] && a[..7] == b[..7])
-        }) {
+        if !q.text.contains("по месяц")
+            && !q.text.contains("помесяч")
+            && periods.iter().any(|(a, b)| {
+                !f.rows
+                    .iter()
+                    .any(|r| r[0] == format!("{a} — {b}") || r[0] == a[..7] && a[..7] == b[..7])
+            })
+        {
             return Some("Сравнение неполное: проверьте наличие записей за каждый период.");
         }
         if f.rows.iter().flatten().any(|v| v == "не определено") {
             return Some("Часть показателей не определена: нулевой знаменатель.");
+        }
+        if periods.len() == 2 && f.rows.len() == 2 && f.metric == Some(1) {
+            for j in 1..f.columns.len() {
+                if !f.columns[j].starts_with("Изменение") {
+                    continue;
+                }
+                let k = if f.columns[j - 1].starts_with("Количество") {
+                    1
+                } else {
+                    j - 1
+                };
+                let parse = |s: &str| s.split_whitespace().next()?.parse::<Decimal>().ok();
+                let (Some(a), Some(b), Some(d)) = (
+                    parse(&f.rows[0][k]),
+                    parse(&f.rows[1][k]),
+                    parse(&f.rows[1][j]),
+                ) else {
+                    return Some("Не подтверждена динамика показателей.");
+                };
+                let delta = &f.rows[1][j];
+                if (b - a - d).abs() > Decimal::new(1, 2)
+                    || !delta.contains('%') && !delta.contains("не определён")
+                    || op == Margin && !delta.contains("п.п.")
+                {
+                    return Some("Не подтверждены единицы или значения изменения.");
+                }
+            }
         }
     }
     if matches!(op, Stock | Orders | Debt | Messages)
@@ -425,8 +473,15 @@ pub async fn ask(
     if q.periods.len() > 1 && q.op_periods.is_empty() {
         push_goal(&mut goals, Goal::Compare);
     }
+    if q.semantic.recommend && q.semantic.group == engine::Group::Reason {
+        push_goal(&mut goals, Goal::Recommend);
+    } else if q.semantic.explain && q.ops.contains(&Operation::Margin) && q.periods.len() == 2 {
+        push_goal(&mut goals, Goal::ExplainMargin);
+    } else if q.semantic.group == engine::Group::Customer && q.ops.contains(&Operation::Orders) {
+        push_goal(&mut goals, Goal::CustomerTotals);
+    }
     let has_non_count_op = q.ops.iter().any(|&op| !q.is_count(op));
-    if goals.is_empty() || (q.ops.len() > 1 && has_non_count_op) {
+    if goals.is_empty() || (q.ops.len() > 1 && has_non_count_op && goals.len() < 4) {
         let mut combined = vec![Goal::Result];
         for g in goals {
             push_goal(&mut combined, g);
@@ -708,6 +763,32 @@ pub fn audit_entries(raw: &str) -> Result<Vec<AuditEntry>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn coverage_rejects_correct_fact_about_wrong_entity_or_subset() {
+        let today = "2026-12-01".parse().unwrap();
+        let q = engine::parse(
+            "Пять клиентов по сумме заказов, телефоны и почта".into(),
+            today,
+        );
+        let mut f = LocalFact::table(&["Заказ", "Дата", "Сумма"], &[]);
+        f.rows = vec![vec!["A".into(), "B".into(), "50".into()]];
+        f.metric = Some(2);
+        f.matched = Some(1);
+        assert!(statement(&f, Claim::First).is_ok());
+        assert!(validate_fact(&q, Operation::Orders, &f).is_some());
+        let q = engine::parse("Остатки ниже 10 по возрастанию".into(), today);
+        let mut f = LocalFact::table(&["На конец дня", "Склад", "Товар", "Остаток"], &[]);
+        f.rows = ["9", "8"]
+            .map(|v| vec![today.to_string(), "S".into(), "P".into(), v.into()])
+            .to_vec();
+        f.metric = Some(3);
+        f.matched = Some(2);
+        assert!(validate_fact(&q, Operation::Stock, &f).is_some());
+        f.rows.reverse();
+        assert!(validate_fact(&q, Operation::Stock, &f).is_none());
+        f.rows[1][3] = "10".into();
+        assert!(validate_fact(&q, Operation::Stock, &f).is_some());
+    }
     #[test]
     fn model_predicates_change_the_conclusion_without_changing_the_evidence() {
         let mut f = LocalFact::table(&["Период", "Выручка"], &["test"]);

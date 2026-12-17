@@ -64,6 +64,9 @@ pub enum Goal {
     Compare,
     Rank,
     Count,
+    Recommend,
+    ExplainMargin,
+    CustomerTotals,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -84,6 +87,10 @@ pub enum Claim {
     Check,
     DueDate,
     Proof,
+    Prevention,
+    FollowUp,
+    Efficiency,
+    EfficiencyBasis,
 }
 
 impl Focus {
@@ -993,7 +1000,7 @@ impl Gateway {
         focus: Focus,
         stats: &mut GatewayCallStats,
     ) -> Result<Composition> {
-        let phase = Phase::compose(focus);
+        let phase = Phase::for_goals(focus, goals);
         let meta = self.request(id, phase, ops, goals, stats).await?;
         validate_answer(&meta.content, phase, ops)
     }

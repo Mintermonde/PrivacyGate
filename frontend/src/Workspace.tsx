@@ -71,6 +71,7 @@ export function Workspace({ chat, notices, report, dismiss, prefs, health, quest
       client.invalidateQueries({ queryKey: ["history"] })
       client.invalidateQueries({ queryKey: ["chats"] })
       client.invalidateQueries({ queryKey: ["audit"] })
+      client.invalidateQueries({ queryKey: ["security"] })
       edit("")
     },
     onError: error => {
@@ -104,7 +105,7 @@ export function Workspace({ chat, notices, report, dismiss, prefs, health, quest
     try {
       if (attachment.size > 16384) throw new Error()
       const text = new TextDecoder("utf-8", { fatal: true }).decode(await attachment.arrayBuffer())
-      const next = [input.current?.value, text].filter(Boolean).join("\n")
+      const next = [input.current?.value, `⟦Файл⟧${text.replaceAll("⟦", "[")}⟦Конец файла⟧\n`].filter(Boolean).join("\n")
       if (!input.current) return
       if (!text.trim() || text.includes("\0") || next.length > 4096) throw new Error()
       fill(next)
@@ -240,12 +241,18 @@ function AnswerText({ text }: { text: string }) {
   return <div aria-live="polite" className="answer-text reading">{blocks}</div>
 }
 
+function cellValue(title: string, value: string) {
+  if (!/^-?\d+(\.\d+)?$/.test(value) || !/[₽%]|^Сальдо|^Сумма$/.test(title)) return value
+  const [whole, fraction] = value.split(".")
+  return whole.replace(/\B(?=(\d{3})+(?!\d))/g, "\u00a0") + (fraction ? `,${fraction}` : "") + (title.includes("%") ? " %" : " ₽")
+}
+
 function Answer({ report, result, inspect, source, fill, origin }: Links & { report: (text: string) => void; origin?: string; result: Result; fill: (text: string) => void }) {
   const [details, setDetails] = useState(!result.database_id)
   const { columns, rows } = result.structured_data
   const chart = columns.length === 2 && rows.length > 1 && rows.length <= 20 &&
     rows.every(row => /^-?\d+([.,]\d+)?$/.test(row[1]) && Number.isFinite(Number(row[1].replace(",", "."))))
-  if (result.status === "blocked" || result.status === "unsupported") {
+  if (result.status === "unsupported") {
     return <SystemMessage text={[result.answer, ...result.warnings].filter(Boolean).join("\n") || "Запрос не выполнен."} />
   }
   return <div className="response">
@@ -257,7 +264,7 @@ function Answer({ report, result, inspect, source, fill, origin }: Links & { rep
       {result.warnings.map((w, index) => <SystemMessage key={index} text={w} />)}
       {(result.clarification_required || result.status === "clarify") &&
         <Button variant="outline" onClick={() => fill(result.question)}>Уточнить вопрос</Button>}
-      {columns.length > 0 && <GridTable columns={columns} rows={rows} label="Результаты" />}
+      {columns.length > 0 && <GridTable columns={columns} rows={rows.map(row => row.map((v, i) => cellValue(columns[i], v)))} label="Результаты" />}
       {chart && <Suspense fallback={<Loading />}><Chart title={columns[1]} rows={rows} /></Suspense>}
       {result.local_sources.length > 0 && <div className="row flex-wrap">
         <span className="text-muted">Источники:</span>

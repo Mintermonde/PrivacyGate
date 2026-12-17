@@ -203,8 +203,7 @@ async fn orders(db: &SqlitePool, q: &Request, largest: bool) -> Result<LocalFact
         Operation::Orders
     };
     let (from, to) = q.range_for(op);
-    let rows = sqlx::query(
-        "
+    let sql = "
         SELECT o.Number, substr(o.Date,1,10) AS day, c.Description, coalesce(o.Статус,'') AS status,
                cast(o.СуммаДокумента AS TEXT) AS amount,
                coalesce(c.КонтактноеЛицо,'') AS contact, coalesce(c.Телефон,'') AS phone
@@ -215,16 +214,49 @@ async fn orders(db: &SqlitePool, q: &Request, largest: bool) -> Result<LocalFact
           AND substr(o.Date,1,10) BETWEEN ?1 AND ?2
           AND (?3 IS NULL OR o.Организация_Key=?3) AND (?4 IS NULL OR c.Ref_Key=?4)
           AND (?5 IS NULL OR o.Number=?5) AND c.ТипКонтрагента LIKE ?6
-        ORDER BY o.Date DESC, o.Number",
-    )
-    .bind(from)
-    .bind(to)
-    .bind(&q.org)
-    .bind(&q.customer)
-    .bind(&q.order)
-    .bind(customer_kind(q))
-    .fetch_all(db)
-    .await?;
+        ORDER BY o.Date DESC, o.Number";
+    if !largest && q.is_count(op) && q.periods_for(op).len() > 1 {
+        let mut f = LocalFact::table(
+            &["Период", "Проведено заказов", "Изменение (заказы)"],
+            &[ORDERS, CUSTOMERS],
+        );
+        let mut previous = None;
+        let mut matched = 0;
+        for (start, end) in q.periods_for(op) {
+            let n: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM ({sql})"))
+                .bind(start)
+                .bind(end)
+                .bind(&q.org)
+                .bind(&q.customer)
+                .bind(&q.order)
+                .bind(customer_kind(q))
+                .fetch_one(db)
+                .await?;
+            matched += n as usize;
+            let diff = previous.replace(Decimal::from(n)).map_or_else(
+                || "—".into(),
+                |before| crate::accounting::change(before, n.into()),
+            );
+            f.rows.push(vec![
+                crate::accounting::period_label(q, op, start, end),
+                n.to_string(),
+                diff,
+            ]);
+        }
+        f.matched = Some(matched);
+        f.metric = Some(1);
+        f.answer = format!("Проведено заказов за выбранные периоды: {matched}.");
+        return Ok(f);
+    }
+    let rows = sqlx::query(sql)
+        .bind(from)
+        .bind(to)
+        .bind(&q.org)
+        .bind(&q.customer)
+        .bind(&q.order)
+        .bind(customer_kind(q))
+        .fetch_all(db)
+        .await?;
     let mut fact = LocalFact::table(
         &["Заказ", "Дата", "Контрагент", "Статус", "Сумма"],
         &[ORDERS, CUSTOMERS],
@@ -536,6 +568,17 @@ async fn ledger(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFact
             add(&mut total, b.net.abs())?;
         }
         fact.answer = format!("{label}: {total:.2} ₽. Контрагентов: {}.", selected.len());
+        if let Some(limit) = q.limit {
+            let mut shown = Decimal::ZERO;
+            for b in selected.iter().take(limit) {
+                add(&mut shown, b.net.abs())?;
+            }
+            fact.answer = format!(
+                "Показано контрагентов: {}. Сумма по ним: {shown:.2} ₽. По всей выборке: {total:.2} ₽ ({} контрагентов).",
+                fact.rows.len(),
+                selected.len()
+            );
+        }
         return Ok(fact);
     }
     let b = &selected[0];
@@ -976,6 +1019,35 @@ mod tests {
                 ('6','A5','2030-12-04',1,0,'y','a','open',300);
         ").execute(&db).await?;
         Ok(db)
+    }
+
+    #[tokio::test]
+    async fn customer_ties_missing_contacts_and_having() -> Result<()> {
+        let db = fixture().await?;
+        sqlx::raw_sql(
+            "UPDATE Catalog_Контрагенты SET Телефон=NULL WHERE Ref_Key='b';
+          UPDATE Document_ЗаказКлиента SET СуммаДокумента='200.20' WHERE Ref_Key='3';",
+        )
+        .execute(&db)
+        .await?;
+        let mut q = crate::parse(
+            "Первые пять клиентов по сумме заказов не менее 200, телефон и почта".into(),
+            "2030-12-31".parse()?,
+        );
+        q.org = Some("x".into());
+        let f = run(&db, &q, Operation::Orders).await?;
+        assert_eq!(f.rows.len(), 2);
+        assert_eq!(f.rows[0][0], "Alpha");
+        assert_eq!(f.rows[1], ["Beta", "нет данных", "нет данных", "200.20"]);
+        let q = crate::parse(
+            "Сравни количество заказов и выручку за ноябрь и декабрь 2030 года".into(),
+            "2030-12-31".parse()?,
+        );
+        let f = run(&db, &q, Operation::Orders).await?;
+        assert_eq!(f.rows[0][1], "0");
+        assert_eq!(f.rows[1][1], "4");
+        assert!(f.rows[1][2].contains("не определён"));
+        Ok(())
     }
 
     #[tokio::test]

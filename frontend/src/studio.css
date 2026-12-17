@@ -140,6 +140,8 @@ kbd { font: 500 11px var(--font-sans); color: var(--color-muted); margin-left: a
 .stream { padding: 36px 0 22px; position: relative; z-index: -1; }
 .bubble { margin-left: auto; width: fit-content; max-width: 70%; padding: 10px 16px; background: #1a1a1c; white-space: pre-wrap; border-radius: 22px; overflow-wrap:anywhere; }
 .response { display: grid; grid-template-columns: minmax(0,1fr); gap: 14px; margin: 14px 0 34px; line-height: 1.75; }
+.response [role="region"] { max-height: 48vh; }
+.response td { min-width: 7rem; }
 .shell[data-theme=light] .bubble { background:#ebecef; }
 .answer-text { overflow-wrap:anywhere; white-space:pre-wrap; }
 .answer-text > * + * { margin-top:.96em; }

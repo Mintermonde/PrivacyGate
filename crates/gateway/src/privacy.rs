@@ -6,7 +6,7 @@ use std::fmt::Write;
 #[derive(Clone, Copy)]
 pub(super) enum Phase {
     Plan,
-    Compose(Focus, [u8; 12]),
+    Compose(Focus, [u8; 12], Option<Goal>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -216,18 +216,39 @@ fn encode_options_prefix(opts: PayloadOptions<'_>) -> Result<String> {
 
 impl Phase {
     pub fn compose(focus: Focus) -> Self {
+        Self::for_goals(focus, &[])
+    }
+
+    pub fn for_goals(focus: Focus, goals: &[Goal]) -> Self {
         let bytes = uuid::Uuid::new_v4().into_bytes();
-        Self::Compose(focus, std::array::from_fn(|i| b'a' + bytes[i] % 26))
+        let purpose = goals
+            .iter()
+            .copied()
+            .find(|g| matches!(g, Goal::Recommend | Goal::ExplainMargin));
+        Self::Compose(
+            focus,
+            std::array::from_fn(|i| b'a' + bytes[i] % 26),
+            purpose,
+        )
     }
 
     pub fn options(self, ops: &[Operation]) -> Vec<(String, usize, Claim)> {
-        let Self::Compose(focus, nonce) = self else {
+        let Self::Compose(focus, nonce, purpose) = self else {
             return vec![];
         };
         let tag = std::str::from_utf8(&nonce).unwrap();
         let mut options = Vec::new();
         for (i, &op) in ops.iter().enumerate() {
-            for claim in focus.allowed(op) {
+            let choices = match (op, purpose) {
+                (Operation::Messages, Some(Goal::Recommend)) => {
+                    [Claim::Prevention, Claim::FollowUp]
+                }
+                (Operation::Margin, Some(Goal::ExplainMargin)) => {
+                    [Claim::Efficiency, Claim::EfficiencyBasis]
+                }
+                _ => focus.allowed(op),
+            };
+            for claim in choices {
                 options.push((format!("{tag}{i}:{claim:?}"), i, claim));
             }
         }

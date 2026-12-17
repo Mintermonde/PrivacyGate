@@ -12,6 +12,29 @@ use wiremock::{
 struct Scratch(PathBuf);
 
 #[test]
+fn advice_is_scoped_to_message_analysis() {
+    use engine::Operation::{Margin, Messages};
+    let phase = Phase::for_goals(Focus::Evidence, &[Goal::Recommend]);
+    let choices = phase.options(&[Margin, Messages]);
+    assert!(
+        choices
+            .iter()
+            .any(|(_, i, c)| *i == 1 && *c == Claim::Prevention)
+    );
+    assert!(
+        !choices
+            .iter()
+            .any(|(_, i, c)| *i == 0 && *c == Claim::Prevention)
+    );
+    assert!(
+        !Phase::compose(Focus::Evidence)
+            .options(&[Messages])
+            .iter()
+            .any(|(_, _, c)| *c == Claim::Prevention)
+    );
+}
+
+#[test]
 fn rc5_budget_persists_across_attempts_and_models() {
     let dir = Scratch::new();
     let mut body = json!({"model":"qwen/qwen4-35b-a3b","max_tokens":512,

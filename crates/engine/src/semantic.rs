@@ -218,4 +218,34 @@ pub(crate) fn refine(q: &mut Request) {
         q.unsupported
             .push("Рекомендации доступны для анализа обращений.".into());
     }
+    if ir.compare && q.periods.len() > 1 && q.op_periods.is_empty() {
+        q.periods.sort();
+    }
+    if has(&["сравни", "изменение", "изменения"])
+        && ir.group == Group::Period
+        && q.periods.len() < 2
+        && !has(&[
+            "по месяц",
+            "помесяч",
+            "по дням",
+            "по годам",
+            "по квартал",
+            "организац",
+            "компани",
+            "между",
+        ])
+    {
+        q.clarify = Some("Уточните два периода сравнения или временную группировку.".into());
+    }
+    if ir.explain && !(ir.group == Group::Reason || q.ops.contains(&Margin) && q.periods.len() == 2)
+    {
+        q.unsupported
+            .push("Причинное объяснение не подтверждено имеющимися данными.".into());
+    }
+    if has(&["по алфавит", "по названи", "по имени", "сортируй по дате"])
+        && (ir.filtered() || ir.group == Group::Customer)
+    {
+        q.clarify =
+            Some("Поддерживается сортировка по числовому показателю. Уточните порядок.".into());
+    }
 }

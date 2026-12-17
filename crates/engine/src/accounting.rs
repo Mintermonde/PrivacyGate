@@ -130,7 +130,7 @@ fn bucket(q: &Request, op: Operation) -> &'static str {
     }
 }
 
-fn period_label(q: &Request, op: Operation, from: &str, to: &str) -> String {
+pub(crate) fn period_label(q: &Request, op: Operation, from: &str, to: &str) -> String {
     if q.periods_for(op).is_empty() {
         "Всё время".into()
     } else if let (Ok(a), Ok(b)) = (
@@ -147,7 +147,7 @@ fn period_label(q: &Request, op: Operation, from: &str, to: &str) -> String {
     }
 }
 
-fn change(before: Decimal, now: Decimal) -> String {
+pub(crate) fn change(before: Decimal, now: Decimal) -> String {
     let delta = now - before;
     let mut result = money(delta);
     if let Some(percent) = (delta * Decimal::ONE_HUNDRED).checked_div(before) {
