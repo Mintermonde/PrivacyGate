@@ -282,7 +282,8 @@ impl DisclosureGuard {
         {
             return Err(DisclosureRisk::NotAggregate);
         }
-        if !intent.categories().is_empty() || facts.iter().any(|f| f.disclosure.has_pii_scope) {
+        let has_pii_category = intent.categories().iter().any(|c| c != "Финансовые данные");
+        if has_pii_category || facts.iter().any(|f| f.disclosure.has_pii_scope) {
             return Err(DisclosureRisk::DirectPiiPresent);
         }
         let min_group_size = facts

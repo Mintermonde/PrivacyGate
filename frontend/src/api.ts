@@ -21,6 +21,7 @@ export type LlmMetrics = {
   failures: number
   fallback: boolean
   payload_verified: boolean
+  plan_valid?: boolean
   answer_valid?: boolean
   mode_label?: string
   model_contribution?: string
@@ -138,6 +139,14 @@ export type ConnectionTestResult = {
   completion_tokens?: number | null
   message: string
 }
+export type ColumnUnit = "text" | "rubles" | "percent" | "percent_points" | "count" | "quantity" | "date"
+export type Grid = {
+  columns: string[]
+  column_units?: ColumnUnit[]
+  detail_columns?: number[]
+  no_table?: boolean
+  rows: string[][]
+}
 export type Policy = { version: string; description: string; min_group: number }
 export type Result = {
   database_id?: string
@@ -147,8 +156,8 @@ export type Result = {
   question: string
   status: "ok" | "clarify" | "unsupported" | "blocked" | "partial"
   answer: string
-  structured_data: { columns: string[]; rows: string[][] }
-  sections?: { title: string; summary: string; grid: Result["structured_data"]; metrics: {kind:string;value:string;unit:string}[] }[]
+  structured_data: Grid
+  sections?: { title: string; summary: string; grid: Grid; metrics: {kind:string;value:string;unit:string}[] }[]
   local_sources: string[]
   warnings: string[]
   clarification_required: boolean

@@ -166,12 +166,34 @@ fn statement(fact: &LocalFact, claim: Claim) -> Result<String> {
     Ok(text)
 }
 
-fn merge_grid(grid: &mut Grid, fact_cols: Vec<String>, fact_rows: Vec<Vec<String>>) {
+fn unit_tag(u: engine::ColumnUnit) -> String {
+    match u {
+        engine::ColumnUnit::Text => "text",
+        engine::ColumnUnit::Rubles => "rubles",
+        engine::ColumnUnit::Percent => "percent",
+        engine::ColumnUnit::PercentPoints => "percent_points",
+        engine::ColumnUnit::Count => "count",
+        engine::ColumnUnit::Quantity => "quantity",
+        engine::ColumnUnit::Date => "date",
+    }
+    .into()
+}
+
+fn merge_grid(
+    grid: &mut Grid,
+    fact_cols: Vec<String>,
+    fact_units: Vec<engine::ColumnUnit>,
+    fact_details: Vec<usize>,
+    fact_rows: Vec<Vec<String>>,
+) {
     if fact_cols.is_empty() || fact_rows.is_empty() {
         return;
     }
+    let unit_tags: Vec<String> = fact_units.into_iter().map(unit_tag).collect();
     if grid.columns.is_empty() {
         grid.columns = fact_cols;
+        grid.column_units = unit_tags;
+        grid.detail_columns = fact_details;
         grid.rows.extend(fact_rows);
         return;
     }
@@ -185,7 +207,13 @@ fn merge_grid(grid: &mut Grid, fact_cols: Vec<String>, fact_rows: Vec<Vec<String
         let mut row = vec!["—".to_owned(); grid.columns.len()];
         row[0] = fact_rows[0][0].clone();
         row.extend(fact_rows.into_iter().next().unwrap().into_iter().skip(1));
-        grid.columns.extend(fact_cols.into_iter().skip(1));
+        for (idx, col) in fact_cols.into_iter().enumerate().skip(1) {
+            grid.columns.push(col);
+            if !grid.column_units.is_empty() {
+                grid.column_units
+                    .push(unit_tags.get(idx).cloned().unwrap_or_else(|| "text".into()));
+            }
+        }
         grid.rows[0].resize(grid.columns.len(), "—".into());
         grid.rows.push(row);
         grid.rows.sort_by(|a, b| a[0].cmp(&b[0]));
@@ -193,13 +221,18 @@ fn merge_grid(grid: &mut Grid, fact_cols: Vec<String>, fact_rows: Vec<Vec<String
     }
     if grid.rows.len() == 1 && fact_rows.len() == 1 {
         let skip = usize::from(dated);
-        for (col, val) in fact_cols
+        for (idx, (col, val)) in fact_cols
             .into_iter()
             .zip(fact_rows.into_iter().next().unwrap())
+            .enumerate()
             .skip(skip)
         {
             if !grid.columns.contains(&col) {
                 grid.columns.push(col);
+                if !grid.column_units.is_empty() {
+                    grid.column_units
+                        .push(unit_tags.get(idx).cloned().unwrap_or_else(|| "text".into()));
+                }
                 grid.rows[0].push(val);
             }
         }
@@ -214,8 +247,12 @@ fn merge_grid(grid: &mut Grid, fact_cols: Vec<String>, fact_rows: Vec<Vec<String
             .zip(&fact_rows)
             .all(|(a, b)| a.first() == b.first())
     {
-        for col in fact_cols.iter().skip(1) {
+        for (idx, col) in fact_cols.iter().enumerate().skip(1) {
             grid.columns.push(col.clone());
+            if !grid.column_units.is_empty() {
+                grid.column_units
+                    .push(unit_tags.get(idx).cloned().unwrap_or_else(|| "text".into()));
+            }
         }
         for (dst, src) in grid.rows.iter_mut().zip(fact_rows) {
             dst.extend(src.into_iter().skip(1));
@@ -256,13 +293,23 @@ pub(crate) fn bind(
         } else if !fact.answer.is_empty() && !answers.contains(&fact.answer) {
             answers.push(fact.answer.clone());
         }
-        out.warnings.extend(fact.warnings);
+        for w in fact.warnings {
+            if !out.warnings.contains(&w) {
+                out.warnings.push(w);
+            }
+        }
         for source in fact.sources {
             if !out.local_sources.contains(&source) {
                 out.local_sources.push(source)
             }
         }
-        merge_grid(&mut out.structured_data, fact.columns, fact.rows);
+        merge_grid(
+            &mut out.structured_data,
+            fact.columns,
+            fact.column_units,
+            fact.detail_columns,
+            fact.rows,
+        );
     }
     let has_orders = ops.contains(&Operation::Orders);
     let has_realizations = ops.iter().any(|op| {
@@ -447,6 +494,7 @@ pub(crate) fn validate_fact(
             && (q.is_count(Stock) || ir.goals.count)
             && q.limit.is_none()
             && has("Количество позиций"))
+        && !(op == Debt && ir.customer_orders_debt_join)
     {
         if f.rows.len() != n.min(q.limit.unwrap_or(n)) {
             return Some("Количество строк не соответствует отбору и лимиту.");

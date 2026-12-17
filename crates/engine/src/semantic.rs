@@ -63,6 +63,24 @@ pub enum Sort {
     Desc,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetricTarget {
+    Default,
+    OrdersSum,
+    OrdersCount,
+    Debt,
+    StockQty,
+    Revenue,
+    Profit,
+    Margin,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetricFilter {
+    pub target: MetricTarget,
+    pub pred: Predicate,
+}
+
 #[derive(Default, Clone)]
 pub struct Semantics {
     pub ambiguous_profit: bool,
@@ -75,12 +93,19 @@ pub struct Semantics {
     // Decimal bounds, true means inclusive. Never serialized.
     lower: Option<(Decimal, bool)>,
     upper: Option<(Decimal, bool)>,
+    pub metric_filters: Vec<MetricFilter>,
     pub phone: bool,
     pub email: bool,
     pub delivery: bool,
     pub recommend: bool,
     pub explain: bool,
+    pub wants_risks: bool,
+    pub wants_compact: bool,
+    pub wants_no_table: bool,
     pub cost: bool,
+    pub cost_price_audit: bool,
+    pub counterfactual_cost_structure: bool,
+    pub customer_orders_debt_join: bool,
     pub compare: bool,
     pub blocked: bool,
     pub scenario: Option<ScenarioSpec>,
@@ -107,6 +132,11 @@ impl Semantics {
         let (n, _) = self.lower.as_mut().or(self.upper.as_mut())?;
         *n = n.checked_mul(Decimal::from(2))?;
         Some(())
+    }
+
+    pub(crate) fn replace_bounds_from(&mut self, other: &Self) {
+        self.lower = other.lower;
+        self.upper = other.upper;
     }
 }
 
@@ -135,10 +165,26 @@ pub(crate) fn refine(q: &mut Request) {
         "совет",
         "как улучш",
         "предложи",
+        "что сделать",
+        "какие действия",
     ]);
-    ir.explain = has(&["объясни", "почему", "эффективн", "обосну"]);
+    ir.explain = has(&["объясни", "почему", "эффективн", "обосну", "в чем причин"]);
+    ir.wants_risks = has(&["риск", "уязвим", "опасн", "слаб мест", "узкие мест"]);
+    ir.wants_compact = has(&["кратко", "коротко", "компакт", "основн"]);
+    ir.wants_no_table = has(&["без таблиц", "только текст", "словами без таблиц"]);
     ir.compare = has(&["сравн", "изменени", "прирост", "динамик", "разниц"]) || q.periods.len() > 1;
-    ir.cost = s.contains("себестоим") && !q.ops.contains(&Markup);
+    ir.cost_price_audit = has(&[
+        "закупочн",
+        "нулев цен",
+        "отсутств цен",
+        "не заполнен",
+        "без закупоч",
+        "проверь цен",
+    ]);
+    ir.cost = (s.contains("себестоим")
+        || ir.cost_price_audit
+        || has(&["структур затрат", "структуры затрат"]))
+        && !q.ops.contains(&Markup);
     ir.goals.share = has(&[
         "долю",
         "доля",
@@ -332,15 +378,73 @@ pub(crate) fn refine(q: &mut Request) {
         };
         let op = cap[1].split_whitespace().last().unwrap();
         let neg = cap[1].starts_with("не ");
-        if (suffix == "%" && !q.ops.contains(&Margin))
-            || (suffix.starts_with("руб") || suffix == "₽")
-                && (q.ops.contains(&Stock)
-                    || q.ops.contains(&Margin)
-                    || ir.aggregate == Aggregate::Count)
-            || (suffix.starts_with("единиц") || suffix == "шт")
-                && !q.ops.contains(&Stock)
-                && ir.aggregate != Aggregate::Count
+        let m0 = cap.get(0).unwrap();
+        let win_start = bound_source[..m0.start()]
+            .char_indices()
+            .rev()
+            .nth(48)
+            .map_or(0, |(i, _)| i);
+        let ctx_win = &bound_source[win_start..m0.start()];
+        let target = if ctx_win.contains("долг")
+            || ctx_win.contains("задолж")
+            || ctx_win.contains("должн")
         {
+            MetricTarget::Debt
+        } else if ctx_win.contains("заказ") {
+            if (suffix == "шт" || suffix.starts_with("единиц") || (suffix.is_empty() && scale == 1))
+                && ctx_win.contains("числ")
+                || ctx_win.contains("количеств")
+                || ctx_win.contains("заказов") && suffix.is_empty() && scale == 1
+            {
+                MetricTarget::OrdersCount
+            } else {
+                MetricTarget::OrdersSum
+            }
+        } else if ctx_win.contains("остат")
+            || ctx_win.contains("склад")
+            || ctx_win.contains("товар")
+            || suffix == "шт"
+            || suffix.starts_with("единиц")
+        {
+            MetricTarget::StockQty
+        } else if ctx_win.contains("выруч") {
+            MetricTarget::Revenue
+        } else if ctx_win.contains("прибыл") {
+            MetricTarget::Profit
+        } else if ctx_win.contains("марж") || ctx_win.contains("рентаб") || suffix == "%"
+        {
+            MetricTarget::Margin
+        } else {
+            MetricTarget::Default
+        };
+        let unit_bad = match target {
+            MetricTarget::StockQty | MetricTarget::OrdersCount => {
+                suffix.starts_with("руб") || suffix == "₽" || suffix == "%"
+            }
+            MetricTarget::Margin => {
+                suffix.starts_with("руб")
+                    || suffix == "₽"
+                    || suffix.starts_with("единиц")
+                    || suffix == "шт"
+            }
+            MetricTarget::Debt
+            | MetricTarget::OrdersSum
+            | MetricTarget::Revenue
+            | MetricTarget::Profit => {
+                suffix == "%" || suffix.starts_with("единиц") || suffix == "шт"
+            }
+            MetricTarget::Default => {
+                (suffix == "%" && !q.ops.contains(&Margin))
+                    || (suffix.starts_with("руб") || suffix == "₽")
+                        && (q.ops.contains(&Stock)
+                            || q.ops.contains(&Margin)
+                            || ir.aggregate == Aggregate::Count)
+                    || (suffix.starts_with("единиц") || suffix == "шт")
+                        && !q.ops.contains(&Stock)
+                        && ir.aggregate != Aggregate::Count
+            }
+        };
+        if unit_bad {
             q.clarify = Some(
                 "Уточните единицу порога: рубли, количество или проценты согласно показателю."
                     .into(),
@@ -350,43 +454,84 @@ pub(crate) fn refine(q: &mut Request) {
             || op.starts_with("превыша"))
             ^ neg;
         let inclusive = neg || matches!(op, ">=" | "<=" | "≥" | "≤");
-        let bound = if lower { &mut ir.lower } else { &mut ir.upper };
-        if bound.is_none_or(|(old, _)| if lower { value > old } else { value < old }) {
-            *bound = Some((value, inclusive));
-        } else if let Some((old, eq)) = bound
-            && *old == value
-        {
-            *eq &= inclusive;
+        let cmp = match (lower, inclusive) {
+            (true, false) => CmpOp::Gt,
+            (true, true) => CmpOp::Ge,
+            (false, false) => CmpOp::Lt,
+            (false, true) => CmpOp::Le,
+        };
+        ir.metric_filters.push(MetricFilter {
+            target,
+            pred: Predicate {
+                target: ValueTarget::BaseMetric,
+                op: cmp,
+                value,
+            },
+        });
+    }
+    let distinct_targets: std::collections::BTreeSet<u8> = ir
+        .metric_filters
+        .iter()
+        .map(|f| match f.target {
+            MetricTarget::OrdersSum | MetricTarget::OrdersCount => 1,
+            MetricTarget::Debt => 2,
+            MetricTarget::StockQty => 3,
+            MetricTarget::Revenue => 4,
+            MetricTarget::Profit => 5,
+            MetricTarget::Margin => 6,
+            MetricTarget::Default => 0,
+        })
+        .filter(|&x| x != 0)
+        .collect();
+    if distinct_targets.len() <= 1 {
+        for mf in &ir.metric_filters {
+            let lower = matches!(mf.pred.op, CmpOp::Gt | CmpOp::Ge);
+            let inclusive = matches!(mf.pred.op, CmpOp::Ge | CmpOp::Le);
+            let value = mf.pred.value;
+            let bound = if lower { &mut ir.lower } else { &mut ir.upper };
+            if bound.is_none_or(|(old, _)| if lower { value > old } else { value < old }) {
+                *bound = Some((value, inclusive));
+            } else if let Some((old, eq)) = bound
+                && *old == value
+            {
+                *eq &= inclusive;
+            }
         }
+    } else if distinct_targets.contains(&1) && distinct_targets.contains(&2) {
+        ir.customer_orders_debt_join = true;
+        ir.group = Group::Customer;
+        q.ops = vec![Debt];
     }
     if let (Some((a, l)), Some((b, u))) = (ir.lower, ir.upper)
         && (a > b || a == b && !(l && u))
     {
         q.clarify = Some("Уточните пороги: условия противоречат друг другу.".into());
     }
+    let cross_domain =
+        q.ops.contains(&Stock) && q.ops.iter().any(|op| !matches!(op, Stock | Shortage));
     if ir.filtered() && s.contains(" или ") {
         q.clarify = Some(
             "Какой из альтернативных порогов применять? Объединение через «или» не поддерживается."
                 .into(),
         );
     } else if ir.filtered()
+        && !ir.customer_orders_debt_join
+        && !cross_domain
         && (q.ops.len() != 1 || !matches!(ir.group, Group::ItemWarehouse | Group::Customer))
     {
         q.clarify = Some("К какому сгруппированному показателю относится порог?".into());
     } else if matches!(ir.group, Group::Customer | Group::Reason)
+        && !ir.customer_orders_debt_join
         && q.periods.len() > 1
         && q.op_periods.is_empty()
     {
         q.clarify = Some("За какой один период построить рейтинг групп?".into());
     } else if q.ops.contains(&Stock)
         && !ir.filtered()
+        && distinct_targets.is_empty()
         && has(&["критическ", "низк", "меньше", "менее", "больше", "более"])
     {
         q.clarify = Some("Какой числовой остаток считать критическим?".into());
-    }
-    if ir.recommend && ir.group != Group::Reason {
-        q.unsupported
-            .push("Рекомендации доступны для анализа обращений.".into());
     }
     if ir.compare && q.periods.len() > 1 && q.op_periods.is_empty() && ir.scenario.is_none() {
         q.periods.sort();
@@ -407,13 +552,6 @@ pub(crate) fn refine(q: &mut Request) {
         ])
     {
         q.clarify = Some("Уточните два периода сравнения или временную группировку.".into());
-    }
-    if ir.explain
-        && !(matches!(ir.group, Group::Reason | Group::Customer)
-            || q.ops.contains(&Margin) && q.periods.len() == 2)
-    {
-        q.unsupported
-            .push("Причинное объяснение не подтверждено имеющимися данными.".into());
     }
     if has(&["по алфавит", "по названи", "по имени", "сортируй по дате"])
         && (ir.filtered() || ir.group == Group::Customer)
@@ -682,26 +820,41 @@ fn extract_scenarios_and_ratios(q: &mut Request) {
         "какой была бы прибыл",
         "какая была бы прибыл",
         "какой бы была прибыл",
+        "гипотетическ",
+        "при сохранени",
+        "прежней структур",
+        "структуре затрат",
+        "структуры затрат",
+        "при доле затрат",
+        "при уровне затрат",
         "при марже",
         "при рентабельност",
         "если бы марж",
         "если бы рентабельн",
+        "если бы себестоимост",
         "какая выручка понадоби",
     ]);
     if counterfactual_hit {
         static REF_PERIOD_RE: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(
-                r"(?:при\s+(?:марж\w*|рентабельност\w*)|(?:марж\w*|рентабельност\w*)\s+(?:за\s+)?|уровн\w*\s+)([^,.;?]+)",
+                r"(?:при\s+(?:марж\w*|рентабельност\w*)|(?:марж\w*|рентабельност\w*)\s+(?:за\s+)?|уровн\w*\s+|структур\w*\s+(?:затрат|себестоим\w*)\s+(?:за\s+)?)([^,.;?]+)",
             )
             .unwrap()
         });
+        let mut sorted_periods = q.periods.clone();
+        sorted_periods.sort();
+        let ref_today = q
+            .periods
+            .first()
+            .and_then(|(a, _)| chrono::NaiveDate::parse_from_str(a, "%Y-%m-%d").ok())
+            .unwrap_or(q.today);
         let ref_period = REF_PERIOD_RE
             .captures(s)
-            .and_then(|c| crate::dates::periods(&c[1], q.today))
+            .and_then(|c| crate::dates::periods(&c[1], ref_today))
             .and_then(|v| v.into_iter().next())
             .or_else(|| {
-                if q.periods.len() >= 2 {
-                    Some(q.periods[0].clone())
+                if sorted_periods.len() >= 2 {
+                    Some(sorted_periods[0].clone())
                 } else {
                     None
                 }
@@ -711,13 +864,17 @@ fn extract_scenarios_and_ratios(q: &mut Request) {
             .iter()
             .find(|p| ref_period.as_ref().is_none_or(|rp| *p != rp))
             .cloned()
-            .or_else(|| q.periods.last().cloned());
+            .or_else(|| sorted_periods.last().cloned());
         let metric = if has(&["какая выручка", "сколько выручки понадоб", "нужна выручка"])
         {
             CounterfactualTarget::RevenueForRefProfit
         } else {
             CounterfactualTarget::ProfitAtRefMargin
         };
+        if has(&["структур", "затрат", "себестоим"]) {
+            q.semantic.cost = true;
+            q.semantic.counterfactual_cost_structure = true;
+        }
         q.semantic.scenario = Some(ScenarioSpec {
             kind: ScenarioKind::MarginCounterfactual {
                 metric,

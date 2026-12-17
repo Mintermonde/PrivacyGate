@@ -305,9 +305,6 @@ async fn people(db: &SqlitePool, q: &mut Request, text: &str) -> anyhow::Result<
         }
         return Ok(());
     }
-    if !names.is_empty() {
-        mark(q, "ФИО / наименование");
-    }
     let sql = if employee {
         "SELECT s.Ref_Key,s.Description,'',p.Телефон,'',CAST(p.ИНН AS TEXT),p.СНИЛС
          FROM Catalog_Сотрудники s LEFT JOIN Catalog_ФизическиеЛица p ON p.Ref_Key=s.ФизическоеЛицо_Key"
@@ -386,6 +383,9 @@ async fn people(db: &SqlitePool, q: &mut Request, text: &str) -> anyhow::Result<
     }
     if matches.is_empty() && !entity_clue {
         return Ok(());
+    }
+    if !names.is_empty() {
+        mark(q, "ФИО / наименование");
     }
     let none_found = matches.is_empty();
     if employee {

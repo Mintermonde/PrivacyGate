@@ -144,29 +144,49 @@ pub fn resolve_turn(input: Request, context: Option<&Context>) -> Result<Vec<Req
             "почт",
         ])
         && s.split_whitespace().count() <= 6;
+    let analytical_followup = context.is_some()
+        && input.ops.is_empty()
+        && (input.semantic.wants_risks
+            || input.semantic.recommend
+            || input.semantic.explain
+            || input.semantic.wants_no_table
+            || input.semantic.wants_compact
+            || has(&[
+                "почему",
+                "объясни",
+                "риск",
+                "рекоменд",
+                "без таблиц",
+                "с сальдо",
+                "подробн",
+                "детальн",
+                "гипотез",
+            ]));
     let scenario_rate_in_input = crate::semantic::parse_fraction_or_percent(s);
-    let has_anaphora_or_delta = (input.ops.is_empty()
-        && (has(&[
-            " их ",
-            "их общ",
-            " они ",
-            "оставь",
-            "убери",
-            "исключи",
-            "увелич",
-            "уменьш",
-            "удвой",
-            "то же сам",
-            "такую же",
-            "такой же",
-            "первоначальн",
-            "исходн",
-            "посчитай то же",
-            "а если",
-            "если они",
-            "теперь",
-        ]) || input.semantic.post_filter.is_some()
-            || scenario_rate_in_input.is_some()))
+    let has_anaphora_or_delta = analytical_followup
+        || (input.ops.is_empty()
+            && (has(&[
+                " их ",
+                "их общ",
+                " они ",
+                "оставь",
+                "убери",
+                "исключи",
+                "увелич",
+                "уменьш",
+                "удвой",
+                "то же сам",
+                "такую же",
+                "такой же",
+                "первоначальн",
+                "исходн",
+                "посчитай то же",
+                "а если",
+                "если они",
+                "теперь",
+                "измени порог",
+            ]) || input.semantic.post_filter.is_some()
+                || scenario_rate_in_input.is_some()))
         || [
             "а теперь",
             "оставь",
@@ -207,10 +227,25 @@ pub fn resolve_turn(input: Request, context: Option<&Context>) -> Result<Vec<Req
     }
     let ctx = context
         .ok_or("К какому результату относится уточнение? Сначала выполните запрос в этом чате.")?;
-    if ctx.requests.len() != 1 {
+    if ctx.requests.len() > 1 {
+        if analytical_followup && input.unsupported.is_empty() {
+            let mut updated = ctx.requests.clone();
+            for req in &mut updated {
+                req.semantic.explain |= input.semantic.explain;
+                req.semantic.recommend |= input.semantic.recommend;
+                req.semantic.wants_risks |= input.semantic.wants_risks;
+                req.semantic.wants_compact |= input.semantic.wants_compact;
+                req.semantic.wants_no_table |= input.semantic.wants_no_table;
+            }
+            return Ok(updated);
+        }
         return Err("Уточните один раздел предыдущего отчёта и показатель.".into());
     }
     let mut q = ctx.requests[0].clone();
+    if !choose && !pending {
+        q.unsupported = input.unsupported.clone();
+        q.semantic.uncaptured_formula = input.semantic.uncaptured_formula;
+    }
     if (s.starts_with("убери ") || s.starts_with("исключи "))
         && q.ops == [Orders]
         && q.semantic.group == Group::Customer
@@ -395,12 +430,51 @@ pub fn resolve_turn(input: Request, context: Option<&Context>) -> Result<Vec<Req
         q.semantic.goals.share |= input.semantic.goals.share;
         changed = true;
     }
-    if !changed
-        || input.semantic.filtered()
-        || input
+    if analytical_followup {
+        q.semantic.explain |= input.semantic.explain;
+        q.semantic.recommend |= input.semantic.recommend;
+        q.semantic.wants_risks |= input.semantic.wants_risks;
+        q.semantic.wants_compact |= input.semantic.wants_compact;
+        q.semantic.wants_no_table |= input.semantic.wants_no_table;
+        if has(&["с сальдо", "подробн", "детальн"]) {
+            q.semantic.wants_compact = false;
+        }
+        changed = true;
+    }
+    let mut merged_ops = false;
+    if (s.starts_with("добавь") || has(&["добавь"]))
+        && !input.ops.is_empty()
+        && matches!(q.semantic.group, Group::Period)
+        && input
             .ops
             .iter()
-            .any(|op| !q.ops.contains(op) && *op != Contacts)
+            .all(|op| matches!(op, Revenue | Profit | Margin | Markup | Average | Orders))
+    {
+        for &op in &input.ops {
+            if !q.ops.contains(&op) {
+                q.ops.push(op);
+            }
+            if input.is_count(op) && !q.op_counts.contains(&op) {
+                q.op_counts.push(op);
+            }
+        }
+        merged_ops = true;
+        changed = true;
+    }
+    if input.semantic.filtered()
+        && input.ops.is_empty()
+        && matches!(q.semantic.group, Group::Customer | Group::ItemWarehouse)
+    {
+        q.semantic.replace_bounds_from(&input.semantic);
+        changed = true;
+    }
+    if !changed
+        || (input.semantic.filtered() && !input.ops.is_empty())
+        || (!merged_ops
+            && input
+                .ops
+                .iter()
+                .any(|op| !q.ops.contains(op) && *op != Contacts))
     {
         return Err("Не удалось однозначно изменить предыдущий план. Укажите показатель и изменяемое условие.".into());
     }

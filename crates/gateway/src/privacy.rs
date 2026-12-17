@@ -98,16 +98,16 @@ fn tool(op: Operation) -> &'static str {
     }
 }
 
-const START: &str = r#"{"model":""#;
-const CLOSE_QUOTE: &str = r#"""#;
-const STORE_FALSE: &str = r#","store":false"#;
-const TEMP_ZERO: &str = r#","temperature":0"#;
-const MESSAGES_START: &str = r#","messages":[{"role":"system","content":""#;
-const USER: &str = r#""},{"role":"user","content":""#;
-const FORMAT_SCHEMA: &str = r#""}],"response_format":{"type":"json_schema","json_schema":{"name":"result","strict":true,"schema":"#;
-const FORMAT_JSON_OBJECT: &str = r#""}],"response_format":{"type":"json_object"}}"#;
+pub(super) const START: &str = r#"{"model":""#;
+pub(super) const CLOSE_QUOTE: &str = r#"""#;
+pub(super) const STORE_FALSE: &str = r#","store":false"#;
+pub(super) const TEMP_ZERO: &str = r#","temperature":0"#;
+pub(super) const MESSAGES_START: &str = r#","messages":[{"role":"system","content":""#;
+pub(super) const USER: &str = r#""},{"role":"user","content":""#;
+pub(super) const FORMAT_SCHEMA: &str = r#""}],"response_format":{"type":"json_schema","json_schema":{"name":"result","strict":true,"schema":"#;
+pub(super) const FORMAT_JSON_OBJECT: &str = r#""}],"response_format":{"type":"json_object"}}"#;
 
-fn encode_options_prefix(opts: PayloadOptions<'_>) -> Result<String> {
+pub(super) fn encode_options_prefix(opts: PayloadOptions<'_>) -> Result<String> {
     let mut prefix = String::with_capacity(256);
     prefix.push_str(START);
     prefix.push_str(opts.model);
@@ -491,9 +491,17 @@ impl ValidatedPayload {
         Ok(Self(text))
     }
 
+    pub(super) fn from_checked(text: String) -> Self {
+        Self(text)
+    }
+
     pub fn text(&self) -> &str {
         &self.0
     }
+}
+
+pub(super) fn tool_label(op: Operation) -> &'static str {
+    tool(op)
 }
 
 #[cfg(test)]

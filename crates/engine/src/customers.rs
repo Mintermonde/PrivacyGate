@@ -1,4 +1,4 @@
-use crate::{LocalFact, Operation, Request};
+use crate::{ColumnUnit, LocalFact, Operation, Request};
 use anyhow::{Context, Result};
 use chrono::{Datelike, Days, NaiveDate};
 use rust_decimal::Decimal;
@@ -12,6 +12,9 @@ const RECEIPTS: &str = "Document_ПоступлениеДенежныхСред�
 
 pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFact> {
     use Operation::*;
+    if op == Debt && q.semantic.customer_orders_debt_join {
+        return customer_orders_and_debt(db, q).await;
+    }
     match op {
         Orders | Largest => orders(db, q, op == Largest).await,
         Debt | Reconciliation | Reminder => ledger(db, q, op).await,
@@ -19,6 +22,164 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFac
         Duplicates => duplicates(db, q).await,
         _ => anyhow::bail!("Неизвестная операция с контрагентами"),
     }
+}
+
+async fn customer_orders_and_debt(db: &SqlitePool, q: &Request) -> Result<LocalFact> {
+    use crate::MetricTarget::*;
+    let (ord_from, ord_to) = q.range_for(Operation::Orders);
+    let (_, debt_to) = q.range_for(Operation::Debt);
+    let debt_as_of = if debt_to == "9999-12-31" {
+        q.today.to_string()
+    } else {
+        debt_to.to_owned()
+    };
+    let active_o = crate::accounting::active(db, ORDERS, "o").await?;
+    let active_r = crate::accounting::active(db, SALES, "r").await?;
+    let active_p = crate::accounting::active(db, RECEIPTS, "p").await?;
+    let active_c = crate::accounting::active(db, CUSTOMERS, "c").await?;
+
+    let order_rows = sqlx::query(&format!(
+        "SELECT CAST(o.Контрагент_Key AS TEXT) id, COUNT(*) cnt, COALESCE(SUM(CAST(o.СуммаДокумента AS REAL)), 0),
+                GROUP_CONCAT(CAST(o.СуммаДокумента AS TEXT), '|') amounts
+         FROM {ORDERS} o
+         WHERE substr(o.Date,1,10) BETWEEN ?1 AND ?2
+           AND (?3 IS NULL OR o.Организация_Key=?3) {active_o}
+         GROUP BY o.Контрагент_Key"
+    ))
+    .bind(ord_from)
+    .bind(ord_to)
+    .bind(&q.org)
+    .fetch_all(db)
+    .await?;
+
+    let mut ord_map: BTreeMap<String, (usize, Decimal)> = BTreeMap::new();
+    for r in order_rows {
+        let id: String = r.try_get("id")?;
+        let cnt: i64 = r.try_get("cnt")?;
+        let amounts_raw: String = r.try_get("amounts")?;
+        let mut sum = Decimal::ZERO;
+        for part in amounts_raw.split('|').filter(|p| !p.is_empty()) {
+            add(&mut sum, part.parse::<Decimal>()?)?;
+        }
+        ord_map.insert(id, (cnt as usize, sum));
+    }
+
+    let ledger_rows = sqlx::query(&format!(
+        "WITH docs AS (
+            SELECT Контрагент_Key, Организация_Key, 0 AS is_pay, CAST(СуммаДокумента AS TEXT) amt, Date
+            FROM {SALES} r WHERE 1=1 {active_r}
+            UNION ALL
+            SELECT Контрагент_Key, Организация_Key, 1 AS is_pay, CAST(СуммаДокумента AS TEXT) amt, Date
+            FROM {RECEIPTS} p WHERE 1=1 {active_p}
+        )
+        SELECT CAST(c.Ref_Key AS TEXT) id, c.Description name, d.is_pay, d.amt
+        FROM docs d JOIN {CUSTOMERS} c ON c.Ref_Key=d.Контрагент_Key
+        WHERE substr(d.Date,1,10)<=?1 AND (?2 IS NULL OR d.Организация_Key=?2)
+          AND c.ТипКонтрагента LIKE ?3 {active_c}"
+    ))
+    .bind(&debt_as_of)
+    .bind(&q.org)
+    .bind(customer_kind(q))
+    .fetch_all(db)
+    .await?;
+
+    let mut debt_map: BTreeMap<String, (String, Decimal)> = BTreeMap::new();
+    for r in ledger_rows {
+        let id: String = r.try_get("id")?;
+        let name: String = r.try_get("name")?;
+        let is_pay: bool = r.try_get("is_pay")?;
+        let amt = Decimal::from_str_exact(r.try_get("amt")?)?;
+        let entry = debt_map.entry(id).or_insert((name, Decimal::ZERO));
+        add(&mut entry.1, if is_pay { -amt } else { amt })?;
+    }
+
+    let cust_names: BTreeMap<String, String> = sqlx::query_as::<_, (String, String)>(&format!(
+        "SELECT CAST(Ref_Key AS TEXT), Description FROM {CUSTOMERS} c WHERE ТипКонтрагента LIKE ?1 {active_c}"
+    ))
+    .bind(customer_kind(q))
+    .fetch_all(db)
+    .await?
+    .into_iter()
+    .collect();
+
+    let mut joined = Vec::new();
+    for (id, name) in cust_names {
+        let (ord_cnt, ord_sum) = ord_map.get(&id).copied().unwrap_or((0, Decimal::ZERO));
+        let debt_net = debt_map.get(&id).map_or(Decimal::ZERO, |x| x.1);
+        let ok = q.semantic.metric_filters.iter().all(|mf| match mf.target {
+            OrdersSum => mf.pred.eval(ord_sum),
+            OrdersCount => mf.pred.eval(Decimal::from(ord_cnt)),
+            Debt => mf.pred.eval(debt_net),
+            _ => true,
+        });
+        if !ok {
+            continue;
+        }
+        let ratio_pct = if ord_sum > Decimal::ZERO {
+            crate::expr::round2((debt_net * Decimal::ONE_HUNDRED) / ord_sum)
+        } else {
+            Decimal::ZERO
+        };
+        joined.push((
+            id,
+            debt_net,
+            vec![
+                name,
+                ord_cnt.to_string(),
+                format!("{ord_sum:.2}"),
+                format!("{debt_net:.2}"),
+                format!("{ratio_pct:.2}"),
+            ],
+        ));
+    }
+
+    let ranked = crate::plan::rank(
+        q,
+        crate::plan::Unit::Rubles,
+        joined,
+        Some(crate::Sort::Desc),
+    )?;
+    let mut fact = LocalFact::table(
+        &[
+            "Контрагент",
+            "Заказов",
+            "Сумма заказов, ₽",
+            "Текущий долг, ₽",
+            "Долг к заказам, %",
+        ],
+        &[ORDERS, SALES, RECEIPTS, CUSTOMERS],
+    );
+    fact.column_units = vec![
+        ColumnUnit::Text,
+        ColumnUnit::Count,
+        ColumnUnit::Rubles,
+        ColumnUnit::Rubles,
+        ColumnUnit::Percent,
+    ];
+    fact.metric = Some(3);
+    fact.matched = Some(ranked.selection.matched);
+    let shown_count = ranked.values.len();
+    let shown_sum = ranked.selection.shown_sum;
+    let total_matched = ranked.selection.matched;
+    let matched_sum = ranked.selection.matched_sum;
+    fact.rows = ranked.values;
+    fact.selection = Some(ranked.selection);
+    fact.disclosure = crate::DisclosureMeta {
+        is_aggregate: true,
+        min_group_size: total_matched,
+        max_contributor_share: None,
+        has_narrow_filter: q.org.is_some() || !q.semantic.metric_filters.is_empty(),
+        has_pii_scope: q.customer.is_some(),
+        scope_key: Some(crate::ScopeFingerprint::new(Operation::Debt, q)),
+    };
+    fact.answer = if total_matched == 0 {
+        "По заданному сочетанию фильтров по заказам и задолженности контрагенты не найдены.".into()
+    } else {
+        format!(
+            "Найдено контрагентов по независимым фильтрам: {total_matched} (показано: {shown_count}). Совокупный долг отобранных: {matched_sum:.2} ₽ (по показанным: {shown_sum:.2} ₽)."
+        )
+    };
+    Ok(fact)
 }
 
 fn contains(q: &Request, words: &[&str]) -> bool {
@@ -623,18 +784,53 @@ async fn ledger(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFact
         || contains(q, &["позвон", "контактное лицо", "с телефонами"])
             && !contains(q, &["без телефон", "не показывай телефон", "без контакт"]);
     let credit_view = !act && credit && selected.iter().all(|b| b.net <= Decimal::ZERO);
+    if !specific && !act && !phones && !selected.is_empty() {
+        let mut group_map = BTreeMap::<String, Decimal>::new();
+        for (idx, b) in selected.iter().enumerate() {
+            let amt = if credit_view { b.net.abs() } else { b.net };
+            if amt > Decimal::ZERO {
+                group_map.insert(format!("{idx}:{}", b.name), amt);
+            }
+        }
+        fact.disclosure = crate::aggregate_disclosure(op, q, &[group_map], false, false);
+    }
     if !act {
         fact.metric = Some(4);
         if credit_view {
             fact.columns[4] = "Переплата".into();
         }
+        fact.column_units = vec![
+            ColumnUnit::Text,
+            ColumnUnit::Rubles,
+            ColumnUnit::Rubles,
+            ColumnUnit::Rubles,
+            ColumnUnit::Rubles,
+        ];
+        if !specific
+            && !contains(
+                q,
+                &[
+                    "с сальдо",
+                    "начальное сальдо",
+                    "акт сверки",
+                    "детально",
+                    "подробно",
+                    "реализации и оплаты",
+                ],
+            )
+        {
+            fact.detail_columns = vec![1, 2, 3];
+        }
         if let Some((ref label, _, _)) = scenario_applied {
             fact.columns
                 .push(format!("Ожидаемое погашение ({label}), ₽"));
+            fact.column_units.push(ColumnUnit::Rubles);
             fact.columns.push("Остаток после погашения, ₽".into());
+            fact.column_units.push(ColumnUnit::Rubles);
         }
         if phones {
             fact.columns.push("Телефон".into());
+            fact.column_units.push(ColumnUnit::Text);
         }
         for (idx, b) in selected.iter().enumerate() {
             let amount = if credit_view { b.net.abs() } else { b.net };

@@ -11,10 +11,133 @@ use engine::{
     dialogue::{Context, resolve_turn},
     plan::{self, Branch, Obligation, Step, Unit},
 };
-use gateway::{Claim, Focus, Gateway, GatewayCallStats, Goal};
+use gateway::{
+    Gateway, GatewayCallStats,
+    cloud::{
+        DataGapKind, EvidenceRole, EvidenceTrend, LocalPlaceholderValues, PeriodRelation,
+        PlaceholderSpec, SafeEvidenceBundle, SafeGrouping, SafeSemanticRequest, TablePreference,
+        ValidatedCloudPlan, ValidatedSynthesis,
+    },
+};
 use rust_decimal::Decimal;
 use sqlx::SqlitePool;
+use std::collections::BTreeSet;
 use uuid::Uuid;
+
+fn push_unique(list: &mut Vec<String>, item: String) {
+    if !item.trim().is_empty() && !list.iter().any(|x| x == &item) {
+        list.push(item);
+    }
+}
+
+fn has_individual_pii(requests: &[Request]) -> bool {
+    requests.iter().any(|r| {
+        r.semantic.blocked
+            || r.customer.is_some()
+            || r.employee.is_some()
+            || r.semantic.phone
+            || r.semantic.email
+            || r.ops.iter().any(|o| {
+                matches!(
+                    o,
+                    Contacts | Birthdays | Reminder | Reconciliation | Payroll
+                )
+            })
+    })
+}
+
+fn is_counterfactual(r: &Request) -> bool {
+    r.semantic.counterfactual_cost_structure
+        || matches!(
+            r.semantic.scenario.as_ref().map(|s| &s.kind),
+            Some(engine::ScenarioKind::MarginCounterfactual { .. })
+        )
+}
+
+fn build_safe_semantic_request(requests: &[Request], has_ctx: bool) -> SafeSemanticRequest {
+    let mut candidates = Vec::new();
+    for r in requests {
+        for &op in &r.ops {
+            if !candidates.contains(&op) {
+                candidates.push(op);
+            }
+        }
+    }
+    let period_relation = if requests.iter().any(|r| {
+        r.ops.contains(&Stock) && r.periods.first().is_some_and(|(a, _)| a == "0001-01-01")
+    }) {
+        PeriodRelation::OpenBalanceAsOf
+    } else if requests.iter().any(is_counterfactual) {
+        PeriodRelation::CounterfactualTwoPeriod
+    } else if requests.iter().any(|r| r.semantic.compare_baseline) {
+        PeriodRelation::SequentialShift
+    } else if requests.iter().any(|r| r.periods.len() == 2) {
+        PeriodRelation::TwoPeriodsCompare
+    } else if requests.iter().any(|r| !r.periods.is_empty()) {
+        PeriodRelation::SinglePeriod
+    } else {
+        PeriodRelation::Unspecified
+    };
+    let grouping = match requests.first().map(|r| r.semantic.group) {
+        Some(Group::Customer) => SafeGrouping::Customer,
+        Some(Group::ItemWarehouse) => SafeGrouping::ItemWarehouse,
+        Some(Group::Reason) => SafeGrouping::Reason,
+        Some(Group::Period) => SafeGrouping::Period,
+        _ => SafeGrouping::Detail,
+    };
+    let independent_filters = requests
+        .iter()
+        .map(|r| r.semantic.metric_filters.len() + usize::from(r.semantic.post_filter.is_some()))
+        .sum::<usize>()
+        .min(u8::MAX as usize) as u8;
+    SafeSemanticRequest {
+        candidates,
+        period_relation,
+        grouping,
+        independent_filters,
+        has_limit: requests.iter().any(|r| r.limit.is_some()),
+        has_repayment_scenario: requests.iter().any(|r| {
+            matches!(
+                r.semantic.scenario.as_ref().map(|s| &s.kind),
+                Some(engine::ScenarioKind::DebtRepayment { .. })
+            )
+        }),
+        has_cost_counterfactual: requests.iter().any(is_counterfactual),
+        has_unit_ratio: requests.iter().any(|r| r.semantic.unit_ratio.is_some()),
+        has_cost_price_audit: requests.iter().any(|r| r.semantic.cost_price_audit),
+        has_dialogue_context: has_ctx,
+        wants_explanation: requests.iter().any(|r| r.semantic.explain),
+        wants_recommendation: requests.iter().any(|r| r.semantic.recommend),
+        wants_risks: requests.iter().any(|r| r.semantic.wants_risks),
+        wants_compact: requests.iter().any(|r| r.semantic.wants_compact),
+        wants_no_table: requests.iter().any(|r| r.semantic.wants_no_table),
+    }
+}
+
+fn apply_cloud_plan(requests: &mut [Request], plan: &ValidatedCloudPlan) {
+    if requests.len() == 1 {
+        let q = &mut requests[0];
+        if plan.join_customer_orders_debt && q.ops.contains(&Orders) && q.ops.contains(&Debt) {
+            q.semantic.customer_orders_debt_join = true;
+        }
+        if plan.include_cost_audit && q.ops.contains(&Profit) && q.semantic.explain {
+            q.semantic.cost_price_audit = true;
+        }
+        if plan.include_counterfactual && q.periods.len() == 2 && q.ops.contains(&Profit) {
+            q.semantic.counterfactual_cost_structure = true;
+        }
+        if plan.ordered_ops.len() == q.ops.len()
+            && q.ops.iter().all(|op| plan.ordered_ops.contains(op))
+        {
+            q.ops = plan.ordered_ops.clone();
+        }
+    }
+    if matches!(plan.table_preference, TablePreference::Compact) {
+        for q in requests.iter_mut() {
+            q.semantic.wants_compact = true;
+        }
+    }
+}
 
 pub async fn answer(
     app: &App,
@@ -60,7 +183,7 @@ async fn execute(
     app: &App,
     db: &SqlitePool,
     gw: &Gateway,
-    requests: Vec<Request>,
+    mut requests: Vec<Request>,
     prior: Option<&Context>,
     id: Uuid,
     out: &mut LocalAnswer,
@@ -84,7 +207,6 @@ async fn execute(
         },
         current: None,
     };
-    let mut branches = vec![];
     let cost: usize = requests
         .iter()
         .map(|q| q.ops.len() * q.periods.len().max(1))
@@ -97,6 +219,33 @@ async fn execute(
                 .into();
         return Ok(None);
     }
+
+    let mut stats = GatewayCallStats::default();
+    let pii_blocked = has_individual_pii(&requests);
+    let ready_for_plan = !pii_blocked
+        && !requests.is_empty()
+        && requests.iter().all(|q| {
+            !q.semantic.blocked && q.clarify.is_none() && !q.missing_entity && !q.ops.is_empty()
+        });
+    let mut cloud_plan: Option<ValidatedCloudPlan> = None;
+    let mut plan_err: Option<anyhow::Error> = None;
+    let mut plan_attempted = false;
+    if ready_for_plan {
+        plan_attempted = true;
+        let safe_req = build_safe_semantic_request(&requests, prior.is_some());
+        match gw.interpret_semantic_plan(id, &safe_req, &mut stats).await {
+            Ok(plan) => {
+                apply_cloud_plan(&mut requests, &plan);
+                out.trace.relation = format!("{:?}", plan.focus);
+                cloud_plan = Some(plan);
+            }
+            Err(err) => {
+                plan_err = Some(err);
+            }
+        }
+    }
+
+    let mut branches = vec![];
     for mut q in requests {
         if !q.semantic.blocked && !q.ops.is_empty() && q.clarify.is_none() {
             engine::resolve(db, &mut q).await?
@@ -107,29 +256,28 @@ async fn execute(
             return Ok(pending.then_some(context));
         }
         for warning in &q.unsupported {
-            if !out.trace.unsupported.contains(warning) {
-                out.trace.unsupported.push(warning.clone());
-            }
+            push_unique(&mut out.trace.unsupported, warning.clone());
         }
         for category in &q.categories {
-            if !out.trace.categories.contains(category) {
-                out.trace.categories.push(category.clone());
-            }
+            push_unique(&mut out.trace.categories, category.clone());
         }
         branches.push(Branch::authorize(
             q,
             RequestScopedRef::from_nonce(id.as_u128()),
         )?);
     }
+    context.requests = branches.iter().map(|b| b.request.clone()).collect();
     out.trace.plan = branches
         .iter()
         .flat_map(|b| b.steps.iter().map(|s| format!("{:?}", s.op)))
         .collect();
     out.trace.intent = out.trace.plan.join(", ");
     ensure!(plan::check_keys(db, &branches).await?);
+
     let mut empty = 0;
     let mut disclosure_ok = true;
     let mut parts = vec![];
+    let mut all_facts: Vec<(Request, LocalFact)> = vec![];
     for (index, branch) in branches.iter().enumerate() {
         let q = &branch.request;
         let mut section = Section {
@@ -189,6 +337,7 @@ async fn execute(
                 &mut out.trace,
                 prior.and_then(|p| p.baseline.as_ref()),
             );
+            all_facts.push((q.clone(), fact.clone()));
             facts.push(fact);
         }
         let mut scopes = app.scopes.lock().await;
@@ -216,9 +365,10 @@ async fn execute(
             .iter()
             .any(|c| !out.structured_data.columns.contains(c))
         {
-            out.trace
-                .unsupported
-                .push("Не удалось совместить все поля раздела.".into());
+            push_unique(
+                &mut out.trace.unsupported,
+                "Не удалось совместить все поля раздела.".into(),
+            );
         }
         if !section.summary.is_empty() {
             out.answer.push_str(&section.summary);
@@ -233,154 +383,128 @@ async fn execute(
     if !parts.is_empty() {
         out.answer = parts.join("\n\n");
     }
+    out.structured_data.no_table = branches.iter().any(|b| b.request.semantic.wants_no_table);
     out.trace.execution = "OK".into();
-    let missing = out.trace.obligations.iter().any(|o| !o.satisfied);
+    let missing_pre_synth = out
+        .trace
+        .obligations
+        .iter()
+        .any(|o| !o.satisfied && o.requirement != "Recommendation");
     out.trace.coverage = if empty == out.trace.plan.len() && out.trace.unsupported.is_empty() {
         out.answer =
             "По указанным условиям записей не найдено. Рассчитать показатели невозможно.".into();
         out.structured_data = Grid::default();
         out.sections.clear();
         "NO_DATA"
-    } else if missing || empty > 0 || !out.trace.unsupported.is_empty() {
+    } else if missing_pre_synth || empty > 0 || !out.trace.unsupported.is_empty() {
         out.status = Status::Partial;
         if empty > 0 {
-            out.warnings
-                .push("Для части показателей записей нет.".into());
+            push_unique(
+                &mut out.warnings,
+                "Для части показателей записей нет.".into(),
+            );
         }
         for reason in &out.trace.unsupported {
-            if !out.warnings.contains(reason) {
-                out.warnings.push(reason.clone());
-            }
+            push_unique(&mut out.warnings, reason.clone());
         }
         "PARTIAL"
     } else {
         "COMPLETE"
     }
     .into();
-    if out.trace.coverage == "PARTIAL" {
-        out.llm.mode_label = "Partial result".into();
-        out.llm.model_contribution =
-            "Часть условий или периодов не подтверждена; выполнен безопасный частичный расчёт."
-                .into();
-    } else if out.trace.coverage == "COMPLETE" && branches.len() == 1 {
-        let q = &branches[0].request;
-        let op = if q.semantic.recommend && q.ops.contains(&Messages) {
-            Some(Messages)
-        } else if q.semantic.explain && q.ops.contains(&Margin) && q.periods.len() == 2 {
-            Some(Margin)
-        } else if q.semantic.goals.conclusion && q.semantic.goals.share && q.ops.contains(&Debt) {
-            Some(Debt)
-        } else {
-            None
-        };
-        if let Some(op) = op {
-            review(gw, id, op, out).await;
-        } else if !disclosure_ok && gw.provider() != "mock" {
-            out.llm.mode_label = "Policy blocked".into();
-            out.llm.model_contribution =
-                "Передача аналитических сигналов ограничена политикой приватности (min_group); ответ сформирован полностью локально."
-                    .into();
-        } else if disclosure_ok
-            && q.ops.len() == 1
-            && (q.semantic.scenario.is_some()
-                || q.semantic.unit_ratio.is_some()
-                || q.semantic.compare_baseline
-                || gw.is_local_loopback()
-                || (gw.provider() != "mock"
-                    && q.ops.iter().any(|o| {
-                        matches!(
-                            o,
-                            Revenue | Profit | Margin | Markup | Debt | Stock | Shortage
-                        )
-                    })))
+
+    if out.trace.coverage == "NO_DATA" {
+        return Ok(None);
+    }
+
+    if pii_blocked || !disclosure_ok {
+        if out
+            .trace
+            .obligations
+            .iter()
+            .any(|o| !o.satisfied && o.requirement == "Recommendation")
         {
-            analyze_safe(gw, id, q, out).await;
+            out.status = Status::Partial;
+            out.trace.coverage = "PARTIAL".into();
+            push_unique(
+                &mut out.warnings,
+                "Часть условий запроса не подтверждена.".into(),
+            );
         }
+        out.trace.audit_ids = stats.audit_ids.clone();
+        out.trace.security = if stats.network_calls > 0 {
+            "TYPED_ONLY"
+        } else {
+            "LOCAL"
+        }
+        .into();
+        out.llm = LlmMetrics {
+            provider: gw.provider().to_owned(),
+            model: gw.model().to_owned(),
+            costs_rub: stats.costs_rub.iter().filter_map(|n| n.as_f64()).collect(),
+            latency_ms: stats.latency_ms,
+            prompt_tokens: stats.prompt_tokens,
+            completion_tokens: stats.completion_tokens,
+            total_tokens: stats.total_tokens,
+            network_calls: stats.network_calls,
+            attempts: stats.attempts,
+            responses: stats.responses,
+            payload_verified: false,
+            validated: u64::from(cloud_plan.is_some()),
+            failures: stats.attempts.saturating_sub(u64::from(cloud_plan.is_some())),
+            plan_valid: cloud_plan.is_some(),
+            answer_valid: false,
+            fallback: false,
+            source: "local".into(),
+            mode_label: "Policy blocked".into(),
+            model_contribution: "Передача аналитических сигналов ограничена политикой приватности; ответ сформирован полностью локально.".into(),
+        };
         return Ok(Some(context));
-    } else if out.trace.coverage == "COMPLETE" {
-        out.llm.mode_label = "Local deterministic answer".into();
-        out.llm.model_contribution =
-            "Многосекционный детерминированный расчёт выполнен локально.".into();
-    }
-    Ok(None)
-}
-
-async fn analyze_safe(gw: &Gateway, id: Uuid, q: &Request, out: &mut LocalAnswer) {
-    use gateway::{Claim, SafeSignal, SafeSignals};
-    let mut signals = SafeSignals::default();
-    if let Some(share_m) = out
-        .sections
-        .first()
-        .and_then(|s| s.metrics.iter().find(|m| m.kind == "share"))
-        && let Ok(pct) = share_m.value.parse::<Decimal>()
-    {
-        if pct > Decimal::from(50) {
-            signals.set(SafeSignal::HighConcentration);
-        } else if pct > Decimal::ZERO {
-            signals.set(SafeSignal::ModerateConcentration);
-        }
-    }
-    if matches!(
-        q.semantic.scenario.as_ref().map(|s| &s.kind),
-        Some(engine::ScenarioKind::DebtRepayment { .. })
-    ) {
-        signals.set(SafeSignal::RepaymentScenario);
-    }
-    if q.semantic.post_filter.is_some() {
-        signals.set(SafeSignal::PostFiltered);
-    }
-    if q.semantic.unit_ratio.is_some() {
-        signals.set(SafeSignal::UnitRatioActive);
-    }
-    if q.semantic.compare_baseline {
-        signals.set(SafeSignal::BaselineCompared);
-    }
-    if out.answer.contains("отклонение: +") {
-        signals.set(SafeSignal::CounterfactualGain);
-    } else if out.answer.contains("отклонение: -") {
-        signals.set(SafeSignal::CounterfactualGap);
-    }
-    if q.is_count(Stock) || q.semantic.goals.count {
-        signals.set(SafeSignal::CountOnly);
-    }
-    if q.ops.contains(&Stock) && q.semantic.filtered() {
-        signals.set(SafeSignal::InventoryRisk);
-    }
-    if q.semantic.compare && out.structured_data.rows.len() == 2 {
-        if out.answer.contains("рост") {
-            signals.set(SafeSignal::PeriodGrowth);
-        } else if out.answer.contains("снижение") {
-            signals.set(SafeSignal::PeriodDecline);
-        }
     }
 
-    let mut stats = GatewayCallStats::default();
-    let res = gw
-        .analyze_safe_structure(
-            id,
-            &q.ops,
-            signals,
-            &[Goal::Analyze],
-            Focus::Evidence,
-            &mut stats,
-        )
-        .await;
-    let ok = res.is_ok();
-    out.trace.validation = if ok { "VALIDATED" } else { "REJECTED" }.into();
+    let (bundle, values) = build_safe_evidence(&branches, out, &all_facts);
+    let can_synthesize = plan_err.is_none()
+        && !bundle.placeholders.is_empty()
+        && (out.trace.coverage == "COMPLETE" || out.trace.coverage == "PARTIAL");
+
+    let mut synth_res: Option<Result<ValidatedSynthesis>> = None;
+    if can_synthesize {
+        synth_res = Some(
+            gw.synthesize_analytical_answer(id, &bundle, &values, &mut stats)
+                .await,
+        );
+    }
+
+    let is_mock = gw.provider() == "mock";
+    let plan_ok = cloud_plan.is_some();
+    let synth_ok = synth_res.as_ref().is_some_and(Result::is_ok);
+    let overall_ok = (!plan_attempted || plan_ok) && (synth_res.is_none() || synth_ok);
+    let first_err = plan_err
+        .as_ref()
+        .or_else(|| synth_res.as_ref().and_then(|r| r.as_ref().err()));
+    let err_code = first_err.map(gateway::classify_error);
+    let err_http = first_err.and_then(gateway::extract_http_status);
+
+    out.trace.audit_ids = stats.audit_ids.clone();
     out.trace.security = if stats.network_calls > 0 {
         "TYPED_ONLY"
     } else {
         "LOCAL"
     }
     .into();
+    out.trace.validation = if !plan_attempted && synth_res.is_none() {
+        "NOT_REQUESTED"
+    } else if overall_ok {
+        "VALIDATED"
+    } else {
+        "REJECTED"
+    }
+    .into();
+    out.trace.fallback_used = !overall_ok;
     out.trace.decision =
-        "Аналитическая интерпретация по закрытым структурным сигналам без передачи сумм, дат и ПДн."
+        "Cloud-first семантическое планирование и синтез по одноразовым плейсхолдерам без передачи сумм, дат и ПДн."
             .into();
-    out.trace.audit_ids = stats.audit_ids;
-    out.trace.fallback_used = !ok;
-    let is_mock = gw.provider() == "mock";
-    let err_code = res.as_ref().err().map(gateway::classify_error);
-    let err_http = res.as_ref().err().and_then(gateway::extract_http_status);
+
     out.llm = LlmMetrics {
         provider: gw.provider().to_owned(),
         model: gw.model().to_owned(),
@@ -392,13 +516,15 @@ async fn analyze_safe(gw: &Gateway, id: Uuid, q: &Request, out: &mut LocalAnswer
         network_calls: stats.network_calls,
         attempts: stats.attempts,
         responses: stats.responses,
-        payload_verified: ok,
-        validated: u64::from(ok),
-        failures: stats.attempts - u64::from(ok),
-        plan_valid: false,
-        answer_valid: ok,
-        fallback: !ok,
-        source: if !ok {
+        payload_verified: overall_ok,
+        validated: u64::from(plan_ok) + u64::from(synth_ok),
+        failures: stats
+            .attempts
+            .saturating_sub(u64::from(plan_ok) + u64::from(synth_ok)),
+        plan_valid: plan_ok,
+        answer_valid: synth_ok,
+        fallback: !overall_ok,
+        source: if !overall_ok {
             "fallback"
         } else if is_mock {
             "mock"
@@ -406,7 +532,7 @@ async fn analyze_safe(gw: &Gateway, id: Uuid, q: &Request, out: &mut LocalAnswer
             "model"
         }
         .into(),
-        mode_label: if !ok {
+        mode_label: if !overall_ok {
             if err_code == Some("provider_unavailable") {
                 "Model unavailable"
             } else if err_code == Some("payload_blocked") {
@@ -414,177 +540,556 @@ async fn analyze_safe(gw: &Gateway, id: Uuid, q: &Request, out: &mut LocalAnswer
             } else {
                 "Validation rejected"
             }
+        } else if out.trace.coverage == "PARTIAL" && !synth_ok {
+            "Partial result"
         } else if is_mock {
-            "Cloud verification suggestion"
+            "Cloud-first typed synthesis (mock)"
         } else if gw.is_local_loopback() {
             "Local LLM-assisted answer"
         } else {
             "Cloud LLM-assisted answer"
         }
         .into(),
-        model_contribution: if ok {
-            "Модель выбрала аналитический фокус, уточнение допущений и следующий шаг по закрытым сигналам."
+        model_contribution: if overall_ok {
+            "Модель спланировала композицию операций, проанализировала безопасные агрегаты и сформировала выводы, гипотезы и ограничения данных."
                 .into()
         } else {
-            "Модель не подтвердила структуру; приведён проверенный локальный расчёт.".into()
+            "Ответ модели недоступен или отклонён проверкой; сохранён проверенный локальный расчёт."
+                .into()
         },
     };
-    match res {
-        Ok(comp) => {
-            if let Some(&claim) = comp.claims.first() {
-                let insight = match claim {
-                    Claim::ScenarioSensitivity => {
-                        "Аналитический фокус (чувствительность сценария): проверьте устойчивость поступления при снижении доли возврата и изменении порога отсечения контрагентов."
-                    }
-                    Claim::ConcentrationDriver => {
-                        "Аналитический фокус (концентрация базы): сопоставьте долю выбранной группы с остальной совокупностью; концентрация задолженности определяет устойчивость денежного потока."
-                    }
-                    Claim::CostStructure => {
-                        "Аналитический фокус (структура себестоимости): удельная себестоимость рассчитана на базе учётных закупочных цен номенклатуры без косвенных расходов; отдельные беззакупочные позиции учитываются с нулевой базой."
-                    }
-                    Claim::CounterfactualVariance => {
-                        "Аналитический фокус (маржинальное отклонение): различие между фактической и расчётной прибылью отражает сдвиг маржинальности или ассортимента; при необходимости детализируйте вклад по группам товаров."
-                    }
-                    Claim::BaselineShift => {
-                        "Аналитический фокус (сдвиг относительно исходной выборки): проверьте, за счёт каких исключённых участников или пересмотра ставки изменился ожидаемый результат."
-                    }
-                    Claim::InventoryCoverage => {
-                        "Аналитический фокус (складское покрытие): оцените критичные позиции по складам или проверьте потребность в дозакупке (дефицит)."
-                    }
-                    Claim::NextStepNarrow => {
-                        "Следующий шаг: сузьте выборку (топ-N / порог суммы) или сравните результат с предыдущим периодом в том же диалоге."
-                    }
-                    _ => {
-                        "Аналитический вывод сформирован по проверенным локальным данным с сохранением ограничений учётной базы."
-                    }
-                };
-                out.trace.relation = format!("{:?}", comp.relation);
-                out.trace.claims.push(BoundClaim {
-                    fact: 0,
-                    predicate: format!("{claim:?}"),
-                    metric: None,
-                    statement: insight.into(),
-                });
-                if !out.answer.contains(insight) {
-                    out.answer.push('\n');
-                    out.answer.push_str(insight);
-                    if let Some(sec) = out.sections.first_mut() {
-                        sec.summary = out.answer.clone();
-                    }
+
+    if let Some(Ok(synth)) = synth_res {
+        if !synth.recommendations.is_empty() {
+            for o in &mut out.trace.obligations {
+                if o.requirement == "Recommendation" {
+                    o.satisfied = true;
                 }
             }
         }
-        Err(_) => {
-            out.trace.failure_stage = Some("Analyze".into());
-            out.trace.http_status = err_http;
-            out.trace.rejection_reason = err_code.map(str::to_owned);
-            out.warnings.push(format!(
-                "{} Показан локальный расчёт без предложения модели.",
-                gateway::safe_error_message(err_code.unwrap_or("validation_failed"), err_http)
-            ));
-        }
+        apply_synthesis(out, synth, &branches);
+    } else if let Some(err) = first_err {
+        let code = err_code.unwrap_or("validation_failed");
+        out.trace.failure_stage = Some(if plan_err.is_some() {
+            "Plan".into()
+        } else {
+            "Analyze".into()
+        });
+        out.trace.http_status = err_http;
+        out.trace.rejection_reason = Some(code.into());
+        push_unique(
+            &mut out.warnings,
+            format!(
+                "{} Показан локальный расчёт без ответа модели.",
+                gateway::safe_error_message(code, err_http)
+            ),
+        );
+        let _ = err;
+    }
+
+    if out.trace.obligations.iter().any(|o| !o.satisfied) {
+        out.status = Status::Partial;
+        out.trace.coverage = "PARTIAL".into();
+        push_unique(
+            &mut out.warnings,
+            "Часть условий запроса не подтверждена.".into(),
+        );
+    }
+
+    Ok(Some(context))
+}
+
+fn format_rub_or_pct(raw: &str, is_pct: bool) -> String {
+    if is_pct {
+        format!("{raw}%")
+    } else {
+        format!("{raw} ₽")
     }
 }
 
-async fn review(gw: &Gateway, id: Uuid, op: engine::Operation, out: &mut LocalAnswer) {
-    let mut stats = GatewayCallStats::default();
-    let method=gw.compose_with_goals(id,&[op],&[Goal::Review],Focus::Evidence,&mut stats).await.and_then(|candidate|{
-        let [claim]=candidate.claims.as_slice() else {anyhow::bail!("schema_mismatch")};
-        let text=match (op,*claim){
-            (Debt,Claim::Aging)=>"Проверка риска: сопоставьте сроки оплаты с датами платежей. Отделите просроченную часть долга от счетов, срок которых ещё не наступил.".to_owned(),
-            (Debt,Claim::StressTest)=>{
-                let selected=out.sections[0].metrics.iter().find(|m|m.kind=="selected_sum"&&m.unit=="₽").ok_or_else(||anyhow::anyhow!("missing measure"))?.value.parse::<Decimal>()?;
-                format!("Сценарий: если все выбранные платежи задержатся, поступления до их получения будут ниже плана на {selected:.2} ₽. Это оценка риска, а не прогноз.")
-            }
-            (Margin,Claim::PriceMix)=>"Гипотеза для проверки: изменился состав продаж. Сравните маржу одних и тех же товаров в обоих периодах при одинаковых весах.".into(),
-            (Margin,Claim::UnitCost)=>"Гипотеза для проверки: изменилась себестоимость. Сопоставьте закупочные цены одинаковых товаров на даты продаж. Текущего прайс-листа для этого недостаточно.".into(),
-            (Messages,Claim::Prevention)=>"Рекомендация: начните с самой частой причины. Сравните число повторных жалоб на 100 доставок до и после изменения процесса.".into(),
-            (Messages,Claim::FollowUp)=>"Рекомендация: свяжитесь с заявителями после решения проблемы и проверьте, сколько обращений пришлось открыть повторно.".into(),
-            _=>anyhow::bail!("unknown_predicate"),
-        };
-        Ok((*claim,text))
-    });
-    let ok = method.is_ok();
-    out.trace.validation = if ok { "VALIDATED" } else { "REJECTED" }.into();
-    out.trace.security = if stats.network_calls > 0 {
-        "TYPED_ONLY"
-    } else {
-        "LOCAL"
+fn push_placeholder(
+    placeholders: &mut Vec<PlaceholderSpec>,
+    values: &mut LocalPlaceholderValues,
+    seen: &mut BTreeSet<(u8, String)>,
+    role: EvidenceRole,
+    trend: EvidenceTrend,
+    val: String,
+) {
+    if val.trim().is_empty() || placeholders.len() >= 24 {
+        return;
     }
-    .into();
-    out.trace.decision =
-        "Проверка метода по одноразовой ссылке. Вопрос, история и показатели остаются локально."
-            .into();
-    out.trace.audit_ids = stats.audit_ids;
-    out.trace.fallback_used = !ok;
-    out.llm = LlmMetrics {
-        provider: gw.provider().to_owned(),
-        model: gw.model().to_owned(),
-        costs_rub: stats.costs_rub.iter().filter_map(|n| n.as_f64()).collect(),
-        latency_ms: stats.latency_ms,
-        prompt_tokens: stats.prompt_tokens,
-        completion_tokens: stats.completion_tokens,
-        total_tokens: stats.total_tokens,
-        network_calls: stats.network_calls,
-        attempts: stats.attempts,
-        responses: stats.responses,
-        payload_verified: ok,
-        validated: u64::from(ok),
-        failures: stats.attempts - u64::from(ok),
-        plan_valid: false,
-        answer_valid: ok,
-        fallback: !ok,
-        source: if !ok {
-            "fallback"
-        } else if gw.provider() == "mock" {
-            "mock"
-        } else {
-            "model"
-        }
-        .into(),
-        mode_label: if !ok {
-            "Validation rejected"
-        } else if gw.provider() == "mock" {
-            "Cloud verification suggestion"
-        } else if gw.is_local_loopback() {
-            "Local LLM-assisted answer"
-        } else {
-            "Cloud LLM-assisted answer"
-        }
-        .into(),
-        model_contribution: if ok {
-            "Модель выбрала метод аналитической проверки из допустимых вариантов.".into()
-        } else {
-            "Ответ модели отклонён; показан локальный расчёт.".into()
-        },
+    let tag = role as u8;
+    if !seen.insert((tag, val.clone())) {
+        return;
+    }
+    let token = format!("{{{{F{}}}}}", placeholders.len());
+    values.0.insert(token.clone(), val);
+    placeholders.push(PlaceholderSpec { token, role, trend });
+}
+
+fn build_safe_evidence(
+    branches: &[Branch],
+    out: &LocalAnswer,
+    all_facts: &[(Request, LocalFact)],
+) -> (SafeEvidenceBundle, LocalPlaceholderValues) {
+    let mut bundle = SafeEvidenceBundle {
+        domain: branches
+            .first()
+            .and_then(|b| b.request.ops.first())
+            .map_or_else(|| "Finance".into(), |op| format!("{op:?}")),
+        wants_explanation: branches.iter().any(|b| b.request.semantic.explain),
+        wants_recommendation: branches.iter().any(|b| b.request.semantic.recommend),
+        wants_risks: branches.iter().any(|b| b.request.semantic.wants_risks),
+        wants_no_table: branches.iter().any(|b| b.request.semantic.wants_no_table),
+        is_partial: out.trace.coverage == "PARTIAL",
+        ..Default::default()
     };
-    match method {
-        Ok((claim, text)) => {
-            out.trace.relation = "Verification".into();
-            out.trace.claims.push(BoundClaim {
-                fact: out
-                    .trace
-                    .operations
-                    .iter()
-                    .position(|v| v == &format!("{op:?}"))
-                    .unwrap(),
-                predicate: format!("{claim:?}"),
-                metric: None,
-                statement: text.clone(),
-            });
-            out.answer.push('\n');
-            out.answer.push_str(&text);
-            out.sections[0].summary = out.answer.clone();
+    let mut values = LocalPlaceholderValues::default();
+    let mut seen: BTreeSet<(u8, String)> = BTreeSet::new();
+    let mut gaps: BTreeSet<u8> = BTreeSet::new();
+
+    for (q, f) in all_facts {
+        if let Some(p_col) = f
+            .columns
+            .iter()
+            .position(|c| matches!(c.as_str(), "Период" | "Дата" | "На конец дня"))
+        {
+            if f.rows.len() == 2 {
+                push_placeholder(
+                    &mut bundle.placeholders,
+                    &mut values,
+                    &mut seen,
+                    EvidenceRole::PeriodReference,
+                    EvidenceTrend::Neutral,
+                    f.rows[0][p_col].clone(),
+                );
+                push_placeholder(
+                    &mut bundle.placeholders,
+                    &mut values,
+                    &mut seen,
+                    EvidenceRole::PeriodTarget,
+                    EvidenceTrend::Neutral,
+                    f.rows[1][p_col].clone(),
+                );
+            } else if let Some(last) = f.rows.last() {
+                push_placeholder(
+                    &mut bundle.placeholders,
+                    &mut values,
+                    &mut seen,
+                    EvidenceRole::PeriodTarget,
+                    EvidenceTrend::Neutral,
+                    last[p_col].clone(),
+                );
+            }
         }
-        Err(e) => {
-            let code = gateway::classify_error(&e);
-            out.trace.failure_stage = Some("Review".into());
-            out.trace.http_status = gateway::extract_http_status(&e);
-            out.trace.rejection_reason = Some(code.into());
-            out.warnings.push(format!(
-                "{} Показан локальный расчёт без предложения модели.",
-                gateway::safe_error_message(code, out.trace.http_status)
-            ));
+
+        if let Some(last) = f.rows.last()
+            && q.semantic.group == Group::Period
+        {
+            let prev = (f.rows.len() == 2).then(|| &f.rows[0]);
+            for (idx, col) in f.columns.iter().enumerate() {
+                let raw = &last[idx];
+                let trend = prev
+                    .and_then(|pr| {
+                        let a = pr[idx].parse::<Decimal>().ok()?;
+                        let b = raw.parse::<Decimal>().ok()?;
+                        Some(if b > a {
+                            EvidenceTrend::Growth
+                        } else if b < a {
+                            EvidenceTrend::Decline
+                        } else {
+                            EvidenceTrend::Flat
+                        })
+                    })
+                    .unwrap_or(EvidenceTrend::Neutral);
+                match col.as_str() {
+                    "Выручка, ₽" => push_placeholder(
+                        &mut bundle.placeholders,
+                        &mut values,
+                        &mut seen,
+                        EvidenceRole::Revenue,
+                        trend,
+                        format_rub_or_pct(raw, false),
+                    ),
+                    "Себестоимость, ₽" => push_placeholder(
+                        &mut bundle.placeholders,
+                        &mut values,
+                        &mut seen,
+                        EvidenceRole::Cost,
+                        trend,
+                        format_rub_or_pct(raw, false),
+                    ),
+                    "Валовая прибыль, ₽" => {
+                        let prof_trend = if trend == EvidenceTrend::Neutral {
+                            raw.parse::<Decimal>()
+                                .ok()
+                                .map_or(EvidenceTrend::Neutral, |d| {
+                                    if d > Decimal::ZERO {
+                                        EvidenceTrend::Positive
+                                    } else if d < Decimal::ZERO {
+                                        EvidenceTrend::Negative
+                                    } else {
+                                        EvidenceTrend::Zero
+                                    }
+                                })
+                        } else {
+                            trend
+                        };
+                        push_placeholder(
+                            &mut bundle.placeholders,
+                            &mut values,
+                            &mut seen,
+                            EvidenceRole::Profit,
+                            prof_trend,
+                            format_rub_or_pct(raw, false),
+                        );
+                    }
+                    "Маржа, %" => push_placeholder(
+                        &mut bundle.placeholders,
+                        &mut values,
+                        &mut seen,
+                        EvidenceRole::MarginPct,
+                        trend,
+                        format_rub_or_pct(raw, true),
+                    ),
+                    "Заказов, шт." => push_placeholder(
+                        &mut bundle.placeholders,
+                        &mut values,
+                        &mut seen,
+                        EvidenceRole::OrdersCount,
+                        trend,
+                        raw.clone(),
+                    ),
+                    "Сумма заказов, ₽" => push_placeholder(
+                        &mut bundle.placeholders,
+                        &mut values,
+                        &mut seen,
+                        EvidenceRole::OrdersSum,
+                        trend,
+                        format_rub_or_pct(raw, false),
+                    ),
+                    "Задолженность, ₽" | "Сумма задолженности, ₽" => {
+                        push_placeholder(
+                            &mut bundle.placeholders,
+                            &mut values,
+                            &mut seen,
+                            EvidenceRole::DebtSelected,
+                            trend,
+                            format_rub_or_pct(raw, false),
+                        )
+                    }
+                    "Количество позиций" => push_placeholder(
+                        &mut bundle.placeholders,
+                        &mut values,
+                        &mut seen,
+                        EvidenceRole::StockPositions,
+                        trend,
+                        raw.clone(),
+                    ),
+                    _ => {}
+                }
+            }
+        }
+
+        if let Some(s) = &f.selection {
+            push_placeholder(
+                &mut bundle.placeholders,
+                &mut values,
+                &mut seen,
+                EvidenceRole::SelectedCount,
+                EvidenceTrend::Neutral,
+                s.matched.to_string(),
+            );
+            push_placeholder(
+                &mut bundle.placeholders,
+                &mut values,
+                &mut seen,
+                EvidenceRole::PopulationCount,
+                EvidenceTrend::Neutral,
+                s.population.to_string(),
+            );
+            if s.unit == Unit::Rubles {
+                let role = if q.ops.contains(&Debt) {
+                    EvidenceRole::DebtSelected
+                } else {
+                    EvidenceRole::OrdersSum
+                };
+                push_placeholder(
+                    &mut bundle.placeholders,
+                    &mut values,
+                    &mut seen,
+                    role,
+                    EvidenceTrend::Neutral,
+                    format!("{:.2} ₽", s.shown_sum),
+                );
+                if q.ops.contains(&Debt) && s.total > Decimal::ZERO {
+                    push_placeholder(
+                        &mut bundle.placeholders,
+                        &mut values,
+                        &mut seen,
+                        EvidenceRole::DebtPopulation,
+                        EvidenceTrend::Neutral,
+                        format!("{:.2} ₽", s.total),
+                    );
+                }
+            }
+        }
+
+        for (k, v) in &f.derived_values {
+            match k.as_str() {
+                "expected_payment_sum" => push_placeholder(
+                    &mut bundle.placeholders,
+                    &mut values,
+                    &mut seen,
+                    EvidenceRole::ExpectedRepayment,
+                    EvidenceTrend::Positive,
+                    format!("{v} ₽"),
+                ),
+                "remaining_debt_sum" => push_placeholder(
+                    &mut bundle.placeholders,
+                    &mut values,
+                    &mut seen,
+                    EvidenceRole::RemainingDebt,
+                    EvidenceTrend::Neutral,
+                    format!("{v} ₽"),
+                ),
+                "repayment_rate_pct" | "expected_share_of_population_pct" => push_placeholder(
+                    &mut bundle.placeholders,
+                    &mut values,
+                    &mut seen,
+                    EvidenceRole::RepaymentSharePct,
+                    EvidenceTrend::Neutral,
+                    format!("{v}%"),
+                ),
+                "unit_ratio_cost" => push_placeholder(
+                    &mut bundle.placeholders,
+                    &mut values,
+                    &mut seen,
+                    EvidenceRole::CostPerUnit,
+                    EvidenceTrend::Neutral,
+                    format!("{v} ₽"),
+                ),
+                "cost_ratio_pct" => push_placeholder(
+                    &mut bundle.placeholders,
+                    &mut values,
+                    &mut seen,
+                    EvidenceRole::CostRatioPct,
+                    EvidenceTrend::Neutral,
+                    format!("{v}%"),
+                ),
+                "counterfactual_cost" => push_placeholder(
+                    &mut bundle.placeholders,
+                    &mut values,
+                    &mut seen,
+                    EvidenceRole::ProjectedCost,
+                    EvidenceTrend::Neutral,
+                    format!("{v} ₽"),
+                ),
+                "counterfactual_profit" | "needed_revenue" => push_placeholder(
+                    &mut bundle.placeholders,
+                    &mut values,
+                    &mut seen,
+                    EvidenceRole::ProjectedProfit,
+                    EvidenceTrend::Neutral,
+                    format!("{v} ₽"),
+                ),
+                "profit_delta" | "counterfactual_profit_delta" => push_placeholder(
+                    &mut bundle.placeholders,
+                    &mut values,
+                    &mut seen,
+                    EvidenceRole::ProfitDelta,
+                    if v.starts_with('-') {
+                        EvidenceTrend::Negative
+                    } else {
+                        EvidenceTrend::Positive
+                    },
+                    format!("{v} ₽"),
+                ),
+                "null_cost_lines" => {
+                    let has_issue = v != "0";
+                    if has_issue && gaps.insert(0) {
+                        bundle.data_gaps.push(DataGapKind::MissingPurchasePrices);
+                    }
+                    push_placeholder(
+                        &mut bundle.placeholders,
+                        &mut values,
+                        &mut seen,
+                        EvidenceRole::NullCostCount,
+                        if has_issue {
+                            EvidenceTrend::IssueDetected
+                        } else {
+                            EvidenceTrend::Clean
+                        },
+                        v.clone(),
+                    );
+                }
+                "zero_cost_lines" => {
+                    let has_issue = v != "0";
+                    if has_issue && gaps.insert(1) {
+                        bundle.data_gaps.push(DataGapKind::ZeroPurchasePrices);
+                    }
+                    push_placeholder(
+                        &mut bundle.placeholders,
+                        &mut values,
+                        &mut seen,
+                        EvidenceRole::ZeroCostCount,
+                        if has_issue {
+                            EvidenceTrend::IssueDetected
+                        } else {
+                            EvidenceTrend::Clean
+                        },
+                        v.clone(),
+                    );
+                }
+                "advances_sum" => {
+                    if v != "0" && v != "0.00" && gaps.insert(4) {
+                        bundle.data_gaps.push(DataGapKind::CustomerAdvancesPresent);
+                    }
+                    push_placeholder(
+                        &mut bundle.placeholders,
+                        &mut values,
+                        &mut seen,
+                        EvidenceRole::AdvanceCreditSum,
+                        EvidenceTrend::Neutral,
+                        format!("{v} ₽"),
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        if (q.ops.contains(&Profit) || q.ops.contains(&Margin) || q.ops.contains(&Markup))
+            && gaps.insert(2)
+        {
+            bundle.data_gaps.push(DataGapKind::IndirectExpensesExcluded);
+        }
+        if (q.ops.contains(&Orders) || q.ops.contains(&Revenue)) && gaps.insert(3) {
+            bundle.data_gaps.push(DataGapKind::CancelledOrdersPresent);
+        }
+    }
+
+    for sec in &out.sections {
+        for m in &sec.metrics {
+            if m.kind == "share" {
+                let conc = m
+                    .value
+                    .parse::<Decimal>()
+                    .ok()
+                    .map_or(EvidenceTrend::Neutral, |p| {
+                        if p > Decimal::from(50) {
+                            EvidenceTrend::HighConcentration
+                        } else {
+                            EvidenceTrend::ModerateConcentration
+                        }
+                    });
+                push_placeholder(
+                    &mut bundle.placeholders,
+                    &mut values,
+                    &mut seen,
+                    EvidenceRole::RepaymentSharePct,
+                    conc,
+                    format!("{}%", m.value),
+                );
+            }
+        }
+    }
+    if bundle.placeholders.is_empty() && !out.structured_data.rows.is_empty() {
+        push_placeholder(
+            &mut bundle.placeholders,
+            &mut values,
+            &mut seen,
+            EvidenceRole::SelectedCount,
+            EvidenceTrend::Neutral,
+            out.structured_data.rows.len().to_string(),
+        );
+    }
+    (bundle, values)
+}
+
+fn apply_synthesis(out: &mut LocalAnswer, synth: ValidatedSynthesis, branches: &[Branch]) {
+    let mut additions = Vec::new();
+    let wants_narrative = branches.iter().any(|b| {
+        b.request.semantic.wants_risks
+            || b.request.semantic.recommend
+            || b.request.semantic.explain
+            || b.request.semantic.wants_no_table
+    });
+
+    if !synth.headline.trim().is_empty() && (out.answer.trim().is_empty() || wants_narrative) {
+        additions.push(synth.headline.clone());
+        out.trace.claims.push(BoundClaim {
+            fact: 0,
+            predicate: "Headline".into(),
+            metric: None,
+            statement: synth.headline,
+        });
+    }
+    if (out.answer.trim().is_empty() || wants_narrative) && !synth.facts.is_empty() {
+        let fact_lines: Vec<_> = synth
+            .facts
+            .iter()
+            .filter(|f| !out.answer.contains(f.as_str()))
+            .cloned()
+            .collect();
+        if !fact_lines.is_empty() {
+            additions.push(format!("Ключевые факты:\n- {}", fact_lines.join("\n- ")));
+        }
+    }
+    if !synth.analysis.trim().is_empty() && !out.answer.contains(&synth.analysis) {
+        out.trace.claims.push(BoundClaim {
+            fact: 0,
+            predicate: "Analysis".into(),
+            metric: None,
+            statement: synth.analysis.clone(),
+        });
+        additions.push(format!("Анализ: {}", synth.analysis));
+    }
+    if !synth.hypotheses.is_empty() {
+        for h in &synth.hypotheses {
+            out.trace.claims.push(BoundClaim {
+                fact: 0,
+                predicate: "Hypothesis".into(),
+                metric: None,
+                statement: h.clone(),
+            });
+        }
+        additions.push(format!("Гипотезы:\n- {}", synth.hypotheses.join("\n- ")));
+    }
+    if !synth.recommendations.is_empty() {
+        for r in &synth.recommendations {
+            out.trace.claims.push(BoundClaim {
+                fact: 0,
+                predicate: "Recommendation".into(),
+                metric: None,
+                statement: r.clone(),
+            });
+        }
+        additions.push(format!(
+            "Рекомендации:\n- {}",
+            synth.recommendations.join("\n- ")
+        ));
+    }
+    if !synth.data_gaps.is_empty() {
+        for g in &synth.data_gaps {
+            out.trace.claims.push(BoundClaim {
+                fact: 0,
+                predicate: "DataGap".into(),
+                metric: None,
+                statement: g.clone(),
+            });
+        }
+        additions.push(format!(
+            "Ограничения данных:\n- {}",
+            synth.data_gaps.join("\n- ")
+        ));
+    }
+    if !additions.is_empty() {
+        if !out.answer.trim().is_empty() {
+            out.answer.push_str("\n\n");
+        }
+        out.answer.push_str(&additions.join("\n\n"));
+        if let Some(sec) = out.sections.first_mut() {
+            sec.summary = out.answer.clone();
         }
     }
 }
@@ -830,7 +1335,7 @@ fn verify(
             requirement: format!("{need:?}"),
             satisfied: ok,
         });
-        if !ok && issue.is_none() && f.matched != Some(0) {
+        if !ok && issue.is_none() && f.matched != Some(0) && need != Recommendation {
             f.warnings.push(
                 match need {
                     Share => {
@@ -1120,6 +1625,325 @@ mod rc7_tests {
         )
         .await;
         assert_eq!(unsup.trace.coverage, "PARTIAL");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rc8_fixes_all_defects_and_enforces_cloud_privacy() -> anyhow::Result<()> {
+        let (app, pool) = setup_test_app().await?;
+        let gw = app.gateway.read().await;
+
+        // 1 & 2: 35% repayment scenario -> COMPLETE, typed rubles unit, compact detail_columns
+        let (rep35, _) = answer(
+            &app,
+            &pool,
+            &gw,
+            "Какая сумма поступит, если должники вернут 35% задолженности?",
+            None,
+        )
+        .await;
+        assert_eq!(
+            rep35.trace.coverage, "COMPLETE",
+            "warnings={:?}",
+            rep35.warnings
+        );
+        assert!(
+            rep35.answer.contains("7350000.00"),
+            "rep35={}",
+            rep35.answer
+        );
+        assert!(
+            rep35
+                .structured_data
+                .column_units
+                .iter()
+                .all(|u| u == "text" || u == "rubles"),
+            "units={:?}",
+            rep35.structured_data.column_units
+        );
+        assert!(!rep35.structured_data.detail_columns.is_empty());
+
+        // 3: Cost-structure counterfactual (Sep 2026 at Aug 2026 cost ratio 60% -> cost 1.2M, profit 800k, delta -200k)
+        let (cf, _) = answer(
+            &app,
+            &pool,
+            &gw,
+            "Какова была бы валовая прибыль за сентябрь 2026 года при августовской структуре затрат?",
+            None,
+        )
+        .await;
+        assert_eq!(cf.trace.coverage, "COMPLETE", "warnings={:?}", cf.warnings);
+        assert!(cf.answer.contains("1200000.00"), "cf cost={}", cf.answer);
+        assert!(cf.answer.contains("800000.00"), "cf profit={}", cf.answer);
+
+        // 4: Independent two-threshold Orders + Debt join -> COMPLETE, no false clarification
+        let (joined, _) = answer(
+            &app,
+            &pool,
+            &gw,
+            "Покажи клиентов с суммой заказов свыше 1 500 000 рублей и текущей задолженностью более 2 500 000 рублей",
+            None,
+        )
+        .await;
+        assert_eq!(joined.trace.coverage, "COMPLETE");
+        assert!(!joined.clarification_required);
+        assert_eq!(joined.structured_data.rows.len(), 4);
+
+        // 5 & 11: Risks + recommendations + no_table (fresh scope window)
+        app.scopes.lock().await.clear();
+        let (risks, _) = answer(
+            &app,
+            &pool,
+            &gw,
+            "Какие финансовые риски по задолженности и какие управленческие рекомендации можно предложить без таблицы?",
+            None,
+        )
+        .await;
+        assert!(risks.structured_data.no_table);
+        assert!(
+            risks.answer.contains("Рекомендации:"),
+            "risks={} mode={} src={} cats={:?} priv={} warnings={:?}",
+            risks.answer,
+            risks.llm.mode_label,
+            risks.llm.source,
+            risks.trace.categories,
+            risks.privacy_summary,
+            risks.warnings
+        );
+        let dedup_len = risks
+            .warnings
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len();
+        assert_eq!(risks.warnings.len(), dedup_len);
+
+        // 6: Period retention on follow-up even after PARTIAL turn
+        let (p1, ctx_p1) = answer(
+            &app,
+            &pool,
+            &gw,
+            "Какая выручка за август 2026 года и медиана?",
+            None,
+        )
+        .await;
+        assert_eq!(p1.trace.coverage, "PARTIAL");
+        assert!(ctx_p1.is_some());
+        let (p2, _) = answer(
+            &app,
+            &pool,
+            &gw,
+            "Добавь количество заказов",
+            ctx_p1.as_ref(),
+        )
+        .await;
+        assert_eq!(p2.trace.coverage, "COMPLETE");
+        assert_eq!(p2.structured_data.rows.len(), 1);
+        assert_eq!(p2.structured_data.rows[0][0], "2026-08");
+        assert!(
+            p2.structured_data
+                .columns
+                .contains(&"Проведено заказов".into()),
+            "cols={:?}",
+            p2.structured_data.columns
+        );
+
+        // 7 & 8: Purchase-price audit distinguishing NULL vs 0 (and not Shortage!)
+        sqlx::query(
+            "INSERT INTO Catalog_Номенклатура VALUES ('i_null','IN','ТоварNull','Г1','шт',NULL,'1000',0);
+             INSERT INTO Catalog_Номенклатура VALUES ('i_zero','IZ','ТоварZero','Г1','шт','0','1000',0);
+             INSERT INTO Document_ЗаказКлиента VALUES ('ord_oct','О-10','2026-10-10T10:00:00',1,0,'o1','c1','e1','Закрыт','2000.00','','');
+             INSERT INTO Document_ЗаказКлиента_Товары VALUES ('ord_oct',1,'i_null','w1','1','1000','0','1000.00');
+             INSERT INTO Document_ЗаказКлиента_Товары VALUES ('ord_oct',2,'i_zero','w1','1','1000','0','1000.00');
+             INSERT INTO Document_РеализацияТоваровУслуг VALUES ('r_oct','Р-10','2026-10-12T10:00:00',1,0,'ord_oct','o1','c1','2000.00');",
+        )
+        .execute(&pool)
+        .await?;
+        let (audit, _) = answer(
+            &app,
+            &pool,
+            &gw,
+            "Проверь нулевые и отсутствующие закупочные цены и прибыль за октябрь 2026 года",
+            None,
+        )
+        .await;
+        assert!(
+            !audit.trace.plan.iter().any(|p| p == "Shortage"),
+            "plan={:?}",
+            audit.trace.plan
+        );
+        assert!(
+            audit.answer.contains("без закупочной цены (NULL)")
+                && audit.answer.contains("нулевых цен: 1"),
+            "audit={}",
+            audit.answer
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rc8_loopback_llm_uses_placeholders_blocks_pii_and_rejects_hallucinations()
+    -> anyhow::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let captured = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let captured_srv = captured.clone();
+
+        let server = tokio::spawn(async move {
+            let responses = [
+                serde_json::json!({
+                    "ordered_indices": [0],
+                    "focus": "FinancialPerformance",
+                    "table_preference": "Compact",
+                    "join_customer_orders_debt": false,
+                    "include_cost_audit": true,
+                    "include_counterfactual": false,
+                    "extra_checks": ["CheckCancelledOrders"]
+                })
+                .to_string(),
+                serde_json::json!({
+                    "headline": "Итог по выручке: {{F1}} за период {{F0}}.",
+                    "facts": ["Период {{F0}}: выручка составила {{F1}}."],
+                    "analysis": "Показатель {{F1}} подтверждён по проведенным реализациям за {{F0}}.",
+                    "hypotheses": ["Сопоставьте вклад товарных групп в {{F1}}."],
+                    "recommendations": ["Проверить маржинальность ассортимента за {{F0}}."],
+                    "data_gaps": ["Косвенные расходы не учтены."]
+                })
+                .to_string(),
+                // Second query: plan OK, synthesis tries hallucinated currency figure -> MUST BE REJECTED!
+                serde_json::json!({
+                    "ordered_indices": [0],
+                    "focus": "FinancialPerformance",
+                    "table_preference": "Compact",
+                    "join_customer_orders_debt": false,
+                    "include_cost_audit": false,
+                    "include_counterfactual": false,
+                    "extra_checks": []
+                })
+                .to_string(),
+                serde_json::json!({
+                    "headline": "Прибыль выросла на 999999 ₽",
+                    "facts": ["{{F0}} {{F1}}"],
+                    "analysis": "Неподтверждённая цифра 123456 ₽",
+                    "hypotheses": ["Гипотеза {{F0}}"],
+                    "recommendations": [],
+                    "data_gaps": []
+                })
+                .to_string(),
+            ];
+            for content in responses {
+                let (mut sock, _) = match listener.accept().await {
+                    Ok(pair) => pair,
+                    Err(_) => break,
+                };
+                let mut buf = vec![0u8; 32768];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                captured_srv.lock().await.push(raw);
+                let body = serde_json::json!({
+                    "choices": [{"message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 110, "completion_tokens": 45, "total_tokens": 155}
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let (mut app, pool) = setup_test_app().await?;
+        let dir = std::env::temp_dir().join(format!("pg_rc8_cloud_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+        let gw = Gateway::for_test_loopback(
+            "openai",
+            "gpt-4.1-mini",
+            format!("http://127.0.0.1:{port}/v1/chat/completions"),
+            &dir,
+        )?;
+        app.gateway = tokio::sync::RwLock::new(gw);
+        let gw_ref = app.gateway.read().await;
+
+        // 1. Broad aggregate query (August has 6 distinct customers >= min_group=5)
+        let (ok_res, _) = answer(
+            &app,
+            &pool,
+            &gw_ref,
+            "Какая выручка за август 2026 года?",
+            None,
+        )
+        .await;
+        assert_eq!(ok_res.trace.coverage, "COMPLETE");
+        assert_eq!(
+            ok_res.llm.network_calls, 2,
+            "mode={} rej={:?} warnings={:?}",
+            ok_res.llm.mode_label, ok_res.trace.rejection_reason, ok_res.warnings
+        );
+        assert!(ok_res.llm.plan_valid && ok_res.llm.answer_valid && !ok_res.llm.fallback);
+        assert!(
+            ok_res.answer.contains("21000000.00"),
+            "answer={}",
+            ok_res.answer
+        );
+        assert!(
+            !ok_res.answer.contains("{{F"),
+            "unsubstituted token in {}",
+            ok_res.answer
+        );
+
+        // 2. PII query -> ZERO network calls
+        let calls_before = captured.lock().await.len();
+        let (pii_res, _) = answer(&app, &pool, &gw_ref, "Контакты и телефон Клиент 1", None).await;
+        assert_eq!(pii_res.llm.network_calls, 0);
+        assert_eq!(captured.lock().await.len(), calls_before);
+
+        // 3. Hallucinated raw amount from LLM -> REJECTED cleanly with fallback
+        let (rej_res, _) = answer(
+            &app,
+            &pool,
+            &gw_ref,
+            "Какая валовая прибыль за август 2026 года?",
+            None,
+        )
+        .await;
+        assert_eq!(rej_res.trace.validation, "REJECTED");
+        assert!(rej_res.llm.fallback);
+        assert!(
+            rej_res.answer.contains("8400000.00"),
+            "local fallback missing: {}",
+            rej_res.answer
+        );
+        assert!(!rej_res.answer.contains("999999"));
+
+        let reqs = captured.lock().await;
+        assert_eq!(reqs.len(), 4);
+        for raw_http in reqs.iter() {
+            assert!(
+                !raw_http.contains("21000000"),
+                "raw revenue leaked to cloud: {raw_http}"
+            );
+            assert!(
+                !raw_http.contains("8400000"),
+                "raw profit leaked to cloud: {raw_http}"
+            );
+            assert!(
+                !raw_http.contains("2026-08"),
+                "raw period leaked to cloud: {raw_http}"
+            );
+            assert!(
+                !raw_http.contains("Клиент"),
+                "customer name leaked to cloud: {raw_http}"
+            );
+            assert!(
+                !raw_http.contains("август"),
+                "raw user question leaked to cloud: {raw_http}"
+            );
+        }
+        server.abort();
         Ok(())
     }
 }

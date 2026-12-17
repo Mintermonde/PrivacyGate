@@ -254,7 +254,18 @@ fn intent(s: &str) -> Vec<Operation> {
         "оплат труда",
         "оплаты труда",
     ]);
+    let purchase_price_topic = has(&[
+        "закупочн",
+        "цен закуп",
+        "цены закуп",
+        "цене закуп",
+        "стоимост закуп",
+        "прайс",
+        "структур затрат",
+        "структуры затрат",
+    ]);
     let shortage = (has(&["товар", "склад", "запас", "позиц", "материал"])
+        && !purchase_price_topic
         && !has(&[
             "недостаточно дан",
             "данных недостат",
@@ -262,7 +273,17 @@ fn intent(s: &str) -> Vec<Operation> {
             "не хватает дан",
         ])
         && has(&["дефицит", "не хват", "нехват", "не достат", "недостат"]))
-        || has(&["докупить", "закуп", "дозаказ", "пополн"]);
+        || has(&[
+            "докупить",
+            "дозаказ",
+            "пополн",
+            "к закупк",
+            "потребност в закуп",
+            "потребность в закуп",
+        ])
+        || (has(&["закуп"])
+            && !purchase_price_topic
+            && !has(&["прибыл", "марж", "себестоим", "рентабельн", "затрат"]));
     let stock = !REMAINING_DEBT.is_match(s)
         && s.split(|c: char| !c.is_alphabetic()).any(|w| {
             ["остат", "остал", "наличи", "склад", "остать"]
@@ -339,7 +360,24 @@ fn intent(s: &str) -> Vec<Operation> {
                     .iter()
                     .any(|p| source.contains(p)),
             ),
-            (Profit, source.contains("прибыл")),
+            (
+                Profit,
+                source.contains("прибыл")
+                    || (source.contains("закупоч")
+                        && [
+                            "цен",
+                            "стоимост",
+                            "нулев",
+                            "отсутств",
+                            "провер",
+                            "аудит",
+                            "не заполн",
+                        ]
+                        .iter()
+                        .any(|w| source.contains(w)))
+                    || source.contains("структур затрат")
+                    || source.contains("структуры затрат"),
+            ),
             (
                 Margin,
                 source.contains("марж") || source.contains("рентабельн"),
@@ -466,9 +504,18 @@ fn unsupported_clauses(s: &str, ops: &[Operation]) -> Vec<String> {
         let clause_ops = intent(clause);
         let share_or_ratio_followup = clause.starts_with("сколько это")
             || clause.starts_with("сколько процент")
+            || clause.starts_with("сколько остан")
+            || clause.starts_with("какой остат")
             || clause.starts_with("какую долю")
             || clause.starts_with("какой процент")
-            || clause.starts_with("какой была бы");
+            || clause.starts_with("какой была бы")
+            || clause.contains("риск")
+            || clause.contains("рекоменд")
+            || clause.contains("гипотез")
+            || clause.contains("без таблиц")
+            || clause.starts_with("что можно ожида")
+            || clause.starts_with("как измен")
+            || clause.starts_with("в чем причин");
         let independent_question = clause.split_whitespace().count() >= 2
             && [
                 "какой",

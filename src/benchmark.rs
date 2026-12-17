@@ -363,6 +363,7 @@ mod tests {
         let grid = crate::model::Grid {
             columns: vec!["Заказ".into()],
             rows: vec![vec!["A".into()], vec!["B".into()]],
+            ..Default::default()
         };
         let expected = [
             serde_json::json!({"заказ":"B"}),

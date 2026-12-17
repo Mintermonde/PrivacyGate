@@ -203,7 +203,7 @@ pub(super) struct OpenAiCompatible {
     base_url: String,
     retries: u8,
     attempts: AtomicU64,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     pub(super) endpoint: String,
 }
 
@@ -359,7 +359,7 @@ impl OpenAiCompatible {
         }
         let client = builder.build()?;
         let base_str = url.as_str().trim_end_matches('/').to_owned();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-utils"))]
         let endpoint = format!("{base_str}/chat/completions");
         Ok(Self {
             profile,
@@ -368,12 +368,12 @@ impl OpenAiCompatible {
             base_url: base_str,
             retries,
             attempts: AtomicU64::new(0),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-utils"))]
             endpoint,
         })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn for_mock_server(
         profile: &'static ProviderProfile,
         key: SecretString,
@@ -409,9 +409,9 @@ impl OpenAiCompatible {
     }
 
     fn chat_destination(&self) -> String {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-utils"))]
         return self.endpoint.clone();
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-utils")))]
         format!("{}/chat/completions", self.base_url)
     }
 
@@ -856,6 +856,34 @@ impl CloudProvider {
     ) -> Result<CompletionMeta> {
         let remote = match self {
             Self::Mock(mock) => return Ok(mock.complete(phase, ops, signals)),
+            Self::Remote(remote) => remote,
+        };
+        let started = Instant::now();
+        let bytes = remote.send(journal, id, Some(body), stats).await?;
+        let mut meta = read_completion(&bytes)?;
+        meta.latency_ms = started.elapsed().as_millis() as u64;
+        Ok(meta)
+    }
+
+    pub async fn complete_cloud_json(
+        &self,
+        journal: &Journal,
+        id: Uuid,
+        body: &ValidatedPayload,
+        mock_response: impl FnOnce() -> String,
+        stats: &mut GatewayCallStats,
+    ) -> Result<CompletionMeta> {
+        let remote = match self {
+            Self::Mock(_) => {
+                return Ok(CompletionMeta {
+                    cost_rub: None,
+                    content: mock_response(),
+                    latency_ms: 0,
+                    prompt_tokens: None,
+                    completion_tokens: None,
+                    total_tokens: None,
+                });
+            }
             Self::Remote(remote) => remote,
         };
         let started = Instant::now();

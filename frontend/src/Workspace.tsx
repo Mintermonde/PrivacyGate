@@ -4,7 +4,7 @@ import {
   ArrowUp, Boxes, ChartNoAxesCombined, Database, Paperclip,
   ScanLine, ShieldCheck, Wallet, UsersRound,
 } from "lucide-react"
-import { useApi, type Chat, type Health, type Result } from "./api"
+import { useApi, type Chat, type ColumnUnit, type Health, type Result } from "./api"
 import { Button, GridTable, Loading, Status } from "./components/ui"
 import { AnimatePresence, motion, useReducedMotion } from "motion/react"
 import { ModelMenu } from "./ModelMenu"
@@ -253,18 +253,55 @@ function readable(text: string) {
     .replace(/(\d)%/g, "$1\u00a0%")
 }
 
-function cellValue(title: string, value: string) {
-  if (/^(Период|Дата|На конец дня|Изменение)/.test(title)) return readable(value)
+function cellValue(title: string, value: string, unit?: ColumnUnit) {
+  if (unit === "date" || /^(Период|Дата|На конец дня|Изменение)/.test(title)) {
+    if (/^\d{4}-\d{2}(-\d{2})?$/.test(value)) return readable(value)
+  }
   if (!/^-?\d+(\.\d+)?$/.test(value)) return value
+  if (unit === "rubles") return decimal(value) + "\u00a0₽"
+  if (unit === "percent") return decimal(value) + "\u00a0%"
+  if (unit === "percent_points") return decimal(value) + "\u00a0п.п."
+  if (unit === "count" || unit === "quantity") return decimal(value)
+  if (unit === "text") return value
   if (/^(Остаток|Количество|Обращений|Проведено|Потребность|К закупке)/.test(title)) return decimal(value)
   if (!/[₽%]|сальдо|^Реализации$|^Оплаты$|^Переплата$|^Сумма$/i.test(title)) return value
   return decimal(value) + (title.includes("%") ? "\u00a0%" : "\u00a0₽")
 }
 
-function Results({grid: {columns, rows}, label}: {grid:Result["structured_data"];label:string}) {
-  if (!columns.length) return null
-  const table = <GridTable columns={columns} rows={rows.map(row => row.map((v, i) => cellValue(columns[i], v)))} label={label} />
-  return rows.length > 30 ? <details><summary className="cursor-pointer">Все строки: {rows.length}</summary>{table}</details> : table
+function Results({grid, label}: {grid:Result["structured_data"];label:string}) {
+  const [expanded, setExpanded] = useState(false)
+  if (grid.no_table || !grid.columns.length) return null
+  const { columns, rows, column_units, detail_columns } = grid
+  const hiddenSet = new Set(detail_columns ?? [])
+  const visibleIndices = !expanded && hiddenSet.size > 0 && hiddenSet.size < columns.length
+    ? columns.map((_, i) => i).filter(i => !hiddenSet.has(i))
+    : columns.map((_, i) => i)
+  const canTranspose = rows.length === 2 && columns[0] === "Период" && visibleIndices.length >= 5
+  if (!expanded && canTranspose) {
+    const tCols = ["Показатель", readable(rows[0][0]), readable(rows[1][0])]
+    const tRows = visibleIndices.slice(1).map(idx => [
+      columns[idx],
+      cellValue(columns[idx], rows[0][idx], column_units?.[idx]),
+      cellValue(columns[idx], rows[1][idx], column_units?.[idx]),
+    ])
+    return <div className="grid min-w-0 gap-2">
+      <GridTable columns={tCols} rows={tRows} label={label} />
+      <div>
+        <Button size="compact" variant="link" onClick={() => setExpanded(true)}>Показать полную таблицу ({columns.length} ст.)</Button>
+      </div>
+    </div>
+  }
+  const viewCols = visibleIndices.map(i => columns[i])
+  const viewRows = rows.map(row => visibleIndices.map(i => cellValue(columns[i], row[i], column_units?.[i])))
+  const table = <GridTable columns={viewCols} rows={viewRows} label={label} />
+  return <div className="grid min-w-0 gap-2">
+    {rows.length > 30 ? <details><summary className="cursor-pointer">Все строки: {rows.length}</summary>{table}</details> : table}
+    {(hiddenSet.size > 0 || canTranspose) && <div>
+      <Button size="compact" variant="link" onClick={() => setExpanded(!expanded)}>
+        {expanded ? "Компактный вид" : `Показать детали (${hiddenSet.size})`}
+      </Button>
+    </div>}
+  </div>
 }
 
 function Answer({ report, result, inspect, source, fill, origin }: Links & { report: (text: string) => void; origin?: string; result: Result; fill: (text: string) => void }) {
@@ -286,7 +323,7 @@ function Answer({ report, result, inspect, source, fill, origin }: Links & { rep
           <AnswerText text={readable(summary)} />
           <Results grid={grid} label={title} />
         </section>) : <AnswerText text={result.sections ? readable(result.answer) : result.answer} />}
-      {result.warnings.map((w, index) => <SystemMessage key={index} text={w} />)}
+      {Array.from(new Set(result.warnings)).map((w, index) => <SystemMessage key={index} text={w} />)}
       {(result.clarification_required || result.status === "clarify") &&
         <Button variant="outline" onClick={() => fill(result.question)}>Уточнить вопрос</Button>}
       <Results grid={result.structured_data} label="Результаты" />
@@ -299,7 +336,7 @@ function Answer({ report, result, inspect, source, fill, origin }: Links & { rep
             <p className="text-xs">
               <strong>{result.llm.source === "local" ? (result.llm.attempts ? "Локальное уточнение" : "Локальный ответ · LLM не требовалась")
                 : result.llm.fallback ? "Локальный fallback · ответ LLM не принят"
-                : result.llm.source === "model" ? (result.trace?.validation === "VALIDATED" ? "Локальный расчёт · модель предложила способ проверки" : "Локальный расчёт · структура LLM · утверждения проверены")
+                : result.llm.source === "model" ? (result.llm.plan_valid && result.llm.answer_valid ? "Cloud LLM · планирование и синтез по плейсхолдерам" : result.trace?.validation === "VALIDATED" ? "Локальный расчёт · модель предложила способ проверки" : "Локальный расчёт · структура LLM · утверждения проверены")
                 : result.llm.source === "mock" ? "Симулятор · без LLM" : "Источник не зафиксирован"}</strong>
               {result.llm.attempts > 0 && ` · ${result.llm.provider} (${result.llm.model}) · задержка ${result.llm.latency_ms} мс · проверено ${result.llm.validated}/${result.llm.attempts} · ошибок ${result.llm.failures}`}
               {result.llm.total_tokens > 0 && ` · токены: ${result.llm.prompt_tokens} вх / ${result.llm.completion_tokens} вых`}

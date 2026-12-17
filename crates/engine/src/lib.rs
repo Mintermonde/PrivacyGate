@@ -10,9 +10,21 @@ pub mod plan;
 mod semantic;
 pub use intake::{parse, prohibited};
 pub use semantic::{
-    Aggregate, CounterfactualTarget, Group, ScenarioKind, ScenarioSpec, Semantics, Sort,
-    UnitRatioSpec,
+    Aggregate, CounterfactualTarget, Group, MetricFilter, MetricTarget, ScenarioKind, ScenarioSpec,
+    Semantics, Sort, UnitRatioSpec,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColumnUnit {
+    Text,
+    Rubles,
+    Percent,
+    PercentPoints,
+    Count,
+    Quantity,
+    Date,
+}
 mod accounting;
 mod customers;
 mod entities;
@@ -95,7 +107,7 @@ pub struct Request {
     pub missing_entity: bool,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct LocalFact {
     pub selection: Option<plan::Selection>,
     pub matched: Option<usize>,
@@ -104,6 +116,8 @@ pub struct LocalFact {
     pub metric: Option<usize>,
     pub reminder: Option<String>,
     pub columns: Vec<String>,
+    pub column_units: Vec<ColumnUnit>,
+    pub detail_columns: Vec<usize>,
     pub rows: Vec<Vec<String>>,
     pub sources: Vec<String>,
     pub warnings: Vec<String>,

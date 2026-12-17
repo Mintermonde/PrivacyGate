@@ -10,6 +10,12 @@ pub struct Question {
 #[derive(Default, Serialize, Deserialize, ToSchema)]
 pub struct Grid {
     pub columns: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub column_units: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detail_columns: Vec<usize>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_table: bool,
     pub rows: Vec<Vec<String>>,
 }
 

@@ -130,3 +130,70 @@ it("позволяет загрузить публичный каталог Polz
   fireEvent.click(await screen.findByRole("button", { name: /Z\.ai: GLM 5\.3 Flash/ }))
   expect((screen.getByLabelText(/Идентификатор модели/) as HTMLInputElement).value).toBe("z-ai/glm-5.3-flash")
 })
+
+it("использует явные единицы колонок, скрывает второстепенные столбцы и дедуплицирует предупреждения", async () => {
+  vi.stubGlobal("scrollTo", () => {})
+  const debtResult = {
+    ...result,
+    answer: "Ожидаемое погашение: 35000.00 ₽",
+    warnings: ["Повторное предупреждение", "Повторное предупреждение"],
+    structured_data: {
+      columns: ["Клиент", "Начальное сальдо, ₽", "Реализации, ₽", "Оплаты, ₽", "Задолженность, ₽", "Ожидаемое погашение (35%), ₽"],
+      column_units: ["text", "rubles", "rubles", "rubles", "rubles", "rubles"],
+      detail_columns: [1, 2, 3],
+      rows: [["ООО Север", "10000", "90000", "0", "100000", "35000.00"]],
+    },
+  }
+  vi.stubGlobal("fetch", async (path: string) =>
+    path === "/api/chat/query"
+      ? Response.json(debtResult)
+      : Response.json(path === "/api/health" ? health : path === "/api/chat/history" ? [] : policy)
+  )
+  render(<App initialToken="synthetic" />)
+  const field = await screen.findByRole("textbox") as HTMLTextAreaElement
+  fireEvent.change(field, { target: { value: "Сценарий погашения 35%" } })
+  fireEvent.click(screen.getByRole("button", { name: "Отправить" }))
+  expect(await screen.findByText(/35\s*000,00\s*₽/)).toBeTruthy()
+  expect(screen.queryByText(/35\s*000,00\s*%/)).toBeNull()
+  expect(screen.queryByText("Начальное сальдо, ₽")).toBeNull()
+  expect(screen.getAllByText("Повторное предупреждение").length).toBe(1)
+  fireEvent.click(screen.getByRole("button", { name: /Показать детали/ }))
+  expect(screen.getByText("Начальное сальдо, ₽")).toBeTruthy()
+})
+
+it("скрывает таблицу при no_table и транспонирует широкое сравнение двух периодов", async () => {
+  vi.stubGlobal("scrollTo", () => {})
+  let turn = 0
+  vi.stubGlobal("fetch", async (path: string) => {
+    if (path === "/api/chat/query") {
+      turn++
+      if (turn === 1) {
+        return Response.json({
+          ...result,
+          answer: "Риски снижены.",
+          structured_data: { columns: ["Период", "Выручка, ₽"], column_units: ["date", "rubles"], no_table: true, rows: [["2026-09", "1000"]] },
+        })
+      }
+      return Response.json({
+        ...result,
+        answer: "Сравнение двух периодов.",
+        structured_data: {
+          columns: ["Период", "Выручка, ₽", "Себестоимость, ₽", "Валовая прибыль, ₽", "Маржа, %", "Изменение прибыли, ₽"],
+          column_units: ["date", "rubles", "rubles", "rubles", "percent", "rubles"],
+          rows: [["2026-08", "1000", "600", "400", "40", "0"], ["2026-09", "2000", "1000", "1000", "50", "600"]],
+        },
+      })
+    }
+    return Response.json(path === "/api/health" ? health : path === "/api/chat/history" ? [] : policy)
+  })
+  render(<App initialToken="synthetic" />)
+  const field = await screen.findByRole("textbox") as HTMLTextAreaElement
+  fireEvent.change(field, { target: { value: "Финансовые риски без таблицы" } })
+  fireEvent.click(screen.getByRole("button", { name: "Отправить" }))
+  expect(await screen.findByText("Риски снижены.")).toBeTruthy()
+  expect(screen.queryByRole("table")).toBeNull()
+  fireEvent.change(field, { target: { value: "Сравнение августа и сентября" } })
+  fireEvent.click(screen.getByRole("button", { name: "Отправить" }))
+  expect(await screen.findByRole("columnheader", { name: "Показатель" })).toBeTruthy()
+  expect(screen.getByRole("button", { name: /Показать полную таблицу/ })).toBeTruthy()
+})

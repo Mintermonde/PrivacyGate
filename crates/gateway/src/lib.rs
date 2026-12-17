@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod cloud;
 mod journal;
 mod privacy;
 mod provider;
@@ -927,6 +928,186 @@ impl Gateway {
             .await
     }
 
+    async fn send_cloud_phase(
+        &self,
+        id: Uuid,
+        min_tokens: Option<u16>,
+        build: impl FnOnce(PayloadOptions<'_>) -> Result<ValidatedPayload>,
+        mock_fn: impl FnOnce() -> String,
+        stats: &mut GatewayCallStats,
+    ) -> Result<CompletionMeta> {
+        stats.attempts += 1;
+        let profile = self.profile();
+        let entry = self.resolve_model_entry();
+        let active_routes = if profile.id == "polza" {
+            self.select_polza_routes(entry.as_ref())
+        } else {
+            Vec::new()
+        };
+        let matched_routes: Vec<&CatalogRoute> = entry
+            .as_ref()
+            .map(|e| {
+                e.routes
+                    .iter()
+                    .filter(|r| active_routes.contains(&r.name))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let (use_json_schema, json_object_ok, use_max_tokens, supports_temp, efforts) =
+            if profile.id == "mock" {
+                (true, true, false, false, Vec::new())
+            } else if profile.id == "ollama" {
+                (true, true, false, true, vec!["none".to_owned()])
+            } else if !matched_routes.is_empty() {
+                let js = matched_routes
+                    .iter()
+                    .all(|r| r.json_schema == SupportLevel::Supported);
+                let jo = matched_routes
+                    .iter()
+                    .all(|r| r.json_object != SupportLevel::Unsupported);
+                let mt = matched_routes.iter().all(|r| r.max_tokens);
+                let temp = matched_routes.iter().all(|r| r.temperature);
+                let eff: Vec<String> = matched_routes[0]
+                    .reasoning_efforts
+                    .iter()
+                    .filter(|e| {
+                        matched_routes[1..]
+                            .iter()
+                            .all(|r| r.reasoning_efforts.contains(e))
+                    })
+                    .cloned()
+                    .collect();
+                (js, jo, mt, temp, eff)
+            } else if let Some(e) = &entry {
+                (
+                    e.json_schema == SupportLevel::Supported,
+                    e.json_object != SupportLevel::Unsupported,
+                    e.max_tokens && !e.max_completion_tokens || profile.id == "polza",
+                    e.temperature,
+                    e.reasoning_efforts.clone(),
+                )
+            } else {
+                (
+                    profile.supports_json_schema && profile.id != "polza",
+                    profile.supports_json_mode,
+                    profile.id == "polza",
+                    true,
+                    Vec::new(),
+                )
+            };
+
+        if !use_json_schema && !json_object_ok {
+            self.blocked(id).await?;
+            bail!("provider_http:incompatible_parameter:none");
+        }
+
+        let (reasoning_param, default_budget) = if profile.id == "ollama" {
+            (ReasoningParam::Effort("none"), 960)
+        } else if profile.id == "polza" {
+            if efforts.iter().any(|e| e == "minimal") {
+                (ReasoningParam::PolzaEffort("minimal"), 256)
+            } else if efforts.iter().any(|e| e == "none") {
+                (ReasoningParam::PolzaEffort("none"), 512)
+            } else {
+                (ReasoningParam::None, 960)
+            }
+        } else {
+            (ReasoningParam::None, 960)
+        };
+        let token_budget = min_tokens.map_or(default_budget, |m| default_budget.max(m));
+        let token_param = if use_max_tokens {
+            TokenParam::MaxTokens(token_budget)
+        } else {
+            TokenParam::MaxCompletionTokens(token_budget)
+        };
+
+        let polza = (profile.id == "polza").then(|| PolzaPayload {
+            only: &active_routes,
+            allow_fallbacks: self.routing.allow_fallbacks,
+            require_parameters: true,
+            max_prompt_rub: self
+                .routing
+                .price_limit_enabled
+                .then_some(self.routing.max_prompt_rub),
+            max_completion_rub: self
+                .routing
+                .price_limit_enabled
+                .then_some(self.routing.max_completion_rub),
+            max_request_rub: self
+                .routing
+                .price_limit_enabled
+                .then_some(self.routing.max_request_rub),
+            data_residency_ru: self.routing.data_residency_ru,
+        });
+
+        let opts = PayloadOptions {
+            model: &self.model,
+            store_false: profile.id != "mock",
+            temperature_zero: self.temperature_zero && profile.id != "mock" && supports_temp,
+            token_param,
+            reasoning_param,
+            polza,
+            use_json_schema,
+            goals: &[Goal::Analyze],
+            signals: SafeSignals::default(),
+        };
+        let payload = match build(opts) {
+            Ok(payload) => payload,
+            Err(error) => {
+                self.blocked(id).await?;
+                return Err(error);
+            }
+        };
+        let start = std::time::Instant::now();
+        let result = self
+            .provider
+            .complete_cloud_json(&self.journal, id, &payload, mock_fn, stats)
+            .await;
+        stats.latency_ms += start.elapsed().as_millis() as u64;
+        if let Ok(meta) = &result {
+            stats.add_meta(meta);
+        }
+        result
+    }
+
+    pub async fn interpret_semantic_plan(
+        &self,
+        id: Uuid,
+        req: &cloud::SafeSemanticRequest,
+        stats: &mut GatewayCallStats,
+    ) -> Result<cloud::ValidatedCloudPlan> {
+        let meta = self
+            .send_cloud_phase(
+                id,
+                Some(512),
+                |opts| cloud::build_plan_payload(opts, req),
+                || cloud::mock_plan_response(req),
+                stats,
+            )
+            .await?;
+        cloud::validate_cloud_plan(&meta.content, req)
+    }
+
+    pub async fn synthesize_analytical_answer(
+        &self,
+        id: Uuid,
+        bundle: &cloud::SafeEvidenceBundle,
+        values: &cloud::LocalPlaceholderValues,
+        stats: &mut GatewayCallStats,
+    ) -> Result<cloud::ValidatedSynthesis> {
+        let meta = self
+            .send_cloud_phase(
+                id,
+                Some(960),
+                |opts| cloud::build_synthesis_payload(opts, bundle),
+                || cloud::mock_synthesis_response(bundle),
+                stats,
+            )
+            .await?;
+        cloud::validate_and_bind_synthesis(&meta.content, bundle, values)
+    }
+
     async fn request_with_signals(
         &self,
         id: Uuid,
@@ -1174,6 +1355,36 @@ impl Gateway {
 
     pub async fn compose(&self, id: Uuid, ops: &[Operation]) -> Result<Vec<usize>> {
         Ok(self.compose_answer(id, ops).await?.order)
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn for_test_loopback(
+        provider_id: &str,
+        model: &str,
+        endpoint_url: String,
+        journal_dir: &std::path::Path,
+    ) -> Result<Self> {
+        let profile = find_profile(provider_id).ok_or_else(|| anyhow!("unknown cloud provider"))?;
+        let provider = OpenAiCompatible::for_mock_server(
+            profile,
+            "synthetic-test-key".into(),
+            Duration::from_secs(5),
+            0,
+            endpoint_url,
+        )?;
+        Ok(Self {
+            revision: Uuid::new_v4(),
+            catalog: std::sync::Mutex::new(curated_catalog(profile.id)),
+            provider: CloudProvider::Remote(provider),
+            model: model.to_owned(),
+            routing: RoutingOptions::default(),
+            min_group: 5,
+            journal: Journal(journal_dir.to_path_buf()),
+            timeout_secs: 5,
+            retries: 0,
+            temperature_zero: true,
+            has_api_key: true,
+        })
     }
 }
 

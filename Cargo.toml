@@ -46,4 +46,5 @@ windows-dpapi = "0.2"
 zeroize = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
+gateway = { path = "crates/gateway", features = ["test-utils"] }
 tower = { version = "0.5", features = ["util"] }
