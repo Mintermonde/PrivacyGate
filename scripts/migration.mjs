@@ -40,7 +40,7 @@ async function run(version){
     check(health?.provider==='mock')
     const [a,b]=Object.keys(health.sources)
     check(a&&b&&a!==b)
-    if(version===5){
+    if(version===6){
       stage='save settings'
       await api('providers/select',{provider_id:'mock',model:'mock-v1',timeout_secs:17,retries:0})
       stage='save history'
@@ -83,9 +83,9 @@ async function run(version){
   check(child.exitCode===0)
 }
 try{
-  await run(5)
   await run(6)
-  console.log('PASS RC5 -> RC6: DPAPI settings, history, session references, chat and source isolation, zero HTTP')
+  await run(7)
+  console.log('PASS RC6 -> RC7: DPAPI settings, history, session references, chat and source isolation, zero HTTP')
 }finally{
   rmSync(dir,{recursive:true,force:true,maxRetries:5})
 }

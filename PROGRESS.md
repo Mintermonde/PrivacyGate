@@ -10,6 +10,8 @@ D–E. Расширен закрытый словарь LLM (`SafeSignal`, `Goal
 
 F. Полный независимый приёмочный прогон после финальной правки пройден на 100%: `scripts/test.ps1` (`fmt`, `clippy -D warnings`, Rust Workspace `83/83`, Vitest `5/5`), `native` `15/15`, `semantic.mjs` `185/185`, `Argus Mock` `73/73` (`benchmark/run` 6/6), `Argus Ollama Strict qwen3:8b` `73/73` (`142/142` парный аудит, `0` fallback, `benchmark/run` 6/6, `leaks=0`), `rc7_acceptance.py` (`58/58` синтетика + `58/58` реальная БД локально), `oracle.py` (`51/51` + `54/54` + `1000/1000` генеративных), `mutation_test.py` (`22/22` пойманы), `Playwright E2E` (`12/12` последовательно `--workers=1`). Платные облачные вызовы не выполнялись (`0 ₽`). Зафиксированы [docs/MATH_CORRECTNESS_REPORT.md](docs/MATH_CORRECTNESS_REPORT.md) и [docs/RC7_ACCEPTANCE_REPORT.md](docs/RC7_ACCEPTANCE_REPORT.md).
 
+G. Собрана финальная версия `PrivacyGate Desktop v1.0.0-rc.7` (`scripts/release.ps1`, `dist/v1.0.0-rc.7/desktop/PrivacyGate.exe`, `PrivacyGate-1.0.0-rc.7-x64.zip`, `WebView2Loader.dll` с подписью Microsoft, `SHA256SUMS.txt`). Выполнена проверка portable вне репозитория (`scripts/release-smoke.ps1` 3/3 WebView2 OK) и перенос профиля `RC.6 → RC.7` (`scripts/migration.mjs` PASS). Обновлены [RELEASE_NOTES.md](RELEASE_NOTES.md), [docs/DEMO_SCRIPT.md](docs/DEMO_SCRIPT.md), [PROGRESS.md](PROGRESS.md) и [HANDOFF.md](HANDOFF.md). Ветка `iteration-11` проверена на отсутствие утечек/секретов и отправлена в origin (без merge в `main`).
+
 ---
 
 # Iteration 10 · RC.6
