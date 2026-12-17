@@ -77,12 +77,13 @@ int main(int argc, char **argv) {
     while (std::getline(std::cin, question)) {
         if (question.size() > 1024 || question.find('<') != std::string::npos) return 28;
         auto prompt = std::string(
-            "<|im_start|>system\nExtract semantic fragments of a Russian finance question. "
-            "First identify changes, one per explicit relative percentage. Preserve which rate letter "
-            "(X or Y) applies to which measure (revenue or cost) and its direction (up or down). "
-            "If no percentage appears, changes is empty. Then list goals: ONLY the metrics requested "
-            "as OUTPUT of the imperative verb (revenue, cost, profit, margin). A condition is an input, "
-            "not a goal. Period: A. Never compute or plan.<|im_end|>\n"
+            "<|im_start|>system\nИзвлеки смысл финансового вопроса без вычислений. "
+            "Вместо месяца стоит A. Буквы X и Y обозначают скрытые процентные ставки. "
+            "В changes укажи для каждой встреченной ставки её показатель (выручка revenue, "
+            "себестоимость cost), направление (рост up, снижение down) и букву ставки. "
+            "Пустой список допустим только при отсутствии ставок. "
+            "В goals перечисли только запрошенные результаты (выручка revenue, себестоимость cost, "
+            "прибыль profit, маржинальность margin). Исключи из целей входные условия.<|im_end|>\n"
             "<|im_start|>user\n") + question + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
         llama_token tokens[768];
         int n = llama_tokenize(vocab, prompt.data(), prompt.size(), tokens, 768, true, true);

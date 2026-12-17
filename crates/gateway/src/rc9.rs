@@ -131,7 +131,7 @@ fn inspect(question: &str) -> Result<Local> {
             .map_err(|_| anyhow::anyhow!("invalid rate"))?;
         ensure!((1..=100).contains(&value), "rate range");
         let rate = if rates.is_empty() { Rate::X } else { Rate::Y };
-        masked.extend(["на", if rate == Rate::X { "X%" } else { "Y%" }]);
+        masked.extend(["на", if rate == Rate::X { "X" } else { "Y" }, "процентов"]);
         rates.push(Decimal::new(value.into(), 2));
         changes.push(Change {
             measure,
@@ -167,9 +167,21 @@ impl Local {
         task.goals.sort();
         task.changes.sort_by_key(|c| c.measure);
         ensure!(
-            task.changes == self.evidence.changes,
-            "change binding mismatch"
+            task.changes.len() >= self.evidence.changes.len(),
+            "missing change"
         );
+        ensure!(
+            task.changes.len() <= self.evidence.changes.len(),
+            "extra change"
+        );
+        for (c, expected) in task.changes.iter().zip(&self.evidence.changes) {
+            ensure!(c.measure == expected.measure, "change measure mismatch");
+            ensure!(
+                c.direction == expected.direction,
+                "change direction mismatch"
+            );
+            ensure!(c.rate == expected.rate, "rate binding mismatch");
+        }
         ensure!(task.goals == self.evidence.goals, "goal mismatch");
         ensure!(task.period == self.evidence.period, "period mismatch");
         // Canonicalize both the roles and their secret bindings, regardless of mention order.
@@ -192,7 +204,11 @@ Each node is an object with op and, only for non-reads, args array. Use strictly
 Full catalog: revenue or cost reads period A money (no args); up or down [moneyIndex,rateLetter] \
 changes a base by that relative rate; sub [leftIndex,rightIndex] subtracts money; \
 percent [numeratorIndex,denominatorIndex] yields percentage; complement [percentageIndex] yields 100 minus it. \
-Apply all specified changes. Return exactly requested goals. Margin means gross margin percent of sales. \
+Every reference is the position of a node, counting from zero, independent of the order of goals. \
+Each base can be read only once and reused by several operations. Use the resulting money amount \
+after a change everywhere that measure is needed. Profit means sales proceeds net of cost. \
+Margin is gross profitability relative to sales, expressed as a percentage. \
+Return exactly requested goals. Check units, operands and output positions before submitting. \
 No extra keys, constants, duplicate or unused nodes.";
 
 const ENDPOINT: &str = "http://127.0.0.1:11434/api/chat";
@@ -226,7 +242,7 @@ fn payload(task: &Fragments) -> Result<String> {
     );
     Ok(json!({
         "model":"qwen3:8b","stream":false,"think":false,"format":graph_schema(),
-        "options":{"num_ctx":2048,"num_predict":384,"temperature":0,"seed":42},
+        "options":{"num_ctx":4096,"num_predict":768,"temperature":0,"seed":42},
         "messages":[{"role":"system","content":CATALOG},{"role":"user","content":message}]
     })
     .to_string())
