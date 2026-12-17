@@ -8,6 +8,8 @@ C. Реализован композиционный модуль типизир
 
 D–E. Расширен закрытый словарь LLM (`SafeSignal`, `Goal::Analyze`, 7 аналитических вариантов `Claim`) с проверкой побайтовой грамматики в `ValidatedPayload::check` и жёсткой блокировкой `DisclosureGuard` до сети (`Policy blocked` для узких выборок с ПДн). Реализован сравнительный прогон `Mock` vs `Ollama qwen3:8b` (`0` fallback, `6` чистых записей аудита, `0` утечек, токены 162–181 вх. / 45–53 вых., 1.2–4.4 с; [docs/LLM_INTELLIGENCE_REPORT.md](docs/LLM_INTELLIGENCE_REPORT.md)). Обновлены `model.rs`, `pipeline.rs`, `report.rs` и `frontend/src/Security.tsx` (явные `mode_label`, `model_contribution`, неподтверждённые `obligations`). Добавлены тесты канареек Base64/hex/split-token (`intake.rs`, `privacy_tests.rs`). Зафиксирована [docs/SECURITY_ARCHITECTURE.md](docs/SECURITY_ARCHITECTURE.md).
 
+F. Полный независимый приёмочный прогон после финальной правки пройден на 100%: `scripts/test.ps1` (`fmt`, `clippy -D warnings`, Rust Workspace `83/83`, Vitest `5/5`), `native` `15/15`, `semantic.mjs` `185/185`, `Argus Mock` `73/73` (`benchmark/run` 6/6), `Argus Ollama Strict qwen3:8b` `73/73` (`142/142` парный аудит, `0` fallback, `benchmark/run` 6/6, `leaks=0`), `rc7_acceptance.py` (`58/58` синтетика + `58/58` реальная БД локально), `oracle.py` (`51/51` + `54/54` + `1000/1000` генеративных), `mutation_test.py` (`22/22` пойманы), `Playwright E2E` (`12/12` последовательно `--workers=1`). Платные облачные вызовы не выполнялись (`0 ₽`). Зафиксированы [docs/MATH_CORRECTNESS_REPORT.md](docs/MATH_CORRECTNESS_REPORT.md) и [docs/RC7_ACCEPTANCE_REPORT.md](docs/RC7_ACCEPTANCE_REPORT.md).
+
 ---
 
 # Iteration 10 · RC.6

@@ -938,7 +938,10 @@ async fn inventory(db: &SqlitePool, q: &Request, shortage: bool) -> Result<Local
             ));
         }
         let count_only = !shortage
-            && (q.is_count(Stock) || q.semantic.goals.count)
+            && !q.ops.contains(&Shortage)
+            && q.product.is_none()
+            && (q.is_count(Stock)
+                || (q.semantic.goals.count && has(q, &["позици", "наименован", "видов", "товар"])))
             && q.limit.is_none()
             && !q.semantic.goals.selected_sum
             && !has(
@@ -951,6 +954,8 @@ async fn inventory(db: &SqlitePool, q: &Request, shortage: bool) -> Result<Local
                     "перечисли",
                     "покажи позиц",
                     "выведи позиц",
+                    "не хват",
+                    "закуп",
                 ],
             );
         let ranked = crate::plan::rank(
