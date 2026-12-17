@@ -4,11 +4,13 @@ use crate::{Gateway, GatewayCallStats, cloud::build_ascii_envelope, privacy::Pay
 use std::{fmt::Write as _, fs};
 
 const DEST: &str = "https://polza.ai/api/v1/chat/completions";
-const ANALYST: &str = "Choose the conclusion supported by the evidence. For observed results classify the sign \
-of gross margin. For projected results compare both movements against actual: both_down if both declined, \
-both_up if both improved, divergence if they moved in opposite directions. Select a financial action to meet \
-the specified target: solve for sales with fixed cost or cost with fixed sales. Choose a relevant diagnostic \
-to investigate first. Do not claim a cause.";
+const ANALYST: &str = "You are a financial analyst. Read the user evidence before choosing a conclusion. \
+Observed: gross_margin=positive means positive_margin, gross_margin=negative means negative_margin. \
+Projected: the two fields are changes from actuals, in order gross_profit then gross_margin. \
+down and down means both_down. up and up means both_up. Only down and up or up and down means divergence. \
+Verify that your conclusion accounts for every field. Choose a financial action to meet the target: \
+solve for sales with fixed cost or cost with fixed sales. Select the most useful diagnostic to test first. \
+Do not claim a cause.";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
