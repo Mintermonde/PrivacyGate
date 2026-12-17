@@ -1065,9 +1065,6 @@ impl Gateway {
             .complete_cloud_json(&self.journal, id, &payload, mock_fn, stats)
             .await;
         stats.latency_ms += start.elapsed().as_millis() as u64;
-        if let Ok(meta) = &result {
-            stats.add_meta(meta);
-        }
         result
     }
 
@@ -1246,9 +1243,6 @@ impl Gateway {
             .complete(&self.journal, id, &payload, phase, ops, signals, stats)
             .await;
         stats.latency_ms += start.elapsed().as_millis() as u64;
-        if let Ok(meta) = &result {
-            stats.add_meta(meta);
-        }
         result
     }
 

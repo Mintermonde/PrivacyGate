@@ -99,6 +99,7 @@ pub enum EvidenceRole {
     CostRatioPct,
     ProjectedCost,
     ProjectedProfit,
+    ProjectedRevenue,
     ProfitDelta,
     DebtSelected,
     DebtPopulation,
@@ -156,7 +157,7 @@ pub enum DataGapKind {
 /// Never carries rubles, kopeks, real IDs, PII, customer names, or dates.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SafeEvidenceBundle {
-    pub domain: String,
+    pub domain: Option<Operation>,
     pub placeholders: Vec<PlaceholderSpec>,
     pub data_gaps: Vec<DataGapKind>,
     pub wants_explanation: bool,
@@ -176,6 +177,7 @@ pub struct ValidatedSynthesis {
     pub headline: String,
     pub facts: Vec<String>,
     pub analysis: String,
+    pub analysis_has_token: bool,
     pub hypotheses: Vec<String>,
     pub recommendations: Vec<String>,
     pub data_gaps: Vec<String>,
@@ -184,17 +186,7 @@ pub struct ValidatedSynthesis {
 
 const PLAN_SYS: &str = "You are the PrivacyGate analytical planner. Given an anonymized typed intent profile without personal data, return JSON matching the schema: select ordered_indices (permutation or valid subset indices into candidates), focus, table_preference, join_customer_orders_debt (only if both Orders and Debt are requested for customers), include_cost_audit, include_counterfactual, and up to 4 extra_checks. Never output free text or SQL.";
 
-const SYNTH_SYS: &str = "You are the PrivacyGate analytical economist. Write clear, non-repetitive Russian analytical prose strictly using ONLY the provided {{TOKEN}} placeholders for ALL numbers, percentages, periods and counts. Never invent or output any raw figures, currencies, dates, IDs or customer names. Clearly separate confirmed facts, mathematical calculation identity, testable causal hypotheses, actionable management recommendations, and missing/zero data limitations. Return strict JSON matching the schema.";
-
-fn valid_token(t: &str) -> bool {
-    t.starts_with("{{")
-        && t.ends_with("}}")
-        && t.len() >= 6
-        && t.len() <= 20
-        && t[2..t.len() - 2]
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-}
+const SYNTH_SYS: &str = "Write all JSON values in Russian (Cyrillic). You are a financial analyst. Each field one short sentence; arrays zero or one sentence. In analysis cite a supplied {{F...}} token verbatim and explain its business implication. Prefer ExpectedRepayment or ProjectedProfit if supplied. These are scenarios, not actuals. Tokens already include units: never append a percent or currency sign. No digits outside tokens, formulas, dates, names or IDs. Neutral gives no direction. Do not invent comparisons, causes or data gaps. For risk=true or rec=true give a testable hypothesis and a concrete action specific to the domain. Use only supplied tokens in facts.";
 
 impl SafeSemanticRequest {
     pub(crate) fn context_ascii(&self) -> String {
@@ -259,14 +251,7 @@ impl SafeSemanticRequest {
 
 impl SafeEvidenceBundle {
     pub(crate) fn context_ascii(&self) -> Result<String> {
-        ensure!(
-            !self.domain.is_empty()
-                && self
-                    .domain
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b','),
-            "invalid domain token"
-        );
+        let domain = tool_label(self.domain.ok_or_else(|| anyhow!("missing domain"))?);
         ensure!(
             !self.placeholders.is_empty() && self.placeholders.len() <= 32,
             "invalid placeholder count"
@@ -275,7 +260,7 @@ impl SafeEvidenceBundle {
         let _ = write!(
             s,
             "domain={};partial={};explain={};rec={};risk={};notable={};gaps=",
-            self.domain,
+            domain.split_ascii_whitespace().next().unwrap(),
             self.is_partial,
             self.wants_explanation,
             self.wants_recommendation,
@@ -294,7 +279,10 @@ impl SafeEvidenceBundle {
         }
         s.push_str(";tokens=");
         for (i, p) in self.placeholders.iter().enumerate() {
-            ensure!(valid_token(&p.token), "invalid placeholder token");
+            ensure!(
+                p.token == format!("{{{{F{i}}}}}"),
+                "invalid placeholder token"
+            );
             if i > 0 {
                 s.push(',');
             }
@@ -492,7 +480,7 @@ pub fn validate_and_bind_synthesis(
         }
         stripped.push_str(&text[cursor..]);
         ensure!(
-            !stripped.contains("}}"),
+            !stripped.contains(['{', '}']),
             "schema_mismatch: stray placeholder"
         );
 
@@ -500,6 +488,10 @@ pub fn validate_and_bind_synthesis(
         if stripped.contains(['₽', '$', '€', '%']) {
             bail!("unverified currency or percent symbol outside placeholder");
         }
+        ensure!(
+            !stripped.chars().any(|c| !c.is_ascii() && c.is_numeric()),
+            "unverified numeric symbol"
+        );
         let bytes = stripped.as_bytes();
         let mut i = 0;
         while i < bytes.len() {
@@ -511,8 +503,8 @@ pub fn validate_and_bind_synthesis(
                     i += 1;
                 }
                 let num = stripped[start..i].trim_end_matches(['.', ',']);
-                if (num.len() >= 2 || num.contains(['.', ','])) && !allowed_lits.contains(num) {
-                    bail!("unverified numeric figure '{num}' outside placeholder");
+                if !allowed_lits.contains(num) {
+                    bail!("unverified numeric figure outside placeholder");
                 }
             } else {
                 i += 1;
@@ -563,6 +555,7 @@ pub fn validate_and_bind_synthesis(
         headline,
         facts,
         analysis,
+        analysis_has_token: wire.analysis.contains("{{"),
         hypotheses,
         recommendations,
         data_gaps,
@@ -737,7 +730,7 @@ mod tests {
         assert!(!text.contains("Ромашка"));
 
         let bundle = SafeEvidenceBundle {
-            domain: "Debt".into(),
+            domain: Some(Operation::Debt),
             placeholders: vec![
                 PlaceholderSpec {
                     token: "{{F0}}".into(),
@@ -770,6 +763,12 @@ mod tests {
         values.0.insert("{{F1}}".into(), "28,40 %".into());
         let ok_json = mock_synthesis_response(&bundle);
         let bound = validate_and_bind_synthesis(&ok_json, &bundle, &values).unwrap();
+        assert!(bound.analysis_has_token);
+        let mut qualitative: serde_json::Value = serde_json::from_str(&ok_json).unwrap();
+        qualitative["analysis"] = "Оценка зависит от своевременности оплаты.".into();
+        let bound_text =
+            validate_and_bind_synthesis(&qualitative.to_string(), &bundle, &values).unwrap();
+        assert!(!bound_text.analysis_has_token && !bound_text.referenced_tokens.is_empty());
         assert!(bound.headline.contains("350 000,00 ₽"));
         assert!(bound.headline.contains("28,40 %"));
 
@@ -780,5 +779,16 @@ mod tests {
         // Reject unknown placeholder
         let bad_tok = ok_json.replace("{{F1}}", "{{SECRET_0}}");
         assert!(validate_and_bind_synthesis(&bad_tok, &bundle, &values).is_err());
+
+        let mut bad = bundle.clone();
+        bad.domain = None;
+        assert!(build_synthesis_payload(opts, &bad).is_err());
+        bad = bundle.clone();
+        bad.placeholders[0].token = "{{PrivateCanary}}".into();
+        assert!(build_synthesis_payload(opts, &bad).is_err());
+        for fake in ["7", "７", "{F0}"] {
+            let raw = ok_json.replace("{{F0}}", fake);
+            assert!(validate_and_bind_synthesis(&raw, &bundle, &values).is_err());
+        }
     }
 }

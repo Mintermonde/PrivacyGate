@@ -16,12 +16,12 @@ use std::{
 };
 use uuid::Uuid;
 
-// Per-iteration acceptance: 40 durable slots of 0.125 RUB across models. Never refund on failure.
-pub(super) fn reserve(dir: &std::path::Path, body: &str) -> Result<()> {
+// Durable slots of 0.125 RUB, never refunded on failure.
+pub(super) fn reserve(dir: &std::path::Path, body: &str, rc8: bool) -> Result<()> {
     let b: serde_json::Value = serde_json::from_str(body)?;
     let route = match b["model"].as_str() {
         Some("qwen/qwen4-35b-a3b") => "chutes/fp4",
-        Some("deepseek/deepseek-v4.1-flash-1214") => "modelrun/fp4",
+        Some("deepseek/deepseek-v4.1-flash-1214") if !rc8 => "modelrun/fp4",
         _ => bail!("unexpected budget model"),
     };
     let p = &b["provider"];
@@ -30,14 +30,30 @@ pub(super) fn reserve(dir: &std::path::Path, body: &str) -> Result<()> {
             && body.is_ascii()
             && b["store"] == false
             && b["reasoning"]["effort"] == "none"
-            && b["max_tokens"] == 512
+            && (b["max_tokens"] == 512 || (rc8 && b["max_tokens"] == 960))
             && p["only"] == json!([route])
             && p["allow_fallbacks"] == false
             && p["require_parameters"] == true
             && p["max_price"] == json!({"prompt":5,"completion":40,"request":0}),
         "invalid budget envelope"
     );
-    for i in 0..40 {
+    reserve_slot(
+        dir,
+        rc8 && std::env::var_os("PRIVACYGATE_RC8_EXTENSION").is_some(),
+    )
+}
+
+pub(super) fn reserve_slot(dir: &std::path::Path, extension: bool) -> Result<()> {
+    let slots = if extension {
+        ensure!(
+            (0..40).all(|i| dir.join(format!("slot-{i}")).is_file()),
+            "missing initial reserves"
+        );
+        40..60
+    } else {
+        0..40
+    };
+    for i in slots {
         match std::fs::File::create_new(dir.join(format!("slot-{i}"))) {
             Ok(file) => {
                 file.sync_all()?;
@@ -467,7 +483,10 @@ impl OpenAiCompatible {
                     .header("HTTP-Referer", "http://127.0.0.1:8787")
                     .header("X-Title", "PrivacyGate");
             }
-            if let Some(dir) = std::env::var_os("PRIVACYGATE_RC6_BUDGET")
+            let rc8_budget = std::env::var_os("PRIVACYGATE_RC8_BUDGET");
+            let rc8 = rc8_budget.is_some();
+            if let Some(dir) = rc8_budget
+                .or_else(|| std::env::var_os("PRIVACYGATE_RC6_BUDGET"))
                 .or_else(|| std::env::var_os("PRIVACYGATE_RC5_BUDGET"))
                 && let Some(payload) = body
             {
@@ -475,7 +494,7 @@ impl OpenAiCompatible {
                     self.profile.id == "polza" && self.retries == 0,
                     "unexpected budget provider"
                 );
-                reserve(std::path::Path::new(&dir), payload.text())?;
+                reserve(std::path::Path::new(&dir), payload.text(), rc8)?;
             }
             let audit_id = journal
                 .record(id, self.profile.id, &destination, body)
@@ -860,7 +879,7 @@ impl CloudProvider {
         };
         let started = Instant::now();
         let bytes = remote.send(journal, id, Some(body), stats).await?;
-        let mut meta = read_completion(&bytes)?;
+        let mut meta = read_completion(&bytes, stats)?;
         meta.latency_ms = started.elapsed().as_millis() as u64;
         Ok(meta)
     }
@@ -888,7 +907,7 @@ impl CloudProvider {
         };
         let started = Instant::now();
         let bytes = remote.send(journal, id, Some(body), stats).await?;
-        let mut meta = read_completion(&bytes)?;
+        let mut meta = read_completion(&bytes, stats)?;
         meta.latency_ms = started.elapsed().as_millis() as u64;
         Ok(meta)
     }
@@ -933,22 +952,14 @@ async fn read_limited(mut response: Response, limit: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn read_completion(bytes: &[u8]) -> Result<CompletionMeta> {
+fn read_completion(bytes: &[u8], stats: &mut GatewayCallStats) -> Result<CompletionMeta> {
     let text = std::str::from_utf8(bytes).map_err(|_| anyhow::anyhow!("invalid response"))?;
     let CloudResponse {
         choices: [choice],
         usage,
     } = decode(text)?;
     let msg = choice.message;
-    ensure!(
-        choice.finish_reason == "stop"
-            && msg.role == "assistant"
-            && msg.refusal.is_none()
-            && msg.tool_calls.is_none()
-            && msg.function_call.is_none(),
-        "invalid completion"
-    );
-    Ok(CompletionMeta {
+    let meta = CompletionMeta {
         cost_rub: usage
             .as_ref()
             .and_then(|u| u.cost_rub.clone())
@@ -958,7 +969,18 @@ fn read_completion(bytes: &[u8]) -> Result<CompletionMeta> {
         completion_tokens: usage.as_ref().and_then(|u| u.completion_tokens),
         total_tokens: usage.as_ref().and_then(|u| u.total_tokens),
         latency_ms: 0,
-    })
+    };
+    // Providers can bill a truncated or refused completion.
+    stats.add_meta(&meta);
+    ensure!(
+        choice.finish_reason == "stop"
+            && msg.role == "assistant"
+            && msg.refusal.is_none()
+            && msg.tool_calls.is_none()
+            && msg.function_call.is_none(),
+        "invalid completion"
+    );
+    Ok(meta)
 }
 
 #[allow(dead_code)]

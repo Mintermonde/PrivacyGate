@@ -66,8 +66,8 @@ def verify_oracle_invariants(con: sqlite3.Connection, db_state: dict | None = No
     post = oracle.oracle_scenario_repayment(
         top5["items"], Decimal("0.25"), min_expected_payment=Decimal("1000")
     )
-    if post["count"] > scen25["count"] or any(v[1] * Decimal("0.25") < Decimal("1000") for v in top5["items"][: post["count"]]):
-        pass
+    if post["count"] != sum(v * Decimal("0.25") >= Decimal("1000") for _, v in top5["items"]):
+        errors.append("post_filter_cardinality_mismatch")
 
     # Counterfactual Sep vs Aug
     aug = oracle.oracle_sales_metrics(con, "2026-08-01", "2026-08-31")
@@ -279,8 +279,6 @@ def run_mutations(synth_db_path: str) -> dict:
             fn(con)
             survived.append(name)
         except AssertionError:
-            killed += 1
-        except Exception:
             killed += 1
     con.close()
     return {"total": len(mutations), "killed": killed, "survived": survived}

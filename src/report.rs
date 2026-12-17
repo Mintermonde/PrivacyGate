@@ -236,13 +236,61 @@ async fn execute(
         match gw.interpret_semantic_plan(id, &safe_req, &mut stats).await {
             Ok(plan) => {
                 apply_cloud_plan(&mut requests, &plan);
-                out.trace.relation = format!("{:?}", plan.focus);
+                out.trace.focus = format!("{:?}", plan.focus);
                 cloud_plan = Some(plan);
             }
             Err(err) => {
                 plan_err = Some(err);
             }
         }
+        // Empty results, clarification and execution errors can return before synthesis.
+        out.trace.audit_ids = stats.audit_ids.clone();
+        if stats.network_calls > 0 {
+            out.trace.security = "TYPED_ONLY".into();
+            out.privacy_summary = "Шлюзу переданы только признаки задачи для планирования.".into();
+        }
+        out.trace.validation = if cloud_plan.is_some() {
+            "VALIDATED"
+        } else {
+            "REJECTED"
+        }
+        .into();
+        out.trace.fallback_used = plan_err.is_some();
+        out.llm = LlmMetrics {
+            provider: gw.provider().to_owned(),
+            model: gw.model().to_owned(),
+            costs_rub: stats.costs_rub.iter().filter_map(|n| n.as_f64()).collect(),
+            latency_ms: stats.latency_ms,
+            prompt_tokens: stats.prompt_tokens,
+            completion_tokens: stats.completion_tokens,
+            total_tokens: stats.total_tokens,
+            network_calls: stats.network_calls,
+            attempts: stats.attempts,
+            responses: stats.responses,
+            payload_verified: false,
+            validated: u64::from(cloud_plan.is_some()),
+            failures: stats
+                .attempts
+                .saturating_sub(u64::from(cloud_plan.is_some())),
+            plan_valid: cloud_plan.is_some(),
+            answer_valid: false,
+            fallback: plan_err.is_some(),
+            source: if plan_err.is_some() {
+                "fallback"
+            } else {
+                "local"
+            }
+            .into(),
+            mode_label: "Plan only".into(),
+            model_contribution: if plan_err.is_some() {
+                "План отклонён. Ответ сформирован локально."
+            } else if gw.provider() == "mock" {
+                "План симулирован локально. Синтез не запрашивался."
+            } else {
+                "Принят только план операций. Синтез не запрашивался."
+            }
+            .into(),
+        };
     }
 
     let mut branches = vec![];
@@ -431,34 +479,10 @@ async fn execute(
                 "Часть условий запроса не подтверждена.".into(),
             );
         }
-        out.trace.audit_ids = stats.audit_ids.clone();
-        out.trace.security = if stats.network_calls > 0 {
-            "TYPED_ONLY"
-        } else {
-            "LOCAL"
+        out.llm.mode_label = "Policy blocked".into();
+        if !plan_attempted {
+            out.llm.model_contribution = "Ответ сформирован полностью локально.".into();
         }
-        .into();
-        out.llm = LlmMetrics {
-            provider: gw.provider().to_owned(),
-            model: gw.model().to_owned(),
-            costs_rub: stats.costs_rub.iter().filter_map(|n| n.as_f64()).collect(),
-            latency_ms: stats.latency_ms,
-            prompt_tokens: stats.prompt_tokens,
-            completion_tokens: stats.completion_tokens,
-            total_tokens: stats.total_tokens,
-            network_calls: stats.network_calls,
-            attempts: stats.attempts,
-            responses: stats.responses,
-            payload_verified: false,
-            validated: u64::from(cloud_plan.is_some()),
-            failures: stats.attempts.saturating_sub(u64::from(cloud_plan.is_some())),
-            plan_valid: cloud_plan.is_some(),
-            answer_valid: false,
-            fallback: false,
-            source: "local".into(),
-            mode_label: "Policy blocked".into(),
-            model_contribution: "Передача аналитических сигналов ограничена политикой приватности; ответ сформирован полностью локально.".into(),
-        };
         return Ok(Some(context));
     }
 
@@ -486,6 +510,9 @@ async fn execute(
     let err_http = first_err.and_then(gateway::extract_http_status);
 
     out.trace.audit_ids = stats.audit_ids.clone();
+    if synth_ok && stats.network_calls > 0 {
+        out.privacy_summary = "Шлюзу переданы признаки задачи и роли показателей без значений. Числа подставлены локально.".into();
+    }
     out.trace.security = if stats.network_calls > 0 {
         "TYPED_ONLY"
     } else {
@@ -550,9 +577,12 @@ async fn execute(
             "Cloud LLM-assisted answer"
         }
         .into(),
-        model_contribution: if overall_ok {
-            "Модель спланировала композицию операций, проанализировала безопасные агрегаты и сформировала выводы, гипотезы и ограничения данных."
-                .into()
+        model_contribution: if is_mock {
+            "Детерминированная симуляция без вызова модели.".into()
+        } else if synth_ok {
+            "Модель предложила план и написала аналитический текст по меткам показателей. Числа рассчитаны и подставлены локально.".into()
+        } else if overall_ok {
+            "Принят только план операций. Синтез не запрашивался.".into()
         } else {
             "Ответ модели недоступен или отклонён проверкой; сохранён проверенный локальный расчёт."
                 .into()
@@ -636,7 +666,7 @@ fn build_safe_evidence(
         domain: branches
             .first()
             .and_then(|b| b.request.ops.first())
-            .map_or_else(|| "Finance".into(), |op| format!("{op:?}")),
+            .copied(),
         wants_explanation: branches.iter().any(|b| b.request.semantic.explain),
         wants_recommendation: branches.iter().any(|b| b.request.semantic.recommend),
         wants_risks: branches.iter().any(|b| b.request.semantic.wants_risks),
@@ -744,7 +774,7 @@ fn build_safe_evidence(
                             format_rub_or_pct(raw, false),
                         );
                     }
-                    "Маржа, %" => push_placeholder(
+                    "Маржинальность, %" | "Маржа, %" => push_placeholder(
                         &mut bundle.placeholders,
                         &mut values,
                         &mut seen,
@@ -752,7 +782,7 @@ fn build_safe_evidence(
                         trend,
                         format_rub_or_pct(raw, true),
                     ),
-                    "Заказов, шт." => push_placeholder(
+                    "Заказов" | "Заказов, шт." => push_placeholder(
                         &mut bundle.placeholders,
                         &mut values,
                         &mut seen,
@@ -798,7 +828,7 @@ fn build_safe_evidence(
                 &mut seen,
                 EvidenceRole::SelectedCount,
                 EvidenceTrend::Neutral,
-                s.matched.to_string(),
+                s.keys.len().to_string(),
             );
             push_placeholder(
                 &mut bundle.placeholders,
@@ -889,16 +919,22 @@ fn build_safe_evidence(
                     &mut bundle.placeholders,
                     &mut values,
                     &mut seen,
-                    EvidenceRole::ProjectedProfit,
+                    if k == "needed_revenue" {
+                        EvidenceRole::ProjectedRevenue
+                    } else {
+                        EvidenceRole::ProjectedProfit
+                    },
                     EvidenceTrend::Neutral,
                     format!("{v} ₽"),
                 ),
-                "profit_delta" | "counterfactual_profit_delta" => push_placeholder(
+                "counterfactual_delta" => push_placeholder(
                     &mut bundle.placeholders,
                     &mut values,
                     &mut seen,
                     EvidenceRole::ProfitDelta,
-                    if v.starts_with('-') {
+                    if v == "0.00" {
+                        EvidenceTrend::Zero
+                    } else if v.starts_with('-') {
                         EvidenceTrend::Negative
                     } else {
                         EvidenceTrend::Positive
@@ -963,9 +999,6 @@ fn build_safe_evidence(
         {
             bundle.data_gaps.push(DataGapKind::IndirectExpensesExcluded);
         }
-        if (q.ops.contains(&Orders) || q.ops.contains(&Revenue)) && gaps.insert(3) {
-            bundle.data_gaps.push(DataGapKind::CancelledOrdersPresent);
-        }
     }
 
     for sec in &out.sections {
@@ -1015,7 +1048,10 @@ fn apply_synthesis(out: &mut LocalAnswer, synth: ValidatedSynthesis, branches: &
             || b.request.semantic.wants_no_table
     });
 
-    if !synth.headline.trim().is_empty() && (out.answer.trim().is_empty() || wants_narrative) {
+    // Keep the model's evidence visible if its analysis only gives qualitative conclusions.
+    let show_evidence =
+        out.answer.trim().is_empty() || wants_narrative || !synth.analysis_has_token;
+    if !synth.headline.trim().is_empty() && show_evidence {
         additions.push(synth.headline.clone());
         out.trace.claims.push(BoundClaim {
             fact: 0,
@@ -1024,7 +1060,7 @@ fn apply_synthesis(out: &mut LocalAnswer, synth: ValidatedSynthesis, branches: &
             statement: synth.headline,
         });
     }
-    if (out.answer.trim().is_empty() || wants_narrative) && !synth.facts.is_empty() {
+    if show_evidence && !synth.facts.is_empty() {
         let fact_lines: Vec<_> = synth
             .facts
             .iter()
@@ -1032,6 +1068,14 @@ fn apply_synthesis(out: &mut LocalAnswer, synth: ValidatedSynthesis, branches: &
             .cloned()
             .collect();
         if !fact_lines.is_empty() {
+            for statement in &fact_lines {
+                out.trace.claims.push(BoundClaim {
+                    fact: 0,
+                    predicate: "Fact".into(),
+                    metric: None,
+                    statement: statement.clone(),
+                });
+            }
             additions.push(format!("Ключевые факты:\n- {}", fact_lines.join("\n- ")));
         }
     }
@@ -1662,6 +1706,14 @@ mod rc7_tests {
             rep35.structured_data.column_units
         );
         assert!(!rep35.structured_data.detail_columns.is_empty());
+        assert_eq!(rep35.trace.focus, "CreditRisk");
+        assert_eq!(rep35.llm.network_calls, 0);
+        assert!(rep35.llm.model_contribution.contains("симуляция"));
+
+        let (empty, _) = answer(&app, &pool, &gw, "Выручка за декабрь 2030 года", None).await;
+        assert_eq!(empty.trace.coverage, "NO_DATA");
+        assert_eq!(empty.llm.attempts, 1);
+        assert!(empty.llm.plan_valid && !empty.llm.answer_valid);
 
         // 3: Cost-structure counterfactual (Sep 2026 at Aug 2026 cost ratio 60% -> cost 1.2M, profit 800k, delta -200k)
         let (cf, _) = answer(
@@ -1921,6 +1973,7 @@ mod rc7_tests {
 
         let reqs = captured.lock().await;
         assert_eq!(reqs.len(), 4);
+        assert!(!reqs[1].contains("CancelledOrdersPresent"));
         for raw_http in reqs.iter() {
             assert!(
                 !raw_http.contains("21000000"),
