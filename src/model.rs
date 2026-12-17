@@ -16,6 +16,14 @@ pub struct Grid {
 #[derive(Default, Serialize, Deserialize, ToSchema)]
 pub struct Trace {
     #[serde(default)]
+    pub execution: String,
+    #[serde(default)]
+    pub validation: String,
+    #[serde(default)]
+    pub security: String,
+    #[serde(default)]
+    pub obligations: Vec<ObligationCheck>,
+    #[serde(default)]
     pub coverage: String,
     pub categories: Vec<String>,
     pub intent: String,
@@ -42,6 +50,29 @@ pub struct Trace {
     pub fallback_used: bool,
     #[serde(default)]
     pub claims: Vec<BoundClaim>,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+pub struct ObligationCheck {
+    pub branch: usize,
+    pub operation: String,
+    pub requirement: String,
+    pub satisfied: bool,
+}
+
+#[derive(Default, Serialize, Deserialize, ToSchema)]
+pub struct Section {
+    pub title: String,
+    pub summary: String,
+    pub grid: Grid,
+    pub metrics: Vec<Measure>,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+pub struct Measure {
+    pub kind: String,
+    pub value: String,
+    pub unit: String,
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -87,6 +118,8 @@ pub struct LlmMetrics {
 // Only this projection crosses the authenticated local HTTP boundary.
 #[derive(Serialize, Deserialize, ToSchema)]
 pub struct LocalAnswer {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sections: Vec<Section>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

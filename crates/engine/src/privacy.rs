@@ -4,6 +4,7 @@ use rust_decimal::Decimal;
 use std::{collections::BTreeMap, fmt};
 
 /// Sensitive wrapper preventing accidental Debug, Display, or Serialize exposure.
+#[derive(Clone)]
 pub struct Sensitive<T>(T);
 
 impl<T> Sensitive<T> {

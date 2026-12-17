@@ -500,6 +500,7 @@ pub async fn ask(
     }
 
     let mut out = LocalAnswer {
+        sections: vec![],
         completed_at: None,
         elapsed: None,
         request_id: id.to_string(),
@@ -858,6 +859,7 @@ mod tests {
         )
         .unwrap();
         let mut out = LocalAnswer {
+            sections: vec![],
             completed_at: None,
             elapsed: None,
             request_id: "r".into(),
@@ -914,6 +916,7 @@ mod tests {
             relation: Relation::OrderVsRealization,
         };
         let mut out = LocalAnswer {
+            sections: vec![],
             completed_at: None,
             elapsed: None,
             request_id: "r".into(),

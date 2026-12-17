@@ -28,14 +28,14 @@ fn contains(q: &Request, words: &[&str]) -> bool {
 fn customer_kind(q: &Request) -> &'static str {
     if contains(
         q,
+        &["юридич", "юрлиц", "юр лиц", "юр.лиц", "юр. лиц", "фирм"],
+    ) || contains(
+        q,
         &[
-            "юридич",
-            "юрлиц",
-            "юр лиц",
-            "юр.лиц",
-            "юр. лиц",
-            "компани",
-            "фирм",
+            "среди компаний",
+            "заказы компаний",
+            "заказ компании",
+            "для компаний",
         ],
     ) || (q.text.contains("организац") && contains(q, &["покупател", "клиент"]))
         || (q.org.is_none()
@@ -151,33 +151,31 @@ async fn customer_totals(db: &SqlitePool, q: &Request) -> Result<LocalFact> {
         *n += 1;
     }
     let mut ranking = Vec::new();
-    for (mut row, mut value, n) in groups.into_values() {
+    for (id, (mut row, mut value, n)) in groups {
         if ir.aggregate == Average {
             value /= Decimal::from(n);
         }
-        if ir.accepts(value) {
-            row.push(if ir.aggregate == Count {
-                n.to_string()
-            } else {
-                format!("{value:.2}")
-            });
-            ranking.push((value, row));
-        }
-    }
-    ranking.sort_by(|a, b| {
-        if ir.ascending() {
-            a.0.cmp(&b.0)
+        row.push(if ir.aggregate == Count {
+            n.to_string()
         } else {
-            b.0.cmp(&a.0)
-        }
-    });
-    let n = ranking.len();
+            format!("{value:.2}")
+        });
+        ranking.push((id, value, row));
+    }
+    let ranked = crate::plan::rank(
+        q,
+        if ir.aggregate == Count {
+            crate::plan::Unit::Count
+        } else {
+            crate::plan::Unit::Rubles
+        },
+        ranking,
+        Some(crate::Sort::Desc),
+    )?;
+    let n = ranked.selection.matched;
     fact.matched = Some(n);
-    fact.rows = ranking
-        .into_iter()
-        .take(q.limit.unwrap_or(n))
-        .map(|(_, r)| r)
-        .collect();
+    fact.rows = ranked.values;
+    fact.selection = Some(ranked.selection);
     fact.answer = format!(
         "Клиентов с проведёнными заказами: {n}. Показано: {}. {}",
         fact.rows.len(),
@@ -483,9 +481,9 @@ async fn ledger(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFact
         ));
     }
     let credit = contains(q, &["переплат", "аванс"]);
-    let mut selected: Vec<_> = balances
-        .into_values()
-        .filter(|b| {
+    let selected = balances
+        .into_iter()
+        .filter(|(_, b)| {
             specific
                 || if credit {
                     b.net < Decimal::ZERO
@@ -493,15 +491,22 @@ async fn ledger(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFact
                     b.net > Decimal::ZERO
                 }
         })
-        .collect();
-    selected.retain(|b| q.semantic.accepts(b.net.abs()));
-    if q.semantic.ascending() {
-        selected.sort_by_key(|b| b.net.abs());
-    } else {
-        selected.sort_by_key(|b| std::cmp::Reverse(b.net.abs()));
+        .map(|(id, b)| (id, b.net.abs(), b));
+    let ranked = crate::plan::rank(
+        q,
+        crate::plan::Unit::Rubles,
+        selected,
+        Some(crate::Sort::Desc),
+    )?;
+    let selected = ranked.values;
+    let matched = ranked.selection.matched;
+    let total = ranked.selection.matched_sum;
+    let shown = ranked.selection.shown_sum;
+    if !specific {
+        fact.selection = Some(ranked.selection);
     }
     if !specific && !q.is_count(op) {
-        fact.matched = Some(selected.len());
+        fact.matched = Some(matched);
     }
     let label = if credit {
         "Переплата"
@@ -518,7 +523,7 @@ async fn ledger(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFact
             } else {
                 "Должников"
             },
-            selected.len(),
+            matched,
         );
         return Ok(fact);
     }
@@ -540,7 +545,7 @@ async fn ledger(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFact
         if phones {
             fact.columns.push("Телефон".into());
         }
-        for b in selected.iter().take(q.limit.unwrap_or(selected.len())) {
+        for b in &selected {
             let amount = if credit_view { b.net.abs() } else { b.net };
             let mut row = vec![
                 b.name.clone(),
@@ -556,20 +561,12 @@ async fn ledger(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFact
         }
     }
     if !specific {
-        let mut total = Decimal::ZERO;
-        for b in &selected {
-            add(&mut total, b.net.abs())?;
-        }
-        fact.answer = format!("{label}: {total:.2} ₽. Контрагентов: {}.", selected.len());
-        if let Some(limit) = q.limit {
-            let mut shown = Decimal::ZERO;
-            for b in selected.iter().take(limit) {
-                add(&mut shown, b.net.abs())?;
-            }
+        fact.answer = format!("{label}: {total:.2} ₽. Контрагентов: {matched}.");
+        if q.limit.is_some() {
             fact.answer = format!(
                 "Показано контрагентов: {}. Сумма по ним: {shown:.2} ₽. По всей выборке: {total:.2} ₽ ({} контрагентов).",
                 fact.rows.len(),
-                selected.len()
+                matched
             );
         }
         return Ok(fact);

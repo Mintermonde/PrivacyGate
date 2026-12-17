@@ -29,8 +29,11 @@ pub enum Sort {
     Desc,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Semantics {
+    pub goals: crate::plan::Goals,
+    pub selected: Vec<String>,
+    pub exclude_warehouse: Option<String>,
     pub group: Group,
     pub aggregate: Aggregate,
     pub sort: Option<Sort>,

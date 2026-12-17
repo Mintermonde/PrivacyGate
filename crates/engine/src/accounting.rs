@@ -210,16 +210,18 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFac
             "d.Description",
             ORGANIZATIONS,
         )
-    } else if has(
-        q,
-        &[
-            "по клиент",
-            "по контрагент",
-            "топ клиент",
-            "топ контрагент",
-            "покупателям",
-        ],
-    ) {
+    } else if q.semantic.group == crate::Group::Customer
+        || has(
+            q,
+            &[
+                "по клиент",
+                "по контрагент",
+                "топ клиент",
+                "топ контрагент",
+                "покупателям",
+            ],
+        )
+    {
         (
             "Контрагент",
             "r.Контрагент_Key",
@@ -335,8 +337,7 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFac
         let mut totals = BTreeMap::<(String, String, String), Totals>::new();
         let mut linked = BTreeMap::<String, Decimal>::new();
         let reconcile = matches!(op, Profit | Margin | Markup)
-            && !grouped
-            && bucket == "''"
+            && (!grouped || dimension == "Контрагент")
             && q.product.is_none()
             && q.group.is_none()
             && q.warehouse.is_none()
@@ -376,10 +377,12 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFac
                 FROM {REALIZATIONS} r WHERE substr(r.Date,1,10) BETWEEN ?1 AND ?2
                 AND (?3 IS NULL OR r.Организация_Key=?3) AND (?4 IS NULL OR r.Контрагент_Key=?4) {}",active(db,REALIZATIONS,"r").await?))
                 .bind(from).bind(to).bind(&q.org).bind(&q.customer).fetch_all(db).await?;
-            if headers.iter().any(|(id, amount)| {
-                !linked.contains_key(id)
-                    || linked.get(id) != amount.parse::<Decimal>().ok().as_ref()
-            }) {
+            if headers.len() != linked.len()
+                || headers.iter().any(|(id, amount)| {
+                    !linked.contains_key(id)
+                        || linked.get(id) != amount.parse::<Decimal>().ok().as_ref()
+                })
+            {
                 fact.incomplete = true;
             }
         }
@@ -388,6 +391,7 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFac
             previous_cost.clear();
         }
         let mut ranked = Vec::new();
+        let mut customers = Vec::new();
         for ((period, label, id), total) in totals {
             let profit = total.amount - total.cost;
             let value = match op {
@@ -428,7 +432,7 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFac
                 if compare {
                     cells.push(
                         previous_cost
-                            .insert(id, total.cost)
+                            .insert(id.clone(), total.cost)
                             .map_or_else(|| "—".into(), |before| change(before, total.cost)),
                     );
                 }
@@ -437,6 +441,14 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFac
                 margins.push((cells[0].clone(), value));
             }
             group_parties.push(total.parties);
+            if dimension == "Контрагент" && !compare {
+                if let Some(n) = value {
+                    customers.push((id, n, cells));
+                } else {
+                    fact.incomplete = true;
+                }
+                continue;
+            }
             ranked.push((
                 if op == Sales && by_qty {
                     Some(total.quantity)
@@ -445,6 +457,18 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFac
                 },
                 cells,
             ));
+        }
+        if dimension == "Контрагент" && !compare {
+            let unit = if matches!(op, Margin | Markup) {
+                crate::plan::Unit::Percent
+            } else {
+                crate::plan::Unit::Rubles
+            };
+            let result = crate::plan::rank(q, unit, customers, Some(crate::Sort::Desc))?;
+            matched += result.selection.matched;
+            fact.selection = Some(result.selection);
+            fact.rows.extend(result.values);
+            continue;
         }
         matched += ranked.len();
         if grouped {
@@ -708,9 +732,8 @@ async fn inventory(db: &SqlitePool, q: &Request, shortage: bool) -> Result<Local
             }
         }
         let mut rows = Vec::new();
-        let mut sum = Decimal::ZERO;
-        for ((place, item, _, _), (on_hand, need)) in balances {
-            if !q.semantic.accepts(on_hand)
+        for ((place, item, warehouse, product), (on_hand, need)) in balances {
+            if q.semantic.exclude_warehouse.as_ref() == Some(&warehouse)
                 || shortage && (need <= Decimal::ZERO || need <= on_hand)
             {
                 continue;
@@ -722,22 +745,27 @@ async fn inventory(db: &SqlitePool, q: &Request, shortage: bool) -> Result<Local
                     (need - on_hand).normalize().to_string(),
                 ]);
             }
-            sum += on_hand;
-            rows.push((if shortage { need - on_hand } else { on_hand }, cells));
+            rows.push((
+                format!("{}:{warehouse}{product}", warehouse.len()),
+                if shortage { need - on_hand } else { on_hand },
+                cells,
+            ));
         }
-        *fact.matched.get_or_insert(0) += rows.len();
-        if q.semantic.ascending() {
-            rows.sort_by_key(|r| r.0);
-        } else if shortage || q.limit.is_some() || q.semantic.sort.is_some() {
-            rows.sort_by_key(|r| std::cmp::Reverse(r.0));
-        }
-        if let Some(n) = q.limit {
-            rows.truncate(n);
+        let ranked = crate::plan::rank(
+            q,
+            crate::plan::Unit::Quantity,
+            rows,
+            (shortage || q.limit.is_some()).then_some(crate::Sort::Desc),
+        )?;
+        *fact.matched.get_or_insert(0) += ranked.selection.matched;
+        let sum = ranked.selection.matched_sum;
+        if q.periods_for(inv_op).len() <= 1 {
+            fact.selection = Some(ranked.selection);
         }
         if !shortage && q.product.is_some() {
             definition.push_str(&format!(" Всего на {day}: {}.", sum.normalize()));
         }
-        fact.rows.extend(rows.into_iter().map(|(_, cells)| cells));
+        fact.rows.extend(ranked.values);
     }
     fact.disclosure = crate::DisclosureMeta {
         is_aggregate: true,

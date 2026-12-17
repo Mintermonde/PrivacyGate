@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 mod dates;
 mod intake;
+pub mod plan;
 mod semantic;
 pub use intake::{parse, prohibited};
 pub use semantic::{Aggregate, Group, Semantics, Sort};
@@ -64,6 +65,7 @@ pub enum Operation {
     Invoice,
 }
 
+#[derive(Clone)]
 pub struct Request {
     pub semantic: Semantics,
     pub text: String, // normalized lowercase
@@ -90,6 +92,7 @@ pub struct Request {
 
 #[derive(Default)]
 pub struct LocalFact {
+    pub selection: Option<plan::Selection>,
     pub matched: Option<usize>,
     pub incomplete: bool,
     pub answer: String,
