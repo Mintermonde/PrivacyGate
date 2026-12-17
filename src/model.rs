@@ -15,6 +15,8 @@ pub struct Grid {
 
 #[derive(Default, Serialize, Deserialize, ToSchema)]
 pub struct Trace {
+    #[serde(default)]
+    pub coverage: String,
     pub categories: Vec<String>,
     pub intent: String,
     pub plan: Vec<String>,

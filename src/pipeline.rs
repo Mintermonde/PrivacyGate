@@ -199,7 +199,13 @@ fn bind(
             out.clarification_required = true;
         }
         if let Some(&claim) = plan.claims.get(position) {
-            let text = statement(&fact, claim)?;
+            let mut text = statement(&fact, claim)?;
+            if matches!(claim, Claim::Breakdown)
+                && (fact.answer.starts_with("Найдено позиций:")
+                    || fact.answer.starts_with("Эффектив"))
+            {
+                text = format!("{}\n{text}", fact.answer.lines().next().unwrap_or_default());
+            }
             out.trace.claims.push(BoundClaim {
                 fact: i,
                 predicate: format!("{claim:?}"),
@@ -283,6 +289,111 @@ fn bind(
     Ok(())
 }
 
+fn validate_fact(q: &engine::Request, op: Operation, f: &LocalFact) -> Option<&'static str> {
+    use engine::{Group, Operation::*};
+    let ir = &q.semantic;
+    let has = |prefix: &str| f.columns.iter().any(|c| c.starts_with(prefix));
+    if f.incomplete {
+        return Some("Недостаточно данных для расчёта всех показателей.");
+    }
+    if f.clarify || f.matched == Some(0) && f.rows.is_empty() {
+        return None;
+    }
+    let periods = q.periods_for(op);
+    if f.rows.iter().any(|r| r.len() != f.columns.len()) {
+        return Some("Не все поля заполнены.");
+    }
+    if op == Stock
+        && (!has("Товар")
+            || !has("Склад")
+            || !has("Остаток")
+            || f.rows.iter().any(|r| {
+                if periods.is_empty() {
+                    r[0] != q.today.to_string()
+                } else {
+                    !periods.iter().any(|p| p.1 == r[0])
+                }
+            }))
+    {
+        return Some("Не подтверждён складской срез.");
+    }
+    if op == Orders
+        && ir.group == Group::Customer
+        && (!has("Клиент")
+            || has("Заказ") && has("Дата")
+            || ir.phone && !has("Телефон")
+            || ir.email && !has("Электронная почта")
+            || f.metric.is_none()
+            || f.matched.is_none())
+    {
+        return Some("Не подтверждено ранжирование по клиентам или отсутствуют контактные поля.");
+    }
+    if op == Messages
+        && ir.group == Group::Reason
+        && (!has("Проблема")
+            || !has("Обращений")
+            || ir.recommend
+                && (!has("Рекомендация")
+                    || f.rows.iter().any(|r| r.last().is_none_or(String::is_empty))))
+    {
+        return Some("Не все причины или меры представлены.");
+    }
+    if matches!(op, Revenue | Profit | Average | Margin | Markup) && ir.group == Group::Period {
+        let label = match op {
+            Revenue => "Выручка",
+            Profit => "Валовая прибыль",
+            Average => "Средний чек",
+            Margin => "Маржинальность",
+            _ => "Наценка",
+        };
+        if !has(label)
+            || op == Profit && ir.cost && !has("Себестоимость")
+            || periods.len() > 1
+                && (!has("Изменение")
+                    || op == Margin && ir.explain && !f.answer.to_lowercase().contains("эффектив"))
+        {
+            return Some("Не подтверждены все финансовые показатели и выводы.");
+        }
+        if periods.iter().any(|(a, b)| {
+            !f.rows
+                .iter()
+                .any(|r| r[0] == format!("{a} — {b}") || r[0] == a[..7] && a[..7] == b[..7])
+        }) {
+            return Some("Сравнение неполное: проверьте наличие записей за каждый период.");
+        }
+        if f.rows.iter().flatten().any(|v| v == "не определено") {
+            return Some("Часть показателей не определена: нулевой знаменатель.");
+        }
+    }
+    if matches!(op, Stock | Orders | Debt | Messages)
+        && periods.len() <= 1
+        && let Some(n) = f.matched
+        && !(op == Orders && q.is_count(op) && ir.group != Group::Customer)
+    {
+        if f.rows.len() != n.min(q.limit.unwrap_or(n)) {
+            return Some("Количество строк не соответствует отбору и лимиту.");
+        }
+        if (ir.filtered() || ir.sort.is_some() || q.limit.is_some())
+            && let Some(j) = f.metric
+        {
+            let mut prior = None;
+            for row in &f.rows {
+                let Some(v) = row.get(j).and_then(|v| v.parse::<Decimal>().ok()) else {
+                    return Some("Нет значения для отбора.");
+                };
+                if !ir.accepts(v)
+                    || (ir.sort.is_some() || q.limit.is_some())
+                        && prior.is_some_and(|p| if ir.ascending() { p > v } else { p < v })
+                {
+                    return Some("Не подтверждён отбор или порядок строк.");
+                }
+                prior = Some(v);
+            }
+        }
+    }
+    None
+}
+
 pub async fn ask(
     app: &App,
     db: &sqlx::SqlitePool,
@@ -292,7 +403,7 @@ pub async fn ask(
     let id = Uuid::new_v4();
     let scoped_ref = RequestScopedRef::from_nonce(id.as_u128());
     let mut q = engine::parse(question, app.today);
-    let blocked = engine::prohibited(&q.text);
+    let blocked = q.semantic.blocked;
     if !blocked && !q.ops.is_empty() && q.clarify.is_none() {
         engine::resolve(db, &mut q).await?;
     }
@@ -384,7 +495,17 @@ pub async fn ask(
             out.answer =
                 "Не удалось определить операцию. Укажите показатель, объект и период.".into();
         }
-        if gw.blocked(id).await.is_err() {
+        out.trace.coverage = if blocked {
+            "BLOCKED"
+        } else if q.missing_entity {
+            "NO_DATA"
+        } else if out.clarification_required {
+            "NEEDS_CLARIFICATION"
+        } else {
+            "UNSUPPORTED"
+        }
+        .into();
+        if blocked && gw.blocked(id).await.is_err() {
             out.warnings
                 .push("Не удалось сохранить локальное решение политики.".into())
         }
@@ -471,9 +592,56 @@ pub async fn ask(
             }
         }
     }
+    let no_data = facts
+        .iter()
+        .all(|f| f.matched == Some(0) && !f.incomplete && !f.clarify);
+    let mut required = Vec::new();
+    for (&op, f) in plan.0.iter().zip(&facts) {
+        if let Some(reason) = validate_fact(&q, op, f) {
+            out.trace.unsupported.push(reason.into());
+        }
+        if f.matched == Some(0) && !no_data && !f.incomplete {
+            out.trace
+                .unsupported
+                .push(format!("{op:?}: нет записей по заданным условиям."));
+        }
+        if !f.rows.is_empty() {
+            required.extend(f.columns.iter().cloned());
+        }
+    }
     bind(&mut out, facts, &response, &plan.0)?;
-    if !q.unsupported.is_empty() && out.status == Status::Ok {
+    if !no_data
+        && required
+            .iter()
+            .any(|c| !out.structured_data.columns.contains(c))
+    {
+        out.trace
+            .unsupported
+            .push("Не все результаты удалось объединить в таблицу.".into());
+    }
+    if !out.trace.unsupported.is_empty() && out.status == Status::Ok {
         out.status = Status::Partial;
+        for reason in &out.trace.unsupported {
+            if !out.warnings.contains(reason) {
+                out.warnings.push(reason.clone());
+            }
+        }
+    }
+    out.trace.coverage = if clarify {
+        "NEEDS_CLARIFICATION"
+    } else if out.status == Status::Partial {
+        "PARTIAL"
+    } else if no_data {
+        "NO_DATA"
+    } else {
+        "COMPLETE"
+    }
+    .into();
+    if no_data {
+        out.structured_data = Grid::default();
+        out.answer =
+            "По указанным условиям записей не найдено. Рассчитать показатели невозможно.".into();
+        out.trace.binding = "Нет записей. Числовые утверждения не применяются.".into();
     }
     let answer_valid = !out.trace.claims.is_empty();
     let fallback = local || (!clarify && !answer_valid);

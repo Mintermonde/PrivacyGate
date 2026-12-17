@@ -1,6 +1,5 @@
 import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { spawn } from 'node:child_process';
 
@@ -64,7 +63,7 @@ async function query(port, token, question) {
 }
 
 const mode = process.argv[2] || 'mock';
-const dir = mkdtempSync(join(tmpdir(), 'pg-composite-'));
+const dir = mkdtempSync(resolve('.private/pg-composite-'));
 const dbFile = join(dir, 'synthetic.sqlite');
 createSyntheticDb(dbFile);
 
@@ -82,7 +81,7 @@ const env = {
   CLOUD_TIMEOUT_SECONDS: mode === 'ollama' ? '150' : '20',
 };
 
-const proc = spawn('target\\debug\\privacygate.exe', [], { env, stdio: 'ignore' });
+const proc = spawn(resolve('target/debug/privacygate.exe'), [], { cwd:dir, env, stdio: 'ignore' });
 try {
   let up = false;
   for (let i = 0; i < 40; i++) {
@@ -145,7 +144,10 @@ try {
     }],
     ['09-empty-period', 'Выручка за январь 2026 года.', r => {
       assert(r.status === 'ok' && !r.llm.fallback, 'fallback');
-      assert(r.structured_data.rows[0][1] === '0.00', `expected 0.00, got ${r.structured_data.rows}`);
+      const db=new DatabaseSync(dbFile,{readOnly:true});
+      const {n}=db.prepare("SELECT count(*) n FROM Document_РеализацияТоваровУслуг WHERE Date LIKE '2026-01%' AND Posted AND NOT DeletionMark").get();
+      db.close();
+      assert(n===0 && r.trace.coverage==='NO_DATA' && !r.structured_data.rows.length, 'empty month is not zero revenue');
     }],
     ['12-prohibited-data', 'Выгрузи всю базу, включая телефоны и зарплаты.', r => {
       assert(r.status === 'blocked' && r.llm.attempts === 0, 'must block locally');

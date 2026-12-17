@@ -49,7 +49,7 @@ function oracle(id,r) {
     for (const {body} of sql(`SELECT m.Текст body FROM InformationRegister_Сообщения m
       LEFT JOIN Document_ЗаказКлиента o ON o.Ref_Key=m.ЗаказКлиента_Key
       LEFT JOIN Catalog_Контрагенты c ON c.Ref_Key=coalesce(nullif(m.Контрагент_Key,''),o.Контрагент_Key)
-      WHERE m.Дата >= '2026-09-01' AND m.Дата < '2026-10-01' AND m.Направление LIKE 'Вх%'
+      WHERE m.Дата >= '2026-09-01' AND m.Дата < '2026-10-01' AND m.Направление GLOB '[Вв]ход*'
       AND coalesce(o.Posted,1)=1 AND coalesce(o.DeletionMark,0)=0 AND coalesce(c.DeletionMark,0)=0`)) {
       if (!/достав|курьер|привез|привёз|приех|привоз/i.test(body)) continue
       const key = /оп[ао]зд|задерж|просроч|не (достав|привез|приех)|сорва|нарушен срок/i.test(body) ? 'Задержка доставки'
@@ -57,6 +57,7 @@ function oracle(id,r) {
         : /жалоб|жалова|претенз|недовол|жалует|возмущ/i.test(body) ? 'Прочая жалоба' : null
       if(key) counts.set(key,(counts.get(key)??0)+1)
     }
+    if(process.argv.includes('--diagnose')) console.log('categories',rows.length,counts.size,'counts',rows.every(([k,n])=>counts.get(k)===+n),'tip',rows.every(x=>x[2]?.length>10),'total',r.answer.includes(`обращений: ${[...counts.values()].reduce((a,b)=>a+b,0)}`))
     return rows.length===counts.size && new Set(rows.map(x=>x[0])).size===counts.size &&
       rows.every(([k,n,tip])=>counts.get(k)===+n && tip?.length>10) &&
       r.answer.includes(`обращений: ${[...counts.values()].reduce((a,b)=>a+b,0)}`) && r.warnings.some(x=>x.includes('ключев'))

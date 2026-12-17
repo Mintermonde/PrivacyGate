@@ -98,7 +98,105 @@ fn add(sum: &mut Decimal, amount: Decimal) -> Result<()> {
     Ok(())
 }
 
+async fn customer_totals(db: &SqlitePool, q: &Request) -> Result<LocalFact> {
+    use crate::Aggregate::*;
+    let ir = &q.semantic;
+    let (a, b) = q.range_for(Operation::Orders);
+    let data=sqlx::query("SELECT c.Ref_Key id, c.Description name,
+        coalesce(nullif(trim(c.Телефон),''),'нет данных') phone,
+        coalesce(nullif(trim(c.ЭлектроннаяПочта),''),'нет данных') email,
+        cast(o.СуммаДокумента as text) amount
+        FROM Document_ЗаказКлиента o JOIN Catalog_Контрагенты c ON c.Ref_Key=o.Контрагент_Key
+        WHERE lower(cast(o.Posted as text)) IN ('1','true')
+          AND lower(cast(o.DeletionMark as text)) IN ('0','false')
+          AND lower(cast(c.DeletionMark as text)) IN ('0','false')
+          AND substr(o.Date,1,10) BETWEEN ?1 AND ?2 AND (?3 IS NULL OR o.Организация_Key=?3)
+          AND (?4 IS NULL OR c.Ref_Key=?4) AND (?5 IS NULL OR o.Number=?5) AND c.ТипКонтрагента LIKE ?6
+        ORDER BY c.Ref_Key")
+        .bind(a).bind(b).bind(&q.org).bind(&q.customer).bind(&q.order).bind(customer_kind(q)).fetch_all(db).await?;
+    let mut fact = LocalFact::table(&["Клиент (ФИО / наименование)"], &[ORDERS, CUSTOMERS]);
+    fact.disclosure.has_pii_scope = true;
+    if ir.phone {
+        fact.columns.push("Телефон".into());
+    }
+    if ir.email {
+        fact.columns.push("Электронная почта".into());
+    }
+    fact.metric = Some(fact.columns.len());
+    fact.columns.push(
+        match ir.aggregate {
+            Sum => "Сумма заказов, ₽",
+            Count => "Заказов",
+            Average => "Средняя сумма заказа, ₽",
+            Min => "Минимальный заказ, ₽",
+            Max => "Максимальный заказ, ₽",
+        }
+        .into(),
+    );
+    let mut groups = BTreeMap::new();
+    for r in data {
+        let value = Decimal::from_str_exact(r.try_get("amount")?)?;
+        let id: String = r.try_get("id")?;
+        let (row, v, n) = groups
+            .entry(id)
+            .or_insert((Vec::<String>::new(), Decimal::ZERO, 0u64));
+        if *n == 0 {
+            row.push(r.try_get("name")?);
+            if ir.phone {
+                row.push(r.try_get("phone")?);
+            }
+            if ir.email {
+                row.push(r.try_get("email")?);
+            }
+        }
+        match ir.aggregate {
+            Min if *n > 0 => *v = (*v).min(value),
+            Max if *n > 0 => *v = (*v).max(value),
+            Count => add(v, Decimal::ONE)?,
+            _ => add(v, value)?,
+        }
+        *n += 1;
+    }
+    let mut ranking = Vec::new();
+    for (mut row, mut value, n) in groups.into_values() {
+        if ir.aggregate == Average {
+            value /= Decimal::from(n);
+        }
+        if ir.accepts(value) {
+            row.push(if ir.aggregate == Count {
+                n.to_string()
+            } else {
+                format!("{value:.2}")
+            });
+            ranking.push((value, row));
+        }
+    }
+    ranking.sort_by(|a, b| {
+        if ir.ascending() {
+            a.0.cmp(&b.0)
+        } else {
+            b.0.cmp(&a.0)
+        }
+    });
+    let n = ranking.len();
+    fact.matched = Some(n);
+    fact.rows = ranking
+        .into_iter()
+        .take(q.limit.unwrap_or(n))
+        .map(|(_, r)| r)
+        .collect();
+    fact.answer = format!(
+        "Клиентов с проведёнными заказами: {n}. Показано: {}. {}",
+        fact.rows.len(),
+        count_period(q, Operation::Orders).unwrap_or_default()
+    );
+    Ok(fact)
+}
+
 async fn orders(db: &SqlitePool, q: &Request, largest: bool) -> Result<LocalFact> {
+    if q.semantic.group == crate::Group::Customer {
+        return customer_totals(db, q).await;
+    }
     let op = if largest {
         Operation::Largest
     } else {
@@ -133,6 +231,7 @@ async fn orders(db: &SqlitePool, q: &Request, largest: bool) -> Result<LocalFact
     );
     fact.disclosure.has_pii_scope = true;
     if q.is_count(Operation::Orders) && !largest {
+        fact.matched = Some(rows.len());
         count(
             &mut fact,
             Operation::Orders,
@@ -169,7 +268,9 @@ async fn orders(db: &SqlitePool, q: &Request, largest: bool) -> Result<LocalFact
         }
         orders.push((amount, row));
     }
-    if largest {
+    if q.semantic.ascending() {
+        orders.sort_by_key(|r| r.0);
+    } else if largest || q.semantic.sort.is_some() {
         orders.sort_by_key(|r| std::cmp::Reverse(r.0));
     }
     let n = orders.len();
@@ -368,7 +469,15 @@ async fn ledger(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFact
                 }
         })
         .collect();
-    selected.sort_by_key(|b| std::cmp::Reverse(b.net.abs()));
+    selected.retain(|b| q.semantic.accepts(b.net.abs()));
+    if q.semantic.ascending() {
+        selected.sort_by_key(|b| b.net.abs());
+    } else {
+        selected.sort_by_key(|b| std::cmp::Reverse(b.net.abs()));
+    }
+    if !specific && !q.is_count(op) {
+        fact.matched = Some(selected.len());
+    }
     let label = if credit {
         "Переплата"
     } else {
@@ -399,6 +508,7 @@ async fn ledger(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFact
     let phones = contains(q, &["телефон", "контакт", "позвон"]);
     let credit_view = !act && credit && selected.iter().all(|b| b.net <= Decimal::ZERO);
     if !act {
+        fact.metric = Some(4);
         if credit_view {
             fact.columns[4] = "Переплата".into();
         }

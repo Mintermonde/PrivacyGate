@@ -370,6 +370,7 @@ fn unsupported_clauses(s: &str, ops: &[Operation]) -> Vec<String> {
             ]
             .iter()
             .any(|w| clause.starts_with(w))
+            && !clause.starts_with("рассчитай изменени")
             && clause_ops.is_empty()
             && !MODIFIER.is_match(clause);
         if (explicit_oos || independent_question) && found.is_empty() {
