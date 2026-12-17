@@ -138,7 +138,9 @@ async function run() {
   const route=secondary?'modelrun/fp4':'chutes/fp4'
   const budget=resolve(v2?'.private/rc6-budget':'.private/rc5-budget')
   const slots=()=>readdirSync(budget).filter(x=>x.startsWith('slot-')).length
-  const dir=mkdtempSync(resolve('.private/rc5-'))
+  const scratch=native&&v2?join(process.env.TEMP,'opencode','.private'):resolve('.private')
+  mkdirSync(scratch,{recursive:true})
+  const dir=mkdtempSync(join(scratch,v2?'rc6-':'rc5-'))
   const home=native?join(dir,'PrivacyGate'):dir
   const token=randomUUID(), port=18895
   const env={...process.env,PRIVACYGATE_DB:file,PRIVACYGATE_TOKEN:token,PRIVACYGATE_PORT:String(port),

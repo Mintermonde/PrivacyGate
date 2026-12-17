@@ -13,3 +13,5 @@ E. `gateway`, `report.rs`, `frontend/src`: одноразовая проверк
 F. Локальные проверки пройдены, см. `docs/RC6_TEST_REPORT.md`: 185 синтетических, SQL T01–15, Argus и Composite в двух режимах. Версия поднята до 1.0.0-rc.6 до финальных проверок. Расход 0 ₽.
 
 G. Qwen Polza: синтетика и 19 ответов в чате пройдены. Пять POST, 0,00545374 ₽ usage при 0,625 ₽ резерва. `docs/CLOUD_VALIDATION_REPORT.md`, `docs/RC6_LLM_UTILITY_AUDIT.md`.
+
+H. EXE и ZIP в `dist/v1.0.0-rc.6`, контрольные суммы в `SHA256SUMS.txt`. WebView2 3/3, перенос RC.5 → RC.6 PASS, 19/19 × Mock, Ollama, Polza. Итого 9 POST, 0,01008609 ₽. См. `docs/RELEASE_NOTES_RC6.md`.

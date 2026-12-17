@@ -13,7 +13,7 @@ if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
 $src = Get-Item target/distribution/privacygate.exe
 $version = $src.VersionInfo.ProductVersion
-if ($version -ne '1.0.0-rc.5') { throw 'Missing or stale Windows version resource' }
+if ($version -ne '1.0.0-rc.6') { throw 'Missing or stale Windows version resource' }
 $imports = objdump.exe -p $src.FullName | Select-String 'DLL Name:\s*(\S+)' | ForEach-Object { $_.Matches[0].Groups[1].Value }
 if ($LASTEXITCODE -or !$imports -or ($imports | Where-Object { $_ -notmatch '^(api-ms-win-|ext-ms-win-)' -and $_ -ne 'WebView2Loader.dll' -and !(Test-Path "$env:SystemRoot\System32\$_") })) {
     throw 'Check non-system runtime dependencies'
@@ -34,5 +34,6 @@ if (!$Browser) {
     $zip = "dist/v$version/PrivacyGate-$version-x64.zip"
     Compress-Archive -LiteralPath $file, "$($dir.FullName)/WebView2Loader.dll" -DestinationPath $zip -Force
     "$((Get-FileHash $zip).Hash)  $(Split-Path $zip -Leaf)" | Set-Content "$zip.sha256" -Encoding ASCII
+    @("$hash  desktop/PrivacyGate.exe", "$((Get-FileHash $loader.FullName).Hash)  desktop/WebView2Loader.dll", "$((Get-FileHash $zip).Hash)  $(Split-Path $zip -Leaf)") | Set-Content "dist/v$version/SHA256SUMS.txt" -Encoding ASCII
 }
 [pscustomobject]@{File=$file; Bytes=$src.Length; SHA256=$hash} | Format-List

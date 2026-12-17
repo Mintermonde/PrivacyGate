@@ -1,5 +1,14 @@
 # Контракт v1
 
+## RC.6: привязанный чат
+
+`POST /api/chat/query` с `X-Chat-Id` и `X-Database-Id` использует `report::answer` и контекст текущего сеанса. Для осознанного выбора исходного stateless v1 пропускают оба заголовка; такой запрос требует default DB, не имеет доступа к ссылкам чатов и использует старый протокол Plan/Compose. Браузерная вкладка обязана использовать привязанный чат. Benchmark сохраняет протокол v1.
+
+- Успешный транспорт не доказывает полноту. При локальной ошибке вычисления `trace.coverage=ERROR`, `trace.execution=ERROR`, статус совместимости `partial`. Ошибки доступа и истории остаются HTTP-ошибками.
+- `trace.execution`, `trace.validation`, `trace.security` не заменяют `coverage`. `trace.obligations[]` содержит `branch` (с нуля), `operation`, `requirement`, `satisfied`. Для пустой области не выводить неподтверждённые суммы. `plan_valid=false` в чате: проверка плана у модели не запрашивалась.
+- `sections[]` содержит `title`, `summary`, `grid`, `metrics[]` с `kind`, десятичной строкой `value` и `unit`. Для одной секции таблица остаётся в `structured_data`. Для нескольких таблицы находятся в `sections[].grid`. `matched` — до LIMIT, `selected_sum` — после, `population_sum` — до порога, `share` — проценты. Внутренние ключи групп не возвращаются.
+- `health.rc6_budget`: включён ли ограничитель итерации у данного процесса. Это не остаток баланса провайдера.
+
 ## Дополнения RC.5
 
 - `trace.coverage`: `COMPLETE`, `PARTIAL`, `NEEDS_CLARIFICATION`, `UNSUPPORTED`, `BLOCKED`, `NO_DATA`. В старой истории поле может отсутствовать. Для совместимости `status:ok` допустим при `NO_DATA`; для вывода используйте coverage. Техническая ошибка — неуспешный HTTP-статус, а не успешный результат с нулём. Причины ограничений: `trace.unsupported`, `warnings`.

@@ -11,6 +11,13 @@ if (pass === "seed") {
   if (tables.length !== 15) throw Error("Unexpected schema")
   for (const [, table, fields] of tables)
     db.exec(`CREATE TABLE "${table}" (${fields.split(" ").map(f => `"${f}" TEXT`).join(",")})`)
+  db.exec(`INSERT INTO Catalog_Склады VALUES ('w','Основной');
+    INSERT INTO Catalog_Номенклатура(Ref_Key,Description,Группа,DeletionMark) VALUES('p','Пример','Тест',0);
+    INSERT INTO AccumulationRegister_ТоварыНаСкладах VALUES('2026-10-01','r','Receipt','p','w',4)`)
+  for(let i=1;i<=5;i++){
+    db.prepare("INSERT INTO Catalog_Контрагенты(Ref_Key,Description,ТипКонтрагента,DeletionMark) VALUES(?,?,'Юридическое лицо',0)").run(`c${i}`,`Тест ${i}`)
+    db.prepare("INSERT INTO Document_РеализацияТоваровУслуг VALUES(?,?,'2026-09-10',1,0,'','org',?,?)").run(`r${i}`,`n${i}`,`c${i}`,String(i*100))
+  }
   db.close()
   process.exit()
 }
@@ -68,6 +75,20 @@ try {
     stage = "query"
     await input.fill("Какая выручка за ноябрь 2026 года?")
     await Promise.all([page.waitForResponse(r => r.url() === `${url}/api/chat/query` && r.ok()), button("Отправить").click()])
+    async function query(text) {
+      await input.fill(text)
+      const [response]=await Promise.all([page.waitForResponse(r=>r.url()===`${url}/api/chat/query` && r.ok()),button("Отправить").click()])
+      const result=await response.json()
+      if(result.trace.coverage!=="COMPLETE"||result.llm.network_calls)throw Error()
+      return result
+    }
+    stage="sections"
+    await query("Выручка за сентябрь 2026 года; топ-3 должников; остатки ниже 10 единиц")
+    for(const name of ["Продажи","Задолженность","Складские риски"])await page.getByRole("table",{name,exact:true}).waitFor()
+    stage="dialogue"
+    const first=await query("Топ-5 должников")
+    const next=await query("А теперь только первых трёх и посчитай их общий долг")
+    if(first.structured_data.rows.length!==5||next.structured_data.rows.length!==3||!next.answer.includes("1200.00"))throw Error()
     stage = "providers"
     await button("Настройки").click()
     await button("LLM-провайдеры").click()
