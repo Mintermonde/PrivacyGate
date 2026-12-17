@@ -9,6 +9,30 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
+it("показывает один сценарный расчёт, вывод и предупреждение без технических меток", async () => {
+  vi.stubGlobal("scrollTo", () => {})
+  const scenarios = {
+    columns: ["Вариант", "Валовая прибыль", "Изменение прибыли"],
+    column_units: ["text", "rubles", "rubles"],
+    rows: [["База", "5000.00", "—"], ["Сценарий 1", "6000.00", "1000.00"], ["Сценарий 2", "4000.00", "-1000.00"]],
+  }
+  const reply = {
+    ...result, status: "partial", warnings: ["Не все данные подтверждены"],
+    answer: "Сценарий 1 (пример): повтор\nСценарий 1 (пример): повтор\nСравнение альтернатив: выгоднее сценарий 1. Разница: 2000.00 ₽.\n{{F9}}\n```json\n{\"x\":true}\n```",
+    sections: [{ scenarios }], structured_data: { columns: ["Период", "Выручка"], rows: [["2026-11","10000"]] },
+  }
+  vi.stubGlobal("fetch", async (path: string) => Response.json(path === "/api/chat/query" ? reply :
+    path === "/api/health" ? health : path === "/api/chat/history" ? [] : policy))
+  render(<App initialToken="synthetic" />)
+  fireEvent.change(await screen.findByRole("textbox"), { target: { value: "Сравни варианты" } })
+  fireEvent.click(screen.getByRole("button", { name: "Отправить" }))
+  expect(await screen.findByRole("table", { name: "Сценарии" })).toBeTruthy()
+  expect(screen.getAllByRole("table")).toHaveLength(1)
+  expect(screen.getByText("Не все данные подтверждены")).toBeTruthy()
+  expect(screen.getByText(/2\s000,00 ₽/).tagName).toBe("STRONG")
+  expect(document.querySelector(".response")?.textContent).not.toMatch(/повтор|\{\{|```|"x"/)
+})
+
 it("не запрашивает данные без авторизации, при отказе очищает форму", async () => {
   const fetch = vi.fn(async () => new Response(null, { status: 401 }))
   vi.stubGlobal("fetch", fetch)

@@ -250,7 +250,25 @@ async fn providers_select(
     };
     app.store.reuse_key(&mut cfg).map_err(storage_error)?;
     let extra = if cfg.provider_id == "polza" {
-        app.polza_catalog.read().await.clone()
+        let mut cat = app.polza_catalog.read().await.clone();
+        let target_model = cfg.model.as_deref().unwrap_or_default();
+        let has_entry = !target_model.is_empty() && cat.iter().any(|e| e.id == target_model);
+        if !has_entry
+            && !target_model.is_empty()
+            && let Ok(Ok(live)) = tokio::time::timeout(
+                std::time::Duration::from_secs(4),
+                Gateway::fetch_public_polza_catalog(),
+            )
+            .await
+        {
+            let _ = std::fs::write(
+                ".private/polza_catalog.json",
+                serde_json::to_vec(&live).unwrap_or_default(),
+            );
+            *app.polza_catalog.write().await = live.clone();
+            cat = live;
+        }
+        cat
     } else {
         Vec::new()
     };
@@ -374,6 +392,10 @@ async fn providers_models(
             )
         })?;
         *app.polza_catalog.write().await = catalog.clone();
+        let _ = std::fs::write(
+            ".private/polza_catalog.json",
+            serde_json::to_vec(&catalog).unwrap_or_default(),
+        );
         let models: Vec<String> = catalog.iter().map(|c| c.id.clone()).collect();
         return Ok(Json(serde_json::json!({
             "models": models,
@@ -395,7 +417,12 @@ async fn providers_models(
         )
     })?;
     if gw.provider() == "polza" {
+        gw.set_catalog(catalog.clone());
         *app.polza_catalog.write().await = catalog.clone();
+        let _ = std::fs::write(
+            ".private/polza_catalog.json",
+            serde_json::to_vec(&catalog).unwrap_or_default(),
+        );
     }
     let models: Vec<String> = catalog.iter().map(|c| c.id.clone()).collect();
     Ok(Json(serde_json::json!({
@@ -749,6 +776,21 @@ async fn backend(
     } else {
         store.restore(gateway).await
     };
+    let cached_polza_catalog: Vec<gateway::registry::CatalogEntry> =
+        std::fs::read(".private/polza_catalog.json")
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+    if !cached_polza_catalog.is_empty() {
+        if gateway.provider() == "polza" {
+            gateway.set_catalog(cached_polza_catalog.clone());
+        }
+        for s in &saved {
+            if s.provider() == "polza" {
+                s.set_catalog(cached_polza_catalog.clone());
+            }
+        }
+    }
     let provider_label = gateway.provider().to_owned();
     let app = Arc::new(App {
         dialogues: Default::default(),
@@ -762,7 +804,7 @@ async fn backend(
         history,
         report: RwLock::new(None),
         scopes: tokio::sync::Mutex::new(Vec::new()),
-        polza_catalog: RwLock::new(Vec::new()),
+        polza_catalog: RwLock::new(cached_polza_catalog),
     });
     let port = env::var("PRIVACYGATE_PORT")
         .unwrap_or_else(|_| "8787".into())

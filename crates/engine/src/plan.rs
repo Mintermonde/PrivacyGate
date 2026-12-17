@@ -67,10 +67,15 @@ pub fn rank<T>(
     let matched = groups.len();
     if let Some(dir) = q.semantic.sort.or(default) {
         groups.sort_by(|a, b| {
-            if dir == Sort::Asc {
+            let ordering = if dir == Sort::Asc {
                 a.1.cmp(&b.1)
             } else {
                 b.1.cmp(&a.1)
+            };
+            if q.semantic.revenue_cohort {
+                ordering.then_with(|| a.0.cmp(&b.0))
+            } else {
+                ordering
             }
         });
     }
@@ -112,6 +117,7 @@ pub enum Obligation {
     Fields,
     Explanation,
     Recommendation,
+    Risk,
     Reference,
     Cost,
     Comparison,
@@ -153,6 +159,10 @@ impl Step {
                 Explanation,
             ),
             (ir.recommend, Recommendation),
+            (
+                ir.wants_risks && ir.group != crate::Group::ItemWarehouse,
+                Risk,
+            ),
             (!ir.selected.is_empty(), Reference),
             (ir.cost && op == Operation::Profit, Cost),
             (q.periods_for(op).len() > 1, Comparison),
@@ -174,7 +184,10 @@ impl Step {
             (
                 matches!(
                     ir.scenario.as_ref().map(|s| &s.kind),
-                    Some(crate::ScenarioKind::MarginCounterfactual { .. })
+                    Some(
+                        crate::ScenarioKind::MarginCounterfactual { .. }
+                            | crate::ScenarioKind::RateScenario { .. }
+                    )
                 ) && matches!(
                     op,
                     Operation::Profit | Operation::Margin | Operation::Revenue

@@ -1162,3 +1162,116 @@ async fn catalog_rejects_unstructured_model_and_preserves_capabilities() {
         .unwrap();
     assert!(err.to_string().contains("structured JSON output"));
 }
+
+#[tokio::test]
+async fn polza_reasoning_disable_budget_and_truncation_diagnostics() {
+    let server = MockServer::start().await;
+    let dir = Scratch::new();
+    // Dynamically parsed Polza catalog entry (model-agnostic capability detection)
+    let cat_bytes = json!({
+        "data": [{
+            "id": "vendor/reasoning-model",
+            "name": "Vendor Reasoning",
+            "reasoning": {"supported_efforts": ["xhigh", "high", "low", "none"]},
+            "supported_parameters": ["reasoning", "max_tokens", "temperature", "response_format", "structured_outputs"],
+            "providers": [{
+                "name": "route-a",
+                "pricing": {"prompt_per_million": "3.0", "completion_per_million": "18.0"},
+                "supported_parameters": ["reasoning", "max_tokens", "temperature", "response_format", "structured_outputs"],
+                "capabilities": {
+                    "json_schema_strict": {"status": "supported"},
+                    "json_object": {"status": "supported"},
+                    "reasoning_effort": {"status": "supported", "values": ["xhigh", "high", "low", "none"]}
+                }
+            }, {
+                "name": "route-no-none",
+                "pricing": {"prompt_per_million": "2.0", "completion_per_million": "15.0"},
+                "supported_parameters": ["reasoning", "max_tokens", "temperature", "response_format"],
+                "capabilities": {
+                    "json_schema_strict": {"status": "rejected"},
+                    "json_object": {"status": "supported"},
+                    "reasoning_effort": {"status": "supported", "values": ["low", "medium", "high"]}
+                }
+            }]
+        }]
+    })
+    .to_string()
+    .into_bytes();
+    let entries = provider::parse_catalog_response(&cat_bytes, None, "polza").unwrap();
+    assert!(entries[0].reasoning_efforts.contains(&"none".to_owned()));
+
+    let mut gw = Gateway::for_test(&server, &dir.0, 0);
+    if let CloudProvider::Remote(remote) = &mut gw.provider {
+        remote.profile = find_profile("polza").unwrap();
+    }
+    gw.model = "vendor/reasoning-model".to_owned();
+    gw.set_catalog(entries);
+
+    // 1. Simulated finish_reason=length with content=null & reasoning_content -> TRUNCATED + usage recorded
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{
+                "finish_reason": "length",
+                "message": {"role": "assistant", "content": null, "reasoning_content": "thinking..."}
+            }],
+            "usage": {"prompt_tokens": 407, "completion_tokens": 960, "total_tokens": 1367}
+        })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+
+    let req = cloud::SafeSemanticRequest {
+        candidates: vec![Revenue],
+        period_relation: cloud::PeriodRelation::SinglePeriod,
+        grouping: cloud::SafeGrouping::Period,
+        independent_filters: 0,
+        has_limit: false,
+        has_repayment_scenario: false,
+        has_cost_counterfactual: false,
+        has_alternative_scenarios: false,
+        has_unit_ratio: false,
+        has_cost_price_audit: false,
+        has_dialogue_context: false,
+        asks_cost: false,
+        asks_efficiency: false,
+        asks_financial_result: false,
+        asks_divergence: false,
+        wants_explanation: false,
+        wants_recommendation: false,
+        wants_risks: false,
+        wants_compact: false,
+        wants_no_table: false,
+    };
+    let mut stats = GatewayCallStats::default();
+    let err = gw
+        .interpret_semantic_plan(Uuid::new_v4(), &req, &mut stats)
+        .await
+        .unwrap_err();
+    assert_eq!(safe_rejection_code(&err), "TRUNCATED", "err={err:#}");
+    assert_eq!(stats.completion_tokens, 960);
+
+    // 2. Valid completion -> verifies reasoning={"effort":"none"}, max_tokens=2048, price limits & route-a selected
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": cloud::MINIMAL_VALID_DAG_EXAMPLE}
+            }],
+            "usage": {"prompt_tokens": 400, "completion_tokens": 80, "total_tokens": 480}
+        })))
+        .mount(&server)
+        .await;
+    let plan = gw
+        .interpret_semantic_plan(Uuid::new_v4(), &req, &mut stats)
+        .await
+        .unwrap();
+    assert_eq!(plan.ordered_ops, vec![Revenue]);
+
+    let received = server.received_requests().await.unwrap();
+    let wire: Value = serde_json::from_slice(&received[1].body).unwrap();
+    assert_eq!(wire["reasoning"]["effort"], "none");
+    assert_eq!(wire["max_tokens"], 2048);
+    assert_eq!(wire["provider"]["only"], json!(["route-a"]));
+    assert_eq!(wire["provider"]["max_price"]["prompt"], 20);
+    assert_eq!(wire["provider"]["max_price"]["completion"], 120);
+}

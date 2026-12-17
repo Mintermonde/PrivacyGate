@@ -602,6 +602,12 @@ struct RawCatalog {
     data: Vec<RawModel>,
 }
 
+#[derive(Deserialize, Default)]
+struct RawReasoningMeta {
+    #[serde(default)]
+    supported_efforts: Vec<String>,
+}
+
 #[derive(Deserialize)]
 struct RawModel {
     id: String,
@@ -613,6 +619,8 @@ struct RawModel {
     stores_data_in_russia: Option<bool>,
     #[serde(default)]
     supported_parameters: Vec<String>,
+    #[serde(default)]
+    reasoning: Option<RawReasoningMeta>,
     #[serde(default)]
     top_provider: Option<RawProvider>,
     #[serde(default)]
@@ -633,6 +641,8 @@ struct RawProvider {
     pricing: Option<RawPricing>,
     #[serde(default)]
     supported_parameters: Vec<String>,
+    #[serde(default)]
+    reasoning: Option<RawReasoningMeta>,
     #[serde(default)]
     capabilities: std::collections::BTreeMap<String, RawCapability>,
 }
@@ -690,15 +700,21 @@ fn parse_route(p: &RawProvider, fallback_params: &[String]) -> CatalogRoute {
         "structured_outputs",
     );
     let json_object = cap_level(&p.capabilities, "json_object", params, "response_format");
-    let reasoning = params
-        .iter()
-        .any(|x| x == "reasoning" || x == "reasoning_effort")
-        || p.capabilities.contains_key("reasoning_effort");
-    let reasoning_efforts = p
+    let mut reasoning_efforts = p
         .capabilities
         .get("reasoning_effort")
         .map(|c| c.values.clone())
         .unwrap_or_default();
+    if reasoning_efforts.is_empty()
+        && let Some(meta) = &p.reasoning
+    {
+        reasoning_efforts = meta.supported_efforts.clone();
+    }
+    let reasoning = params
+        .iter()
+        .any(|x| x == "reasoning" || x == "reasoning_effort")
+        || p.capabilities.contains_key("reasoning_effort")
+        || !reasoning_efforts.is_empty();
     CatalogRoute {
         name: p.name.clone().unwrap_or_default(),
         prompt_per_million: p
@@ -783,6 +799,11 @@ pub(super) fn parse_catalog_response(
             .get("reasoning_effort")
             .map(|c| c.values.clone())
             .unwrap_or_default();
+        if efforts.is_empty()
+            && let Some(meta) = &raw.reasoning
+        {
+            efforts = meta.supported_efforts.clone();
+        }
         if efforts.is_empty()
             && let Some(r) = routes.iter().find(|r| !r.reasoning_efforts.is_empty())
         {
@@ -946,7 +967,12 @@ struct Choice {
 #[derive(Deserialize)]
 struct Message {
     role: String,
-    content: String,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    reasoning_content: Option<String>,
+    #[serde(default)]
+    reasoning: Option<String>,
     refusal: Option<String>,
     tool_calls: Option<serde_json::Value>,
     function_call: Option<serde_json::Value>,
@@ -972,12 +998,20 @@ fn read_completion(bytes: &[u8], stats: &mut GatewayCallStats) -> Result<Complet
         usage,
     } = decode(text)?;
     let msg = choice.message;
+    let has_reasoning_trace = msg
+        .reasoning_content
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || msg
+            .reasoning
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
     let meta = CompletionMeta {
         cost_rub: usage
             .as_ref()
             .and_then(|u| u.cost_rub.clone())
             .filter(|n| n.as_f64().is_some_and(|v| v >= 0.0)),
-        content: msg.content,
+        content: msg.content.unwrap_or_default(),
         prompt_tokens: usage.as_ref().and_then(|u| u.prompt_tokens),
         completion_tokens: usage.as_ref().and_then(|u| u.completion_tokens),
         total_tokens: usage.as_ref().and_then(|u| u.total_tokens),
@@ -994,13 +1028,28 @@ fn read_completion(bytes: &[u8], stats: &mut GatewayCallStats) -> Result<Complet
         .function_call
         .as_ref()
         .is_none_or(|v| v.is_null() || v.as_object().is_some_and(|m| m.is_empty()));
+    if choice.finish_reason == "length" {
+        bail!(
+            "TRUNCATED: finish_reason=length (completion_tokens={}, reasoning_trace={})",
+            meta.completion_tokens.unwrap_or(0),
+            has_reasoning_trace
+        );
+    }
+    ensure!(no_refusal, "provider_rejected: refusal returned");
     ensure!(
-        choice.finish_reason == "stop"
-            && msg.role == "assistant"
-            && no_refusal
-            && no_tools
-            && no_func,
-        "invalid completion"
+        no_tools && no_func,
+        "SCHEMA_MISMATCH: unexpected tool call in completion"
+    );
+    ensure!(
+        choice.finish_reason == "stop",
+        "provider_rejected: non-stop finish_reason"
+    );
+    ensure!(msg.role == "assistant", "provider_rejected: invalid role");
+    ensure!(
+        !meta.content.trim().is_empty(),
+        "INVALID_JSON: empty assistant content (completion_tokens={}, reasoning_trace={})",
+        meta.completion_tokens.unwrap_or(0),
+        has_reasoning_trace
     );
     Ok(meta)
 }

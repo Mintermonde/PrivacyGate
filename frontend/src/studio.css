@@ -140,7 +140,14 @@ kbd { font: 500 11px var(--font-sans); color: var(--color-muted); margin-left: a
 .stream { padding: 36px 0 22px; position: relative; z-index: -1; }
 .bubble { margin-left: auto; width: fit-content; max-width: 70%; padding: 10px 16px; background: #1a1a1c; white-space: pre-wrap; border-radius: 22px; overflow-wrap:anywhere; }
 .response { display: grid; grid-template-columns: minmax(0,1fr); gap: 14px; margin: 14px 0 34px; line-height: 1.75; }
-.response [role="region"] { max-height: 48vh; }
+.response, .response > *, .response [role="region"] { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.response details { color:var(--color-muted); font-size:.875rem; }
+.response summary { cursor:pointer; padding-block:.35rem; }
+.response details[open] > summary { margin-bottom:.45rem; }
+.response .answer-text h4 { font-weight:650; font-size:1.04em; }
+.response .answer-text h4 + * { margin-top:.3em; }
+.response td:not(:first-child) { white-space:nowrap; }
+.response td:first-child { overflow-wrap:normal; }
 .response td { min-width: 7rem; }
 .shell[data-theme=light] .bubble { background:#ebecef; }
 .answer-text { overflow-wrap:anywhere; white-space:pre-wrap; }

@@ -14,6 +14,14 @@ pub enum CounterfactualTarget {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RateVariant {
+    pub sales_delta: Decimal,
+    pub cost_delta: Decimal,
+    pub sales_unchanged: bool,
+    pub cost_unchanged: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScenarioKind {
     DebtRepayment {
         rate: Decimal,
@@ -23,6 +31,10 @@ pub enum ScenarioKind {
         metric: CounterfactualTarget,
         target_period: Option<(String, String)>,
         ref_period: Option<(String, String)>,
+    },
+    RateScenario {
+        variants: Vec<RateVariant>,
+        compare_alternatives: bool,
     },
 }
 
@@ -110,6 +122,7 @@ pub struct Semantics {
     pub cost_price_audit: bool,
     pub counterfactual_cost_structure: bool,
     pub customer_orders_debt_join: bool,
+    pub revenue_cohort: bool,
     pub compare: bool,
     pub blocked: bool,
     pub scenario: Option<ScenarioSpec>,
@@ -215,21 +228,6 @@ pub(crate) fn refine(q: &mut Request) {
     ]);
     ir.asks_financial_result = (s.contains("финансов") && s.contains("результат"))
         || has(&["прибыл", "результативност", "итог работ"]);
-    ir.asks_divergence = has(&[
-        "при росте",
-        "сопровожда",
-        "несмотря на рост",
-        "хотя выруч",
-        "при падении",
-        "при снижении",
-        "взаимосвяз",
-        "корреляц",
-    ]) || ((ir.asks_efficiency || ir.asks_financial_result)
-        && has(&["выруч", "оборот"])
-        && has(&["ухудш", "сниж", "паден", "рост", "увелич"]));
-    if ir.asks_divergence && q.ops.contains(&Profit) {
-        ir.cost = true;
-    }
     ir.asks_cost = ir.cost;
     ir.goals.share = has(&[
         "долю",
@@ -306,6 +304,46 @@ pub(crate) fn refine(q: &mut Request) {
     {
         ir.group = Group::Customer;
         ir.sort.get_or_insert(Sort::Desc);
+        ir.revenue_cohort = q.ops.contains(&Revenue)
+            && q.ops.len() > 1
+            && q.ops
+                .iter()
+                .all(|op| matches!(op, Revenue | Profit | Margin | Average | Markup | Debt))
+            && (has(&[
+                "по выруч",
+                "по оборот",
+                "наибольшей выруч",
+                "максимальной выруч",
+            ]) || q.limit.is_none());
+        if ir.revenue_cohort {
+            q.ops.sort_by_key(|op| *op != Revenue);
+            let sales = q
+                .op_periods
+                .iter()
+                .find(|(op, _)| *op == Revenue)
+                .map_or_else(|| q.periods.clone(), |(_, p)| p.clone());
+            if sales.is_empty() && !has(&["за все время", "за весь период"])
+                || sales.len() > 1
+                || q.op_periods
+                    .iter()
+                    .any(|(op, p)| *op != Debt && *p != sales)
+            {
+                q.clarify = Some("Уточните единый период продаж для рейтинга.".into());
+            }
+            if q.ops.contains(&Debt) {
+                let as_of = if has(&["текущ", "сегодня", "сейчас"]) {
+                    q.today.to_string()
+                } else {
+                    q.op_periods
+                        .iter()
+                        .find(|(op, _)| *op == Debt)
+                        .and_then(|(_, p)| p.first())
+                        .map_or_else(|| q.today.to_string(), |p| p.1.clone())
+                };
+                q.op_periods = vec![(Debt, vec![("0001-01-01".into(), as_of)])];
+            }
+            q.periods = sales;
+        }
         ir.ambiguous_profit = has(&[
             "прибыльных",
             "прибыльные",
@@ -398,6 +436,28 @@ pub(crate) fn refine(q: &mut Request) {
     }
     extract_scenarios_and_ratios(q);
     let ir = &mut q.semantic;
+    let is_rate_scenario = matches!(
+        ir.scenario.as_ref().map(|x| &x.kind),
+        Some(ScenarioKind::RateScenario { .. })
+    );
+    ir.asks_divergence = !is_rate_scenario
+        && (has(&[
+            "при росте",
+            "сопровожда",
+            "несмотря на рост",
+            "хотя выруч",
+            "при падении",
+            "при снижении",
+            "взаимосвяз",
+            "корреляц",
+        ]) || ((ir.asks_efficiency || ir.asks_financial_result)
+            && ir.compare
+            && has(&["выруч", "оборот"])
+            && has(&["ухудш", "сниж", "паден", "рост", "увелич"])));
+    if ir.asks_divergence && q.ops.contains(&Profit) {
+        ir.cost = true;
+        ir.asks_cost = true;
+    }
 
     static BOUND: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
@@ -405,6 +465,13 @@ pub(crate) fn refine(q: &mut Request) {
     });
     for cap in BOUND.captures_iter(&bound_source) {
         let suffix = cap.get(3).map_or("", |v| v.as_str());
+        if matches!(
+            ir.scenario.as_ref().map(|x| &x.kind),
+            Some(ScenarioKind::RateScenario { .. })
+        ) && suffix == "%"
+        {
+            continue;
+        }
         let scale = if suffix.starts_with("тыс") {
             1000
         } else if suffix.starts_with('м') {
@@ -966,6 +1033,28 @@ fn extract_scenarios_and_ratios(q: &mut Request) {
             "допустим",
             "предполож",
         ]);
+    if !is_debt_scenario
+        && q.semantic.scenario.is_none()
+        && let Some((variants, compare_alternatives, warn)) = extract_rate_scenarios(s)
+    {
+        if let Some(msg) = warn {
+            if !q.unsupported.contains(&msg) {
+                q.unsupported.push(msg);
+            }
+        } else if !variants.is_empty() {
+            q.semantic.cost = true;
+            q.semantic.asks_cost = true;
+            q.semantic.scenario = Some(ScenarioSpec {
+                kind: ScenarioKind::RateScenario {
+                    variants,
+                    compare_alternatives,
+                },
+            });
+            if !q.ops.contains(&Profit) {
+                q.ops.push(Profit);
+            }
+        }
+    }
     if is_debt_scenario
         && q.semantic.scenario.is_none()
         && let Some((rate, label)) = parse_fraction_or_percent(s)
@@ -983,7 +1072,7 @@ fn extract_scenarios_and_ratios(q: &mut Request) {
     if (q.semantic.unit_ratio.is_some()
         || matches!(
             q.semantic.scenario.as_ref().map(|x| &x.kind),
-            Some(ScenarioKind::MarginCounterfactual { .. })
+            Some(ScenarioKind::MarginCounterfactual { .. } | ScenarioKind::RateScenario { .. })
         ))
         && q.ops.contains(&Profit)
     {
@@ -1008,4 +1097,291 @@ fn extract_scenarios_and_ratios(q: &mut Request) {
             q.ops.retain(|op| *op != Margin);
         }
     }
+}
+
+fn extract_rate_scenarios(s: &str) -> Option<(Vec<RateVariant>, bool, Option<String>)> {
+    static ALT_SPLIT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:\s+против\s+|\s+или\s+|\s+либо\s+|;\s*|\bвариант\s*[12абab]?\s*[:.-]?|\bальтернатив\w*\s*[12абab]?\s*[:.-]?|\bсценари\w*\s*[12абab]?\s*[:.-]?)").unwrap()
+    });
+    static PART_SPLIT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[?!]+|[,.]+\s+|\s+(?:а|и|при)\s+").unwrap());
+    static PCT_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(-?\d+(?:[.,]\d+)?)\s*(?:%|процент\w*)").unwrap());
+    static WORD_NUM: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(один|два|три|четыре|пять|шесть|семь|восемь|девять|десять)\s+процент\w*")
+            .unwrap()
+    });
+
+    let rev_words = ["выруч", "продаж", "оборот", "реализац"];
+    let cost_words = ["себестоим", "затрат", "расход", "закуп"];
+    let scenario_cues = [
+        "если",
+        "при неизмен",
+        "без изменен",
+        "не измен",
+        "неизменн",
+        "останутся прежн",
+        "останется прежн",
+        "что будет",
+        "каким станет",
+        "какой станет",
+        "пересчитай",
+        "прогноз",
+        "сценари",
+        "альтернатив",
+        "какой вариант",
+        "что выгоднее",
+        "какой выгоднее",
+        "вырастет",
+        "увеличится",
+        "поднимется",
+        "снизится",
+        "уменьшится",
+        "сократится",
+        "при росте",
+        "при снижен",
+        "при увеличен",
+        "при уменьшен",
+        "при сокращен",
+        "затраты неизмен",
+        "выручка неизмен",
+    ];
+    let has_rev = rev_words.iter().any(|w| s.contains(w));
+    let has_cost = cost_words.iter().any(|w| s.contains(w));
+    if (!has_rev && !has_cost) || !scenario_cues.iter().any(|c| s.contains(c)) {
+        return None;
+    }
+
+    let parse_pct = |part: &str| -> Option<Decimal> {
+        if let Some(cap) = PCT_RE.captures(part)
+            && let Ok(n) = cap[1].replace(',', ".").parse::<Decimal>()
+        {
+            return Some(n / Decimal::ONE_HUNDRED);
+        }
+        if let Some(cap) = WORD_NUM.captures(part) {
+            let n = match &cap[1] {
+                "один" => 1,
+                "два" => 2,
+                "три" => 3,
+                "четыре" => 4,
+                "пять" => 5,
+                "шесть" => 6,
+                "семь" => 7,
+                "восемь" => 8,
+                "девять" => 9,
+                "десять" => 10,
+                _ => 0,
+            };
+            if n > 0 {
+                return Some(Decimal::from(n) / Decimal::ONE_HUNDRED);
+            }
+        }
+        None
+    };
+
+    let dir_sign = |part: &str| -> i8 {
+        let down = [
+            "сниз",
+            "сниж",
+            "уменьш",
+            "сократ",
+            "сокращ",
+            "упад",
+            "паден",
+            "ниже",
+            "минус",
+            "дешев",
+        ]
+        .iter()
+        .any(|w| part.contains(w));
+        let up = [
+            "выраст",
+            "увелич",
+            "рост",
+            "подним",
+            "повыс",
+            "повыш",
+            "прирост",
+            "выше",
+            "плюс",
+            "дорож",
+        ]
+        .iter()
+        .any(|w| part.contains(w));
+        match (up, down) {
+            (false, true) => -1,
+            (true, false) => 1,
+            _ => 0,
+        }
+    };
+
+    let is_unchanged = |part: &str| -> bool {
+        [
+            "неизмен",
+            "без изменен",
+            "не измен",
+            "прежн",
+            "тем же",
+            "том же уровн",
+            "фиксир",
+        ]
+        .iter()
+        .any(|w| part.contains(w))
+    };
+
+    let parse_variant = |chunk: &str| -> Option<RateVariant> {
+        let mut sales_delta = Decimal::ZERO;
+        let mut cost_delta = Decimal::ZERO;
+        let mut sales_unchanged = false;
+        let mut cost_unchanged = false;
+        let mut any_change = false;
+        let mut raw_pieces: Vec<String> = Vec::new();
+
+        for seg in PART_SPLIT.split(chunk) {
+            let seg = seg.trim();
+            if seg.is_empty() {
+                continue;
+            }
+            let r_pos = rev_words.iter().filter_map(|w| seg.find(w)).min();
+            let c_pos = cost_words.iter().filter_map(|w| seg.find(w)).min();
+            if let (Some(rp), Some(cp)) = (r_pos, c_pos) {
+                // Split combined clauses like "при неизменных затратах выручка вырастет на 7%"
+                let split_at = rp.max(cp);
+                let mut left_end = split_at;
+                if let Some(prev_ws) = seg[..split_at].rfind(char::is_whitespace) {
+                    let prev_tok = seg[..prev_ws].trim();
+                    if let Some(w_start) = prev_tok.rfind(char::is_whitespace) {
+                        let last_w = prev_tok[w_start + 1..].trim();
+                        if ["при", "рост", "снижен", "увеличен", "уменьшен", "неизмен"]
+                            .iter()
+                            .any(|k| last_w.starts_with(k))
+                        {
+                            left_end = w_start;
+                        }
+                    } else {
+                        left_end = prev_ws;
+                    }
+                }
+                raw_pieces.push(seg[..left_end].trim().to_owned());
+                raw_pieces.push(seg[left_end..].trim().to_owned());
+            } else {
+                raw_pieces.push(seg.to_owned());
+            }
+        }
+
+        for piece in raw_pieces {
+            let is_rev = rev_words.iter().any(|w| piece.contains(w));
+            let is_cost = cost_words.iter().any(|w| piece.contains(w));
+            if is_rev == is_cost {
+                if parse_pct(&piece).is_some() {
+                    return None;
+                }
+                continue;
+            }
+            if (is_rev && (sales_unchanged || !sales_delta.is_zero()))
+                || (is_cost && (cost_unchanged || !cost_delta.is_zero()))
+                || PCT_RE.find_iter(&piece).count() + WORD_NUM.find_iter(&piece).count() > 1
+            {
+                return None;
+            }
+            if is_unchanged(&piece) && parse_pct(&piece).is_none() {
+                if is_rev {
+                    sales_unchanged = true;
+                    sales_delta = Decimal::ZERO;
+                } else {
+                    cost_unchanged = true;
+                    cost_delta = Decimal::ZERO;
+                }
+                continue;
+            }
+            if let Some(pct) = parse_pct(&piece) {
+                let sign = if pct < Decimal::ZERO {
+                    -1
+                } else {
+                    dir_sign(&piece)
+                };
+                if sign == 0
+                    || is_unchanged(&piece)
+                    || (pct.is_sign_negative() && dir_sign(&piece) > 0)
+                {
+                    return None;
+                }
+                let signed = if pct < Decimal::ZERO {
+                    pct
+                } else {
+                    pct * Decimal::from(sign)
+                };
+                if signed <= Decimal::NEGATIVE_ONE || signed > Decimal::from(10) {
+                    return None;
+                }
+                if is_rev {
+                    sales_delta = signed;
+                    sales_unchanged = false;
+                } else {
+                    cost_delta = signed;
+                    cost_unchanged = false;
+                }
+                any_change = true;
+            } else if dir_sign(&piece) != 0 {
+                return None;
+            }
+        }
+        if !any_change {
+            return None;
+        }
+        if sales_delta == Decimal::ZERO {
+            sales_unchanged = true;
+        }
+        if cost_delta == Decimal::ZERO {
+            cost_unchanged = true;
+        }
+        Some(RateVariant {
+            sales_delta,
+            cost_delta,
+            sales_unchanged,
+            cost_unchanged,
+        })
+    };
+
+    let raw_alts: Vec<&str> = ALT_SPLIT
+        .split(s)
+        .map(str::trim)
+        .filter(|c| {
+            rev_words.iter().chain(&cost_words).any(|w| c.contains(w)) || parse_pct(c).is_some()
+        })
+        .collect();
+    let compare_alternatives = raw_alts.len() > 1;
+    let variants = raw_alts
+        .iter()
+        .copied()
+        .map(parse_variant)
+        .collect::<Option<Vec<_>>>();
+    let Some(variants) = variants.filter(|v| (1..=2).contains(&v.len())) else {
+        if parse_pct(s).is_some()
+            || [
+                "если",
+                "пересчитай",
+                "прогноз",
+                "сценари",
+                "выгоднее",
+                "что будет",
+                "вырастет",
+                "снизится",
+            ]
+            .iter()
+            .any(|w| s.contains(w))
+        {
+            return Some((
+                Vec::new(),
+                false,
+                Some(
+                    "Укажите направление и процент каждого изменения выручки или себестоимости для одного или двух вариантов."
+                        .into(),
+                ),
+            ));
+        }
+        return None;
+    };
+
+    Some((variants, compare_alternatives, None))
 }

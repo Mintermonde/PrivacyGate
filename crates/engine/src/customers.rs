@@ -607,7 +607,11 @@ async fn ledger(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFact
     fact.disclosure.has_pii_scope = true;
     let mut balances = BTreeMap::<String, Balance>::new();
     for r in rows {
-        let b = balances.entry(r.try_get("Ref_Key")?).or_default();
+        let key = r.try_get("Ref_Key")?;
+        if q.semantic.revenue_cohort && !q.semantic.selected.contains(&key) {
+            continue;
+        }
+        let b = balances.entry(key).or_default();
         if b.name.is_empty() {
             b.name = r.try_get("Description")?;
             b.phone = r.try_get("phone")?;
@@ -641,6 +645,24 @@ async fn ledger(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFact
         return Ok(LocalFact::clarify(
             "Уточните организацию и контрагента заказа.",
         ));
+    }
+    if q.semantic.revenue_cohort && op == Operation::Debt {
+        let mut debt = LocalFact::table(
+            &["Контрагент", "Задолженность"],
+            &[SALES, RECEIPTS, CUSTOMERS, ORDERS],
+        );
+        debt.columns[1] = format!("Задолженность на {to}, ₽");
+        debt.metric = Some(1);
+        debt.column_units = vec![ColumnUnit::Text, ColumnUnit::Rubles];
+        debt.disclosure.has_pii_scope = true;
+        let entries = balances
+            .into_iter()
+            .map(|(key, b)| (key, b.net, vec![b.name, format!("{:.2}", b.net)]));
+        let ranked = crate::plan::rank(q, crate::plan::Unit::Rubles, entries, None)?;
+        debt.rows = ranked.values;
+        debt.matched = Some(debt.rows.len());
+        debt.selection = Some(ranked.selection);
+        return Ok(debt);
     }
     let credit = contains(q, &["переплат", "аванс"]);
     let selected = balances

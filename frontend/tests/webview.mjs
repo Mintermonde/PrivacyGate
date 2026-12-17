@@ -16,8 +16,11 @@ if (pass === "seed") {
     INSERT INTO AccumulationRegister_ТоварыНаСкладах VALUES('2026-10-01','r','Receipt','p','w',4)`)
   for(let i=1;i<=5;i++){
     db.prepare("INSERT INTO Catalog_Контрагенты(Ref_Key,Description,ТипКонтрагента,DeletionMark) VALUES(?,?,'Юридическое лицо',0)").run(`c${i}`,`Тест ${i}`)
-    db.prepare("INSERT INTO Document_РеализацияТоваровУслуг VALUES(?,?,'2026-09-10',1,0,'','org',?,?)").run(`r${i}`,`n${i}`,`c${i}`,String(i*100))
+    db.prepare("INSERT INTO Document_РеализацияТоваровУслуг VALUES(?,?,'2026-09-10',1,0,?,'org',?,?)").run(`r${i}`,`n${i}`,`o${i}`,`c${i}`,String(i*100))
+    db.prepare("INSERT INTO Document_ЗаказКлиента(Ref_Key,Date,Posted,DeletionMark,Организация_Key,Контрагент_Key) VALUES(?,'2026-09-10',1,0,'org',?)").run(`o${i}`,`c${i}`)
+    db.prepare("INSERT INTO Document_ЗаказКлиента_Товары(Ref_Key,Номенклатура_Key,Количество,Сумма) VALUES(?,'p',1,?)").run(`o${i}`,String(i*100))
   }
+  db.exec("UPDATE Catalog_Номенклатура SET ЦенаЗакупки=50")
   db.close()
   process.exit()
 }
@@ -62,7 +65,7 @@ try {
     if (page.context().pages().length !== 1) throw Error()
     if (process.argv[6] === "lab") {
       stage = "lab"
-      await button("Лаборатория RC.11").click()
+      await button("Лаборатория RC.13").click()
       const field = page.locator("#lab-question")
       const questions = await page.locator("details li").allTextContents()
       if (questions.length !== 4) throw Error()
@@ -122,6 +125,15 @@ try {
     const first=await query("Топ-5 должников")
     const next=await query("А теперь только первых трёх и посчитай их общий долг")
     if(first.structured_data.rows.length!==5||next.structured_data.rows.length!==3||!next.answer.includes("1200.00"))throw Error()
+    stage = "linked customer table"
+    await query("Покажи топ-5 клиентов по выручке за сентябрь 2026, прибыль, маржинальность, средний чек, наценку и текущую задолженность. Оцени риски и дай рекомендации.")
+    await page.getByRole("columnheader", { name: /Задолженность на/ }).last().waitFor()
+    stage = "scenario table and overflow"
+    await query("За сентябрь 2026 что выгоднее: рост выручки на 7% при неизменных затратах или снижение себестоимости на 9% при прежней выручке?")
+    await page.getByRole("table", { name: "Сценарии" }).waitFor()
+    if (!await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth &&
+        [...document.querySelectorAll(".response")].every(el => el.scrollWidth <= el.clientWidth + 1) &&
+        document.querySelectorAll(".response:last-of-type table[aria-label='Сценарии']").length === 1)) throw Error()
     stage = "providers"
     await button("Настройки").click()
     await button("LLM-провайдеры").click()

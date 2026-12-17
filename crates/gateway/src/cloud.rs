@@ -38,6 +38,7 @@ pub struct SafeSemanticRequest {
     pub has_limit: bool,
     pub has_repayment_scenario: bool,
     pub has_cost_counterfactual: bool,
+    pub has_alternative_scenarios: bool,
     pub has_unit_ratio: bool,
     pub has_cost_price_audit: bool,
     pub has_dialogue_context: bool,
@@ -139,10 +140,20 @@ pub enum EvidenceRole {
     MarginPct,
     CostPerUnit,
     CostRatioPct,
+    BaselineRevenue,
+    BaselineCost,
+    BaselineProfit,
+    BaselineMarginPct,
     ProjectedCost,
     ProjectedProfit,
     ProjectedRevenue,
+    ProjectedMarginPct,
     ProfitDelta,
+    AltProjectedRevenue,
+    AltProjectedCost,
+    AltProjectedProfit,
+    AltProjectedMarginPct,
+    AltProfitDelta,
     DebtSelected,
     DebtPopulation,
     ExpectedRepayment,
@@ -228,9 +239,24 @@ pub struct ValidatedSynthesis {
     pub referenced_tokens: Vec<String>,
 }
 
-const PLAN_SYS: &str = "You are the PrivacyGate analytical DAG planner. Build a valid JSON DAG with NO free text, SQL, dates, or numbers. Output EXACT JSON object keys: sources, steps, focus, table_preference, extra_checks. sources is non-empty array of {id,metric}; cover every requested candidate and add permitted companion metrics when eff, fin, div, or cost require profit, margin, or revenue comparisons. steps is acyclic topological array of {id,kind,inputs} where inputs reference only defined prior source or step ids. Valid kind: Select, ComparePeriods, ComputeCostBreakdown, ComputeMarginEfficiency, DetectDivergence, JoinOrdersDebt (only if Orders and Debt both in sources), AuditPurchasePrices, CounterfactualScenario, EvaluateRisks, FormulateRecommendations. Valid focus: FinancialPerformance, CreditRisk, CostStructure, InventoryRisk, ComparativeDynamics, DialogueDrilldown. Valid table_preference: Compact, Detailed, SummaryOnly, TransposedComparison. Valid extra_checks (max 4): CheckZeroCostPrices, CheckMissingCostPrices, CheckCancelledOrders, CheckPopulationDenominator, CheckPaymentAdvances, CheckStockCoverage.";
+pub const MINIMAL_VALID_DAG_EXAMPLE: &str = r#"{"sources":[{"id":"s0","metric":"Revenue"}],"steps":[{"id":"n0","kind":"Select","inputs":["s0"]}],"focus":"FinancialPerformance","table_preference":"Compact","extra_checks":[]}"#;
 
-const SYNTH_SYS: &str = "Write all JSON values in Russian (Cyrillic). Output EXACT JSON keys: headline (string), facts (array of 1 to 6 strings), analysis (string), hypotheses (array of 0 to 4 strings), recommendations (array of 0 to 4 strings), data_gaps (array of 0 to 4 strings). No extra keys. In analysis cite supplied {{F...}} tokens verbatim and explain their business implication, including efficiency, cost vs profit divergence, or period dynamics if Reference and Target tokens exist. Prefer ExpectedRepayment or ProjectedProfit if supplied. Tokens already include units: never append percent or currency signs. No digits outside tokens, formulas, dates, names or IDs. Neutral gives no direction. Do not invent comparisons, causes or gaps. Use only supplied tokens in facts.";
+const PLAN_SYS: &str = concat!(
+    "You are the PrivacyGate analytical DAG planner. Never output free text, SQL, entity names, dates, or corporate business numbers (amounts, counts, or rates). ",
+    "Output ONE valid double-quoted JSON object with EXACT typed fields: ",
+    "sources (non-empty array of objects {id:string, metric:string}), ",
+    "steps (non-empty acyclic topological array of objects {id:string, kind:string, inputs:array of strings}), ",
+    "focus (string), table_preference (string), extra_checks (array of strings, max 4). ",
+    "ID format: 1 to 16 ASCII letters, digits, or underscore (e.g. s0, s1, n0). ",
+    "Cover every candidate. Use CounterfactualScenario when cf=true. For Revenue with Debt use Select with both source IDs, never invent Orders. Use only permitted metrics. ",
+    "Valid step kind: Select, ComparePeriods, ComputeCostBreakdown, ComputeMarginEfficiency, DetectDivergence, JoinOrdersDebt (only if Orders and Debt both in sources), AuditPurchasePrices, CounterfactualScenario, EvaluateRisks, FormulateRecommendations. ",
+    "Valid focus: FinancialPerformance, CreditRisk, CostStructure, InventoryRisk, ComparativeDynamics, DialogueDrilldown. ",
+    "Valid table_preference: Compact, Detailed, SummaryOnly, TransposedComparison. ",
+    "Valid extra_checks: CheckZeroCostPrices, CheckMissingCostPrices, CheckCancelledOrders, CheckPopulationDenominator, CheckPaymentAdvances, CheckStockCoverage. ",
+    "Minimal valid structure (emit standard double quotes): {'sources':[{'id':'s0','metric':'Revenue'}],'steps':[{'id':'n0','kind':'Select','inputs':['s0']}],'focus':'FinancialPerformance','table_preference':'Compact','extra_checks':[]}"
+);
+
+const SYNTH_SYS: &str = "Write Russian (Cyrillic). Output ONE JSON object with EXACT keys: headline (string), facts (array of 1 to 6 strings), analysis (string), hypotheses (array of 0 to 4 strings), recommendations (array of 0 to 4 strings), data_gaps (array of 0 to 4 strings). No extra keys, nulls or nested objects. In analysis explain business implications using supplied tokens verbatim. Cite EACH supplied BaselineProfit, ProjectedProfit and AltProjectedProfit token. Label alternatives in words only. If div=true explain how costs can outpace revenue. If risk=true explicitly discuss risk in analysis or hypotheses. If rec=true include a concrete recommendation. Tokens already include units. No digits outside tokens, formulas, currency or percent signs, dates, names or IDs. Do not invent causes or gaps. Use only supplied tokens in facts.";
 
 pub fn op_dag_name(op: Operation) -> Option<&'static str> {
     Some(match op {
@@ -329,13 +355,14 @@ impl SafeSemanticRequest {
         let mut s = String::with_capacity(640);
         let _ = write!(
             s,
-            "period={:?};group={:?};filters={};limit={};scen={};cf={};ratio={};audit={};cost={};eff={};fin={};div={};ctx={};explain={};rec={};risk={};compact={};notable={};candidates=",
+            "period={:?};group={:?};filters={};limit={};scen={};cf={};alt={};ratio={};audit={};cost={};eff={};fin={};div={};ctx={};explain={};rec={};risk={};compact={};notable={};candidates=",
             self.period_relation,
             self.grouping,
             self.independent_filters,
             self.has_limit,
-            self.has_repayment_scenario,
+            self.has_repayment_scenario || self.has_cost_counterfactual,
             self.has_cost_counterfactual,
+            self.has_alternative_scenarios,
             self.has_unit_ratio,
             self.has_cost_price_audit,
             self.asks_cost,
@@ -379,6 +406,20 @@ impl SafeSemanticRequest {
             .into_iter()
             .filter_map(op_dag_name)
             .collect();
+        let mut kinds = vec![
+            "Select",
+            "ComparePeriods",
+            "ComputeCostBreakdown",
+            "ComputeMarginEfficiency",
+            "DetectDivergence",
+            "AuditPurchasePrices",
+            "CounterfactualScenario",
+            "EvaluateRisks",
+            "FormulateRecommendations",
+        ];
+        if permitted_names.contains(&"Orders") && permitted_names.contains(&"Debt") {
+            kinds.push("JoinOrdersDebt");
+        }
         serde_json::json!({
             "type": "object",
             "properties": {
@@ -404,18 +445,7 @@ impl SafeSemanticRequest {
                         "type": "object",
                         "properties": {
                             "id": {"type": "string"},
-                            "kind": {"type": "string", "enum": [
-                                "Select",
-                                "ComparePeriods",
-                                "ComputeCostBreakdown",
-                                "ComputeMarginEfficiency",
-                                "DetectDivergence",
-                                "JoinOrdersDebt",
-                                "AuditPurchasePrices",
-                                "CounterfactualScenario",
-                                "EvaluateRisks",
-                                "FormulateRecommendations"
-                            ]},
+                            "kind": {"type": "string", "enum": kinds},
                             "inputs": {
                                 "type": "array",
                                 "items": {"type": "string"},
@@ -574,20 +604,33 @@ pub fn validate_cloud_plan(
         extra_checks: Vec<RecommendedCheck>,
     }
     let trimmed = strip_json_fences(raw_json);
-    ensure!(trimmed.starts_with('{'), "invalid provider object");
-    let wire: WirePlan = serde_json::from_str(trimmed)
-        .map_err(|_| anyhow!("schema_mismatch: invalid cloud plan"))?;
+    if trimmed.is_empty() {
+        bail!("INVALID_JSON: empty cloud plan");
+    }
+    ensure!(
+        trimmed.starts_with('{'),
+        "INVALID_JSON: expected JSON object"
+    );
+    let wire: WirePlan = serde_json::from_str(trimmed).map_err(|e| {
+        if e.is_eof() {
+            anyhow!("TRUNCATED: incomplete JSON cloud plan")
+        } else if e.is_syntax() {
+            anyhow!("INVALID_JSON: malformed JSON cloud plan")
+        } else {
+            anyhow!("SCHEMA_MISMATCH: invalid cloud plan")
+        }
+    })?;
     ensure!(
         !wire.sources.is_empty() && wire.sources.len() <= 8,
-        "schema_mismatch: invalid DAG sources count"
+        "SCHEMA_MISMATCH: invalid DAG sources count"
     );
     ensure!(
         !wire.steps.is_empty() && wire.steps.len() <= 10,
-        "schema_mismatch: invalid DAG steps count"
+        "SCHEMA_MISMATCH: invalid DAG steps count"
     );
     ensure!(
         wire.extra_checks.len() <= 4,
-        "schema_mismatch: too many checks"
+        "SCHEMA_MISMATCH: too many checks"
     );
 
     let permitted = req.permitted_ops();
@@ -596,28 +639,28 @@ pub fn validate_cloud_plan(
     for src in &wire.sources {
         ensure!(
             valid_dag_id(&src.id),
-            "schema_mismatch: invalid DAG source id"
+            "SCHEMA_MISMATCH: invalid DAG source id"
         );
         ensure!(
             defined_ids.insert(src.id.clone()),
-            "invalid reference: duplicate DAG node id"
+            "INVALID_GRAPH: duplicate DAG node id"
         );
         let op = dag_name_to_op(&src.metric)
-            .ok_or_else(|| anyhow!("unknown_predicate: unsupported DAG metric"))?;
+            .ok_or_else(|| anyhow!("UNSUPPORTED_OPERATION: unsupported DAG metric"))?;
         ensure!(
             permitted.contains(&op),
-            "invalid scope: DAG metric outside permitted domain"
+            "UNSUPPORTED_OPERATION: DAG metric outside permitted domain"
         );
         ensure!(
             !ordered_ops.contains(&op),
-            "invalid reference: duplicate DAG metric source"
+            "INVALID_GRAPH: duplicate DAG metric source"
         );
         ordered_ops.push(op);
     }
     for cand in &req.candidates {
         ensure!(
             ordered_ops.contains(cand),
-            "schema_mismatch: DAG omitted requested metric"
+            "UNSUPPORTED_OPERATION: DAG omitted requested metric"
         );
     }
 
@@ -639,27 +682,27 @@ pub fn validate_cloud_plan(
     for step in &wire.steps {
         ensure!(
             valid_dag_id(&step.id),
-            "schema_mismatch: invalid DAG step id"
+            "SCHEMA_MISMATCH: invalid DAG step id"
         );
         ensure!(
             !defined_ids.contains(&step.id),
-            "invalid reference: duplicate or cyclic DAG node id"
+            "INVALID_GRAPH: duplicate or cyclic DAG node id"
         );
         ensure!(
             !step.inputs.is_empty() && step.inputs.len() <= 6,
-            "schema_mismatch: invalid DAG step inputs"
+            "SCHEMA_MISMATCH: invalid DAG step inputs"
         );
         for inp in &step.inputs {
             ensure!(
                 defined_ids.contains(inp),
-                "invalid reference: DAG step input not previously defined"
+                "INVALID_GRAPH: DAG step input not previously defined"
             );
         }
         match step.kind {
             DagStepKind::JoinOrdersDebt => {
                 ensure!(
                     has_orders_and_debt,
-                    "invalid scope: JoinOrdersDebt requires Orders and Debt"
+                    "UNSUPPORTED_OPERATION: JoinOrdersDebt requires Orders and Debt"
                 );
                 join_customer_orders_debt = true;
             }
@@ -669,19 +712,20 @@ pub fn validate_cloud_plan(
                         req.period_relation,
                         PeriodRelation::Unspecified | PeriodRelation::OpenBalanceAsOf
                     ),
-                    "invalid scope: ComparePeriods requires period scope"
+                    "UNSUPPORTED_OPERATION: ComparePeriods requires period scope"
                 );
             }
             DagStepKind::CounterfactualScenario => {
                 ensure!(
                     has_commercial_base
-                        && matches!(
-                            req.period_relation,
-                            PeriodRelation::TwoPeriodsCompare
-                                | PeriodRelation::CounterfactualTwoPeriod
-                                | PeriodRelation::SequentialShift
-                        ),
-                    "invalid scope: CounterfactualScenario requires comparable period base"
+                        && (req.has_cost_counterfactual
+                            || matches!(
+                                req.period_relation,
+                                PeriodRelation::TwoPeriodsCompare
+                                    | PeriodRelation::CounterfactualTwoPeriod
+                                    | PeriodRelation::SequentialShift
+                            )),
+                    "UNSUPPORTED_OPERATION: CounterfactualScenario requires comparable period base or rate scenario"
                 );
                 include_counterfactual = true;
             }
@@ -696,6 +740,10 @@ pub fn validate_cloud_plan(
         defined_ids.insert(step.id.clone());
     }
 
+    ensure!(
+        !req.has_cost_counterfactual || include_counterfactual,
+        "INVALID_GRAPH: missing counterfactual step"
+    );
     Ok(ValidatedCloudPlan {
         sources: wire.sources,
         steps: wire.steps,
@@ -706,7 +754,7 @@ pub fn validate_cloud_plan(
         join_customer_orders_debt,
         include_cost_breakdown: include_cost_breakdown || req.asks_cost || req.asks_divergence,
         include_cost_audit: include_cost_audit || req.has_cost_price_audit,
-        include_counterfactual: include_counterfactual || req.has_cost_counterfactual,
+        include_counterfactual,
         requests_efficiency_analysis: requests_efficiency_analysis || req.asks_efficiency,
         requests_divergence: requests_divergence || req.asks_divergence,
     })
@@ -728,14 +776,39 @@ pub fn validate_and_bind_synthesis(
         data_gaps: Vec<String>,
     }
     let trimmed = strip_json_fences(raw_json);
-    ensure!(trimmed.starts_with('{'), "invalid provider object");
-    let wire: WireSynth =
-        serde_json::from_str(trimmed).map_err(|_| anyhow!("schema_mismatch: invalid synthesis"))?;
+    if trimmed.is_empty() {
+        bail!("INVALID_JSON: empty synthesis");
+    }
+    if !trimmed.starts_with('{') {
+        if serde_json::from_str::<serde_json::Value>(trimmed).is_ok() {
+            bail!("SYNTH_STRUCTURE: expected JSON object");
+        }
+        bail!("INVALID_JSON: invalid synthesis");
+    }
+    let wire: WireSynth = serde_json::from_str(trimmed).map_err(|e| {
+        if e.is_eof() {
+            anyhow!("TRUNCATED: incomplete JSON synthesis")
+        } else if e.is_syntax() {
+            anyhow!("INVALID_JSON: malformed JSON synthesis")
+        } else {
+            let reason = e.to_string();
+            if reason.starts_with("invalid type") {
+                anyhow!("SYNTH_TYPE: invalid field type")
+            } else {
+                anyhow!("SYNTH_STRUCTURE: unexpected, missing or duplicate field")
+            }
+        }
+    })?;
     ensure!(
-        !wire.headline.trim().is_empty(),
-        "schema_mismatch: empty headline"
+        !wire.headline.trim().is_empty()
+            && !wire.analysis.trim().is_empty()
+            && (1..=6).contains(&wire.facts.len())
+            && wire.facts.iter().all(|f| !f.trim().is_empty())
+            && wire.hypotheses.len() <= 4
+            && wire.recommendations.len() <= 4
+            && wire.data_gaps.len() <= 4,
+        "SYNTH_SEMANTIC: empty content or list outside bounds"
     );
-    ensure!(!wire.facts.is_empty(), "schema_mismatch: empty facts");
 
     let valid_tokens: BTreeSet<&str> = bundle
         .placeholders
@@ -746,13 +819,13 @@ pub fn validate_and_bind_synthesis(
     let mut used = BTreeSet::new();
 
     let mut check_and_bind = |text: &str| -> Result<String> {
-        ensure!(text.len() <= 1600, "synthesis text exceeds bound");
+        ensure!(text.len() <= 1600, "SYNTH_SEMANTIC: text exceeds bound");
         ensure!(
             !text.contains("http://")
                 && !text.contains("https://")
                 && !text.to_ascii_uppercase().contains("SELECT ")
                 && !text.to_ascii_uppercase().contains("UNION "),
-            "unsafe content in model synthesis"
+            "SYNTH_SEMANTIC: unsafe content"
         );
         // Extract all {{...}} tokens and ensure each is authorized.
         let mut cursor = 0usize;
@@ -764,11 +837,11 @@ pub fn validate_and_bind_synthesis(
             let rest = &text[abs_open..];
             let close = rest
                 .find("}}")
-                .ok_or_else(|| anyhow!("schema_mismatch: unclosed placeholder"))?;
+                .ok_or_else(|| anyhow!("SYNTH_PLACEHOLDER: unclosed token"))?;
             let token = &rest[..close + 2];
             ensure!(
                 valid_tokens.contains(token),
-                "unknown_predicate: unauthorized placeholder"
+                "SYNTH_PLACEHOLDER: unauthorized token"
             );
             used.insert(token.to_owned());
             local_used.insert(token.to_owned());
@@ -778,16 +851,16 @@ pub fn validate_and_bind_synthesis(
         stripped.push_str(&text[cursor..]);
         ensure!(
             !stripped.contains(['{', '}']),
-            "schema_mismatch: stray placeholder"
+            "SYNTH_PLACEHOLDER: stray token"
         );
 
         // Block hallucinated numbers, currencies or percentages outside placeholders.
         if stripped.contains(['₽', '$', '€', '%']) {
-            bail!("unverified currency or percent symbol outside placeholder");
+            bail!("SYNTH_SEMANTIC: unverified currency or percent");
         }
         ensure!(
             !stripped.chars().any(|c| !c.is_ascii() && c.is_numeric()),
-            "unverified numeric symbol"
+            "SYNTH_SEMANTIC: unverified numeric symbol"
         );
         let bytes = stripped.as_bytes();
         let mut i = 0;
@@ -801,7 +874,7 @@ pub fn validate_and_bind_synthesis(
                 }
                 let num = stripped[start..i].trim_end_matches(['.', ',']);
                 if !allowed_lits.contains(num) {
-                    bail!("unverified numeric figure outside placeholder");
+                    bail!("SYNTH_SEMANTIC: unverified numeric figure");
                 }
             } else {
                 i += 1;
@@ -814,7 +887,7 @@ pub fn validate_and_bind_synthesis(
             let replacement = values
                 .0
                 .get(&tok)
-                .ok_or_else(|| anyhow!("missing local value for {tok}"))?;
+                .ok_or_else(|| anyhow!("SYNTH_PLACEHOLDER: missing local binding"))?;
             bound = bound.replace(&tok, replacement);
         }
         Ok(bound)
@@ -846,8 +919,43 @@ pub fn validate_and_bind_synthesis(
     }
     ensure!(
         !used.is_empty() || bundle.placeholders.is_empty(),
-        "schema_mismatch: synthesis referenced no verified placeholders"
+        "SYNTH_PLACEHOLDER: no verified placeholders"
     );
+    ensure!(
+        !bundle.wants_recommendation || !recommendations.is_empty(),
+        "SYNTH_SEMANTIC: recommendation omitted"
+    );
+    ensure!(
+        !bundle.wants_risks
+            || std::iter::once(&analysis)
+                .chain(&hypotheses)
+                .any(|s| s.to_lowercase().contains("риск")),
+        "SYNTH_SEMANTIC: risk omitted"
+    );
+    ensure!(
+        !bundle.wants_explanation
+            || wire.analysis.chars().filter(|c| c.is_alphabetic()).count() >= 12,
+        "SYNTH_SEMANTIC: explanation omitted"
+    );
+    if bundle
+        .placeholders
+        .iter()
+        .any(|p| p.role == EvidenceRole::BaselineProfit)
+    {
+        for p in &bundle.placeholders {
+            if matches!(
+                p.role,
+                EvidenceRole::BaselineProfit
+                    | EvidenceRole::ProjectedProfit
+                    | EvidenceRole::AltProjectedProfit
+            ) {
+                ensure!(
+                    used.contains(&p.token),
+                    "SYNTH_PLACEHOLDER: missing scenario evidence"
+                );
+            }
+        }
+    }
     Ok(ValidatedSynthesis {
         headline,
         facts,
@@ -862,7 +970,8 @@ pub fn validate_and_bind_synthesis(
 
 pub(crate) fn mock_plan_response(req: &SafeSemanticRequest) -> String {
     let mut ops = req.candidates.clone();
-    if (req.asks_efficiency || req.asks_financial_result || req.asks_divergence)
+    if !req.has_cost_counterfactual
+        && (req.asks_efficiency || req.asks_financial_result || req.asks_divergence)
         && req.permitted_ops().contains(&Operation::Profit)
     {
         for companion in [Operation::Revenue, Operation::Profit, Operation::Margin] {
@@ -1004,7 +1113,11 @@ pub(crate) fn mock_synthesis_response(bundle: &SafeEvidenceBundle) -> String {
             "Аналитический разбор опирается строго на проверенные агрегаты ({primary}); различия показателей отражают структуру операций без смешения знаменателей."
         )
     };
-    let hypotheses = vec![if only_audit_counts {
+    let hypotheses = vec![if bundle.wants_risks {
+        format!(
+            "Риск: без проверки сроков и полноты документов показатель {primary} может дать неверную оценку ситуации."
+        )
+    } else if only_audit_counts {
         format!(
             "Гипотеза для проверки: проверьте заполнение закупочных цен и связей строк заказов (счётчик проверки: {primary})."
         )
@@ -1058,6 +1171,7 @@ mod tests {
             has_limit: true,
             has_repayment_scenario: false,
             has_cost_counterfactual: false,
+            has_alternative_scenarios: false,
             has_unit_ratio: false,
             has_cost_price_audit: false,
             has_dialogue_context: false,
@@ -1122,6 +1236,72 @@ mod tests {
         .to_string();
         assert!(validate_cloud_plan(&scope_escape, &req).is_err());
 
+        // Minimal example from PLAN_SYS must pass real validator on single-metric Revenue request
+        let min_req = SafeSemanticRequest {
+            candidates: vec![Operation::Revenue],
+            period_relation: PeriodRelation::SinglePeriod,
+            grouping: SafeGrouping::Period,
+            independent_filters: 0,
+            has_limit: false,
+            has_repayment_scenario: false,
+            has_cost_counterfactual: false,
+            has_alternative_scenarios: false,
+            has_unit_ratio: false,
+            has_cost_price_audit: false,
+            has_dialogue_context: false,
+            asks_cost: false,
+            asks_efficiency: false,
+            asks_financial_result: false,
+            asks_divergence: false,
+            wants_explanation: false,
+            wants_recommendation: false,
+            wants_risks: false,
+            wants_compact: false,
+            wants_no_table: false,
+        };
+        assert!(validate_cloud_plan(MINIMAL_VALID_DAG_EXAMPLE, &min_req).is_ok());
+        let mut linked = min_req.clone();
+        linked.grouping = SafeGrouping::Customer;
+        linked.candidates.push(Operation::Debt);
+        assert_eq!(linked.permitted_ops(), linked.candidates);
+        assert!(!linked.schema_end().contains("JoinOrdersDebt"));
+        let linked_plan = mock_plan_response(&linked);
+        assert!(validate_cloud_plan(&linked_plan, &linked).is_ok());
+        assert!(
+            validate_cloud_plan(&linked_plan.replace("Select", "JoinOrdersDebt"), &linked).is_err()
+        );
+        assert!(
+            validate_cloud_plan(&linked_plan.replace("\"Debt\"", "\"Orders\""), &linked).is_err()
+        );
+        assert!(validate_cloud_plan(&linked_plan, &min_req).is_err());
+        let mut scenario = min_req.clone();
+        scenario.has_cost_counterfactual = true;
+        assert!(validate_cloud_plan(MINIMAL_VALID_DAG_EXAMPLE, &scenario).is_err());
+        assert_eq!(
+            crate::safe_rejection_code(
+                &validate_cloud_plan("{\"sources\":[{\"id\":\"s0\"", &min_req).unwrap_err()
+            ),
+            "TRUNCATED"
+        );
+        assert_eq!(
+            crate::safe_rejection_code(&validate_cloud_plan("{bad json", &min_req).unwrap_err()),
+            "INVALID_JSON"
+        );
+        assert_eq!(
+            crate::safe_rejection_code(
+                &validate_cloud_plan(r#"{"ordered_indices":[0]}"#, &min_req).unwrap_err()
+            ),
+            "SCHEMA_MISMATCH"
+        );
+        assert_eq!(
+            crate::safe_rejection_code(&validate_cloud_plan(&cyclic_dag, &req).unwrap_err()),
+            "INVALID_GRAPH"
+        );
+        assert_eq!(
+            crate::safe_rejection_code(&validate_cloud_plan(&scope_escape, &req).unwrap_err()),
+            "UNSUPPORTED_OPERATION"
+        );
+
         let bundle = SafeEvidenceBundle {
             domain: Some(Operation::Debt),
             placeholders: vec![
@@ -1160,6 +1340,25 @@ mod tests {
         values.0.insert("{{F0}}".into(), "350 000,00 ₽".into());
         values.0.insert("{{F1}}".into(), "28,40 %".into());
         let ok_json = mock_synthesis_response(&bundle);
+        for (field, value, code) in [
+            ("extra", serde_json::json!(true), "SYNTH_STRUCTURE"),
+            ("facts", serde_json::json!("text"), "SYNTH_TYPE"),
+            (
+                "headline",
+                serde_json::json!("{{F99}}"),
+                "SYNTH_PLACEHOLDER",
+            ),
+            ("analysis", serde_json::json!("Рост 70%"), "SYNTH_SEMANTIC"),
+            ("recommendations", serde_json::json!([]), "SYNTH_SEMANTIC"),
+            ("hypotheses", serde_json::json!([]), "SYNTH_SEMANTIC"),
+        ] {
+            let mut invalid: serde_json::Value = serde_json::from_str(&ok_json).unwrap();
+            invalid[field] = value;
+            let error = validate_and_bind_synthesis(&invalid.to_string(), &bundle, &values)
+                .err()
+                .unwrap();
+            assert_eq!(crate::safe_rejection_code(&error), code);
+        }
         let bound = validate_and_bind_synthesis(&ok_json, &bundle, &values).unwrap();
         assert!(bound.analysis_has_token);
         let mut qualitative: serde_json::Value = serde_json::from_str(&ok_json).unwrap();
@@ -1177,6 +1376,11 @@ mod tests {
         // Reject unknown placeholder
         let bad_tok = ok_json.replace("{{F1}}", "{{SECRET_0}}");
         assert!(validate_and_bind_synthesis(&bad_tok, &bundle, &values).is_err());
+        let mut alternatives = bundle.clone();
+        alternatives.placeholders[0].role = EvidenceRole::BaselineProfit;
+        alternatives.placeholders[1].role = EvidenceRole::AltProjectedProfit;
+        let missing = ok_json.replace("{{F1}}", "{{F0}}");
+        assert!(validate_and_bind_synthesis(&missing, &alternatives, &values).is_err());
 
         let mut bad = bundle.clone();
         bad.domain = None;

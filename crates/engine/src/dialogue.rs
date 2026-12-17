@@ -51,6 +51,7 @@ pub fn branches(root: Request) -> Vec<Request> {
     static SEP: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)(?:[.;,!?]\s+|\s+(?:и|а также|затем)\s+)").unwrap());
     if root.semantic.blocked
+        || root.semantic.revenue_cohort
         || root
             .ops
             .iter()
