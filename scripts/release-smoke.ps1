@@ -1,8 +1,8 @@
 $ErrorActionPreference = 'Stop'
 Set-Location "$PSScriptRoot/.."
-$exe = Get-Item dist/v1.0.0-rc.4/desktop/PrivacyGate.exe
+$exe = Get-Item dist/v1.0.0-rc.5/desktop/PrivacyGate.exe
 if ((Get-FileHash $exe.FullName).Hash -cne ((Get-Content "$($exe.FullName).sha256") -split ' ')[0]) { throw 'Invalid checksum' }
-$dir = New-Item -ItemType Directory -Path ".private/rc-$([guid]::NewGuid())"
+$dir = New-Item -ItemType Directory -Force -Path "$env:TEMP/opencode/.private/rc-$([guid]::NewGuid())"
 Copy-Item $exe.FullName $dir.FullName
 Copy-Item "$($exe.DirectoryName)/WebView2Loader.dll" $dir.FullName
 $profile = "$($dir.FullName)/PrivacyGate/.private"
@@ -17,6 +17,7 @@ foreach($name in @($start.EnvironmentVariables.Keys)){
     if ($name -match '^(CLOUD_|PRIVACYGATE_|POLZA_|WEBVIEW2_|REFERENCE_DATE$)') { $start.EnvironmentVariables.Remove($name) }
 }
 $start.EnvironmentVariables['LOCALAPPDATA'] = $dir.FullName
+$start.EnvironmentVariables['PATH'] = "$env:SystemRoot\System32"
 $start.EnvironmentVariables['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS'] = '--remote-debugging-port=0'
 $start.EnvironmentVariables['CLOUD_PROVIDER'] = 'mock'
 $start.EnvironmentVariables['PRIVACYGATE_TOKEN'] = [guid]::NewGuid().ToString('N')

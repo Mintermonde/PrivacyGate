@@ -125,7 +125,7 @@ async function run() {
     questions.splice(0,3,...local)
   }
   const stage=process.argv[2]
-  const paid=['--paid-smoke','--paid-suite','--paid-secondary'].includes(stage)
+  const paid=['--paid-smoke','--paid-suite','--paid-secondary','--paid-empty'].includes(stage)
   const preflight=stage==='--catalog'||paid
   const secondary=stage==='--paid-secondary'
   const native=process.argv.includes('--native')
@@ -195,7 +195,7 @@ async function run() {
     if(!paid && h.provider!=='mock') throw Error('profile')
     const cases=stage==='--variants'?variants:questions.map((q,i)=>[i+1,q])
     for(const [id,question] of cases) {
-      if(stage==='--paid-smoke' && id!==2 || secondary && id!==10) continue
+      if(stage==='--paid-smoke' && id!==2 || secondary && id!==10 || stage==='--paid-empty' && id!==9) continue
       const before=paid?slots():0
       const blocked=id===7||id===8
       if(paid && !blocked && before+2>40) throw Error('budget')
