@@ -454,11 +454,10 @@ async fn organization(
             Revenue | Profit | Average | Margin | Markup | Trend | Payroll | Sales
         )
     }) && (alias
-        || (re!(r"\b(?:организации|организацию|компании|фирмы)\s+").is_match(&q.text)
-            && !re!(
-                r"\b(?:организации|организацию|компании|фирмы)\s+(?:за|на|по|в|с|от|и|для)\b"
-            )
-            .is_match(&q.text)));
+        || re!(r#"\bкомпани(?:я|и)\s+["«]"#).is_match(&q.text)
+        || (re!(r"\b(?:организации|организацию|фирмы)\s+").is_match(&q.text)
+            && !re!(r"\b(?:организации|организацию|фирмы)\s+(?:за|на|по|в|с|от|и|для)\b")
+                .is_match(&q.text)));
     let rows = sqlx::query_as::<_, (String, String)>(
         "SELECT Ref_Key,Description FROM Catalog_Организации",
     )
@@ -478,10 +477,16 @@ async fn organization(
             }
             _ => false,
         };
+        if name.len() == 1 && matches!(kind.as_str(), "компания" | "компании") {
+            continue;
+        }
         if abbreviation
             || phrase(tokens, &name)
             || (matches!(kind.as_str(), "ип" | "ооо" | "ао" | "пао")
-                && core.iter().any(|w| w.chars().any(char::is_alphabetic))
+                && core.iter().any(|w| {
+                    !matches!(w.as_str(), "компания" | "компании")
+                        && w.chars().any(char::is_alphabetic)
+                })
                 && phrase(tokens, core))
             || (kind == "ип"
                 && explicit

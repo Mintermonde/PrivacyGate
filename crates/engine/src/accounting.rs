@@ -347,6 +347,13 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFac
     let mut null_cost_lines: usize = 0;
     let mut zero_cost_lines: usize = 0;
     let mut total_cost_lines: usize = 0;
+    let cohort = (q.semantic.revenue_cohort && orig_op != Revenue).then(|| {
+        q.semantic
+            .selected
+            .iter()
+            .map(String::as_str)
+            .collect::<std::collections::BTreeSet<_>>()
+    });
     for (from, to) in periods(q, orig_op) {
         let mut query = sqlx::query(&sql)
             .bind(from)
@@ -369,6 +376,13 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFac
             && q.order.is_none()
             && q.employee.is_none();
         for row in query.fetch_all(db).await? {
+            let party: String = row.try_get("party")?;
+            if cohort
+                .as_ref()
+                .is_some_and(|ids| !ids.contains(party.as_str()))
+            {
+                continue;
+            }
             let key = (
                 row.try_get("period")?,
                 row.try_get("label")?,
@@ -380,7 +394,6 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFac
                 *linked.entry(row.try_get("doc")?).or_default() += row_amount;
             }
             total.amount += row_amount;
-            let party: String = row.try_get("party")?;
             *total.parties.entry(party).or_default() += row_amount.abs();
             if op == Average || show_doc_count {
                 total.documents.insert(row.try_get("doc")?);
@@ -420,12 +433,15 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFac
             }
         }
         if reconcile {
-            let headers=sqlx::query_as::<_,(String,String)>(&format!("SELECT CAST(r.Ref_Key AS TEXT), CAST(r.СуммаДокумента AS TEXT)
+            let mut headers=sqlx::query_as::<_,(String,String,String)>(&format!("SELECT CAST(r.Ref_Key AS TEXT), CAST(r.СуммаДокумента AS TEXT), CAST(r.Контрагент_Key AS TEXT)
                 FROM {REALIZATIONS} r WHERE substr(r.Date,1,10) BETWEEN ?1 AND ?2
                 AND (?3 IS NULL OR r.Организация_Key=?3) AND (?4 IS NULL OR r.Контрагент_Key=?4) {}",active(db,REALIZATIONS,"r").await?))
                 .bind(from).bind(to).bind(&q.org).bind(&q.customer).fetch_all(db).await?;
+            if let Some(ids) = &cohort {
+                headers.retain(|(_, _, key)| ids.contains(key.as_str()));
+            }
             if headers.len() != linked.len()
-                || headers.iter().any(|(id, amount)| {
+                || headers.iter().any(|(id, amount, _)| {
                     !linked.contains_key(id)
                         || linked.get(id) != amount.parse::<Decimal>().ok().as_ref()
                 })
@@ -523,7 +539,9 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFac
             } else {
                 crate::plan::Unit::Rubles
             };
-            let result = crate::plan::rank(q, unit, customers, Some(crate::Sort::Desc))?;
+            let default =
+                (!q.semantic.revenue_cohort || op == Revenue).then_some(crate::Sort::Desc);
+            let result = crate::plan::rank(q, unit, customers, default)?;
             matched += result.selection.matched;
             fact.selection = Some(result.selection);
             fact.rows.extend(result.values);
@@ -860,6 +878,7 @@ fn apply_accounting_expressions(
                 }
             };
             let mut computed = 0usize;
+            let mut first_profit = None;
             let mut best: Option<(usize, Decimal, Option<Decimal>)> = None;
             let mut tied = false;
             for (idx, v) in variants.iter().enumerate() {
@@ -871,6 +890,13 @@ fn apply_accounting_expressions(
                     continue;
                 }
                 let proj_profit = proj_rev - proj_cost;
+                let first = *first_profit.get_or_insert(proj_profit);
+                if idx == 1 {
+                    fact.derived_values.insert(
+                        "rate_scenario_gap".into(),
+                        money((proj_profit - first).abs()),
+                    );
+                }
                 let profit_delta = proj_profit - base_profit;
                 let proj_margin_pct = (proj_profit / proj_rev) * Decimal::ONE_HUNDRED;
                 let prefix = format!("scenario_{idx}");
@@ -933,16 +959,17 @@ fn apply_accounting_expressions(
                     fact.derived_values
                         .insert("rate_scenario_winner".into(), "tie".into());
                     notes.push(
-                        "Сравнение альтернатив: оба сценария дают одинаковую валовую прибыль."
+                        "Сравнение альтернатив: оба сценария дают одинаковую валовую прибыль. Разница: 0.00 ₽."
                             .into(),
                     );
                 } else if let Some((win_idx, win_p, _)) = best {
                     fact.derived_values
                         .insert("rate_scenario_winner".into(), win_idx.to_string());
                     notes.push(format!(
-                        "Сравнение альтернатив: выгоднее сценарий {} с прогнозной прибылью {} ₽.",
+                        "Сравнение альтернатив: выгоднее сценарий {} с прогнозной прибылью {} ₽. Разница: {} ₽.",
                         win_idx + 1,
-                        money(win_p)
+                        money(win_p),
+                        fact.derived_values["rate_scenario_gap"]
                     ));
                 }
             }

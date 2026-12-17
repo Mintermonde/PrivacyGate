@@ -143,7 +143,9 @@ fn apply_cloud_plan(
     if requests.len() == 1 {
         let q = &mut requests[0];
         let permitted = safe_req.permitted_ops();
-        if !plan.ordered_ops.is_empty()
+        if q.semantic.group == Group::Period
+            && q.op_periods.is_empty()
+            && !plan.ordered_ops.is_empty()
             && plan.ordered_ops.iter().all(|op| permitted.contains(op))
             && q.ops.iter().all(|op| plan.ordered_ops.contains(op))
         {
@@ -152,7 +154,10 @@ fn apply_cloud_plan(
         if plan.join_customer_orders_debt && q.ops.contains(&Orders) && q.ops.contains(&Debt) {
             q.semantic.customer_orders_debt_join = true;
         }
-        if plan.include_cost_breakdown && q.ops.iter().any(|op| matches!(op, Revenue | Profit)) {
+        if !q.semantic.revenue_cohort
+            && plan.include_cost_breakdown
+            && q.ops.iter().any(|op| matches!(op, Revenue | Profit))
+        {
             q.semantic.cost = true;
         }
         if plan.include_cost_audit && q.ops.contains(&Profit) && q.semantic.explain {
@@ -377,9 +382,33 @@ async fn execute(
             .into(),
             ..Default::default()
         };
-        let mut facts = vec![];
+        let mut facts: Vec<LocalFact> = vec![];
         for step in &branch.steps {
-            let mut fact = branch.run(db, step.op).await?;
+            let mut fact = if q.semantic.revenue_cohort && step.op != Revenue {
+                let mut scoped = q.clone();
+                scoped.semantic.selected = facts
+                    .first()
+                    .and_then(|f| f.selection.as_ref())
+                    .map(|s| s.keys.clone())
+                    .unwrap_or_default();
+                if scoped.semantic.selected.is_empty() {
+                    LocalFact {
+                        matched: Some(0),
+                        ..Default::default()
+                    }
+                } else {
+                    scoped.limit = None;
+                    scoped.semantic.sort = None;
+                    let mut companion =
+                        engine::execute(db, &scoped, &branch.permit, step.op).await?;
+                    if !join_customers(&mut facts[0], &companion, step.op == Debt) {
+                        companion.incomplete = true;
+                    }
+                    companion
+                }
+            } else {
+                branch.run(db, step.op).await?
+            };
             out.trace.operations.push(format!("{:?}", step.op));
             if fact.clarify {
                 out.status = Status::Clarify;
@@ -394,7 +423,7 @@ async fn execute(
             }
             if let Some(s) = &fact.selection
                 && branches.len() == 1
-                && branch.steps.len() == 1
+                && (branch.steps.len() == 1 || q.semantic.revenue_cohort && step.op == Revenue)
                 && s.keys.len() <= 1000
             {
                 context.keys = s.keys.clone();
@@ -413,6 +442,17 @@ async fn execute(
                 }
                 context.current = Some(snap);
             }
+            if q.semantic.revenue_cohort && !fact.incomplete && !fact.rows.is_empty() {
+                fact.answer = if step.op == Revenue {
+                    format!(
+                        "Клиенты по выручке за {}: {}.",
+                        fact.rows[0][0],
+                        fact.rows.len()
+                    )
+                } else {
+                    String::new()
+                };
+            }
             verify(
                 index,
                 q,
@@ -422,8 +462,49 @@ async fn execute(
                 &mut out.trace,
                 prior.and_then(|p| p.baseline.as_ref()),
             );
+            if fact.derived_values.contains_key("rate_scenario_count") && !fact.incomplete {
+                if section.scenarios.is_some() {
+                    fact.answer = fact
+                        .answer
+                        .lines()
+                        .filter(|s| {
+                            !s.starts_with("Сценарий ") && !s.starts_with("Сравнение альтернатив:")
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                } else {
+                    section.scenarios = scenario_grid(q, &fact);
+                }
+            }
             all_facts.push((q.clone(), fact.clone()));
             facts.push(fact);
+        }
+        if q.semantic.asks_divergence
+            && q.semantic.group == Group::Period
+            && q.periods.len() == 2
+            && let Some(profit) = facts
+                .iter()
+                .find(|f| f.columns.iter().any(|c| c.starts_with("Валовая прибыль")))
+            && !profit.incomplete
+            && profit.rows.len() == 2
+            && let Some(j) = profit.metric
+            && let Some(k) = profit
+                .columns
+                .iter()
+                .position(|c| c.starts_with("Себестоимость"))
+            && let (Ok(p0), Ok(p1), Ok(c0), Ok(c1)) = (
+                profit.rows[0][j].parse::<Decimal>(),
+                profit.rows[1][j].parse::<Decimal>(),
+                profit.rows[0][k].parse::<Decimal>(),
+                profit.rows[1][k].parse::<Decimal>(),
+            )
+        {
+            let observed = if p1 + c1 > p0 + c0 && p1 < p0 {
+                "В выбранных периодах это произошло."
+            } else {
+                "В выбранных периодах такого расхождения нет."
+            };
+            section.summary.push_str(&format!("\nРост выручки может сопровождаться снижением валовой прибыли, если себестоимость в рублях выросла сильнее выручки. {observed}"));
         }
         let mut scopes = app.scopes.lock().await;
         if let Err(risk) =
@@ -436,6 +517,32 @@ async fn execute(
         let excess = scopes.len().saturating_sub(25);
         scopes.drain(..excess);
         drop(scopes);
+        if q.semantic.revenue_cohort {
+            let complete = facts.iter().all(|f| !f.incomplete && !f.rows.is_empty());
+            if complete && q.ops.contains(&Debt) && (q.semantic.wants_risks || q.semantic.recommend)
+            {
+                let debt = &facts[q.ops.iter().position(|op| *op == Debt).unwrap()];
+                let unpaid = debt
+                    .rows
+                    .iter()
+                    .filter(|row| row[1].parse::<Decimal>().is_ok_and(|v| v > Decimal::ZERO))
+                    .count();
+                section.summary.push_str(&format!("\nРиск неплатежа: положительное сальдо у {unpaid} из {} клиентов. Без сроков оплаты нельзя установить просрочку. Отрицательное сальдо означает переплату.",debt.rows.len()));
+                if q.semantic.recommend {
+                    section.summary.push_str(if unpaid > 0 { "\nРекомендации: сверьте сроки оплаты по открытым остаткам и согласуйте график погашения до новых отгрузок." } else { "\nРекомендации: проверьте зачёт авансов перед следующими отгрузками." });
+                }
+                for o in &mut out.trace.obligations {
+                    if o.branch == index
+                        && matches!(o.requirement.as_str(), "Risk" | "Recommendation")
+                    {
+                        o.satisfied = true;
+                    }
+                }
+            }
+            for f in facts.iter_mut().skip(1) {
+                f.rows.clear();
+            }
+        }
         let response = ValidatedResponse::local_default(facts.len());
         let required: Vec<_> = facts
             .iter()
@@ -474,7 +581,7 @@ async fn execute(
         .trace
         .obligations
         .iter()
-        .any(|o| !o.satisfied && o.requirement != "Recommendation");
+        .any(|o| !o.satisfied && !matches!(o.requirement.as_str(), "Recommendation" | "Risk"));
     out.trace.coverage = if empty == out.trace.plan.len() && out.trace.unsupported.is_empty() {
         out.answer =
             "По указанным условиям записей не найдено. Рассчитать показатели невозможно.".into();
@@ -503,12 +610,7 @@ async fn execute(
     }
 
     if (pii_blocked || !disclosure_ok) && plan_err.is_none() {
-        if out
-            .trace
-            .obligations
-            .iter()
-            .any(|o| !o.satisfied && o.requirement == "Recommendation")
-        {
+        if out.trace.obligations.iter().any(|o| !o.satisfied) {
             out.status = Status::Partial;
             out.trace.coverage = "PARTIAL".into();
             push_unique(
@@ -572,9 +674,16 @@ async fn execute(
     }
     .into();
     out.trace.fallback_used = !overall_ok;
-    out.trace.decision =
-        "Cloud-first семантическое планирование и синтез по одноразовым плейсхолдерам без передачи сумм, дат и ПДн."
-            .into();
+    out.trace.decision = if !overall_ok {
+        "Ответ модели отклонён или недоступен. Сохранён локальный расчёт."
+    } else if !synth_ok {
+        "Только план операций. Аналитический синтез не выполнялся."
+    } else if is_mock {
+        "Симуляция планирования и синтеза без сетевых вызовов."
+    } else {
+        "План и синтез проверены. Значения подставлены на устройстве."
+    }
+    .into();
 
     out.llm = LlmMetrics {
         provider: gw.provider().to_owned(),
@@ -611,8 +720,8 @@ async fn execute(
             } else {
                 "Validation rejected"
             }
-        } else if out.trace.coverage == "PARTIAL" && !synth_ok {
-            "Partial result"
+        } else if !synth_ok {
+            "Plan only"
         } else if is_mock {
             "Cloud-first typed synthesis (mock)"
         } else if gw.is_local_loopback() {
@@ -634,6 +743,11 @@ async fn execute(
     };
 
     if let Some(Ok(synth)) = synth_res {
+        for o in &mut out.trace.obligations {
+            if o.requirement == "Risk" {
+                o.satisfied = true;
+            }
+        }
         if !synth.recommendations.is_empty() {
             for o in &mut out.trace.obligations {
                 if o.requirement == "Recommendation" {
@@ -682,6 +796,101 @@ async fn execute(
     }
 
     Ok(Some(context))
+}
+
+fn scenario_grid(q: &Request, fact: &LocalFact) -> Option<Grid> {
+    let engine::ScenarioKind::RateScenario { variants, .. } = &q.semantic.scenario.as_ref()?.kind
+    else {
+        return None;
+    };
+    let values = &fact.derived_values;
+    let mut grid = Grid {
+        columns: [
+            "Вариант",
+            "Валовая прибыль",
+            "Изменение прибыли",
+            "Маржинальность",
+            "Выручка",
+            "Себестоимость",
+        ]
+        .map(String::from)
+        .into(),
+        column_units: ["text", "rubles", "rubles", "percent", "rubles", "rubles"]
+            .map(String::from)
+            .into(),
+        detail_columns: vec![4, 5],
+        ..Default::default()
+    };
+    for i in 0..=variants.len() {
+        let (prefix, label, delta) = if i == 0 {
+            (
+                "baseline".to_owned(),
+                format!("База · {}", fact.rows.first()?.first()?),
+                "—".into(),
+            )
+        } else {
+            let v = &variants[i - 1];
+            let prefix = format!("scenario_{}", i - 1);
+            let delta = values.get(&format!("{prefix}_delta"))?.clone();
+            let rates = [("выручка", v.sales_delta), ("затраты", v.cost_delta)]
+                .into_iter()
+                .filter(|(_, r)| !r.is_zero())
+                .map(|(name, r)| format!("{name} {:+}%", (r * Decimal::ONE_HUNDRED).normalize()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            (prefix, format!("Сценарий {i} · {rates}"), delta)
+        };
+        let get = |key: &str| values.get(&format!("{prefix}_{key}")).cloned();
+        grid.rows.push(vec![
+            label,
+            get("profit")?,
+            delta,
+            get("margin_pct")?,
+            get("revenue")?,
+            get("cost")?,
+        ]);
+    }
+    Some(grid)
+}
+
+fn join_customers(base: &mut LocalFact, other: &LocalFact, balance: bool) -> bool {
+    let (Some(anchor), Some(selection)) = (&base.selection, &other.selection) else {
+        return false;
+    };
+    let metric = if balance { 1 } else { 2 };
+    if anchor.keys.len() != base.rows.len()
+        || selection.keys.len() != other.rows.len()
+        || other.metric != Some(metric)
+        || base.metric != Some(2)
+        || other.columns.len() <= metric
+        || other.column_units.len() != other.columns.len()
+        || other.rows.iter().any(|r| r.len() != other.columns.len())
+        || other.incomplete
+        || base.incomplete
+    {
+        return false;
+    }
+    let mut by_key: std::collections::BTreeMap<_, _> =
+        selection.keys.iter().zip(&other.rows).collect();
+    if by_key.len() != selection.keys.len() {
+        return false;
+    }
+    base.columns.extend_from_slice(&other.columns[metric..]);
+    base.column_units
+        .extend_from_slice(&other.column_units[metric..]);
+    let mut complete = true;
+    for (id, sale) in anchor.keys.iter().zip(&mut base.rows) {
+        if let Some(row) = by_key
+            .remove(id)
+            .filter(|row| !id.is_empty() && (balance || row[0] == sale[0]))
+        {
+            sale.extend_from_slice(&row[metric..]);
+        } else {
+            complete = false;
+            sale.resize(base.columns.len(), "—".into());
+        }
+    }
+    complete && by_key.is_empty()
 }
 
 fn format_rub_or_pct(raw: &str, is_pct: bool) -> String {
@@ -1267,8 +1476,9 @@ fn apply_synthesis(out: &mut LocalAnswer, synth: ValidatedSynthesis, branches: &
     });
 
     // Keep the model's evidence visible if its analysis only gives qualitative conclusions.
-    let show_evidence =
-        out.answer.trim().is_empty() || wants_narrative || !synth.analysis_has_token;
+    let simulated = out.llm.source == "mock";
+    let show_evidence = !simulated
+        && (out.answer.trim().is_empty() || wants_narrative || !synth.analysis_has_token);
     if !synth.headline.trim().is_empty() && show_evidence {
         additions.push(synth.headline.clone());
         out.trace.claims.push(BoundClaim {
@@ -1297,7 +1507,7 @@ fn apply_synthesis(out: &mut LocalAnswer, synth: ValidatedSynthesis, branches: &
             additions.push(format!("Ключевые факты:\n- {}", fact_lines.join("\n- ")));
         }
     }
-    if !synth.analysis.trim().is_empty() && !out.answer.contains(&synth.analysis) {
+    if !simulated && !synth.analysis.trim().is_empty() && !out.answer.contains(&synth.analysis) {
         out.trace.claims.push(BoundClaim {
             fact: 0,
             predicate: "Analysis".into(),
@@ -1306,7 +1516,9 @@ fn apply_synthesis(out: &mut LocalAnswer, synth: ValidatedSynthesis, branches: &
         });
         additions.push(format!("Анализ: {}", synth.analysis));
     }
-    if !synth.hypotheses.is_empty() {
+    if !synth.hypotheses.is_empty()
+        && (!simulated || branches.iter().any(|b| b.request.semantic.wants_risks))
+    {
         for h in &synth.hypotheses {
             out.trace.claims.push(BoundClaim {
                 fact: 0,
@@ -1572,6 +1784,7 @@ fn verify(
                     explained || q.semantic.group == Dimension::Reason && has("Проблема")
                 }
                 Recommendation => has("Рекомендация"),
+                Risk => false,
                 Reference => selection.is_some_and(|s| {
                     s.keys.iter().all(|k| q.semantic.selected.contains(k))
                         && if q.semantic.post_filter.is_some() {
@@ -1593,7 +1806,8 @@ fn verify(
                         !f.incomplete
                             && variants.len() == if *compare_alternatives { 2 } else { 1 }
                             && (!*compare_alternatives
-                                || values.contains_key("rate_scenario_winner"))
+                                || values.contains_key("rate_scenario_winner")
+                                    && values.contains_key("rate_scenario_gap"))
                             && values
                                 .get("rate_scenario_count")
                                 .and_then(|v| v.parse::<usize>().ok())
@@ -1626,7 +1840,8 @@ fn verify(
             requirement: format!("{need:?}"),
             satisfied: ok,
         });
-        if !ok && issue.is_none() && f.matched != Some(0) && need != Recommendation {
+        if !ok && issue.is_none() && f.matched != Some(0) && !matches!(need, Recommendation | Risk)
+        {
             f.warnings.push(
                 match need {
                     Share => {
@@ -1653,6 +1868,142 @@ mod rc7_tests {
     use super::*;
     use gateway::{Gateway, GatewayConfig};
     use sqlx::SqlitePool;
+
+    #[test]
+    fn rc13_shuffled_customer_keys_same_name_and_missing_period() {
+        use engine::ColumnUnit::{Rubles, Text};
+        let make = |keys: [&str; 2], values: [&str; 2]| {
+            let mut f = LocalFact::table(&["Период", "Контрагент", "Сумма"], &[]);
+            f.metric = Some(2);
+            f.column_units = vec![Text, Text, Rubles];
+            f.selection = Some(plan::Selection {
+                unit: Unit::Rubles,
+                population: 2,
+                total: Decimal::ZERO,
+                matched: 2,
+                matched_sum: Decimal::ZERO,
+                shown_sum: Decimal::ZERO,
+                keys: keys.map(String::from).into(),
+            });
+            f.rows = values
+                .map(|v| vec!["2026-11".into(), "Тёзка".into(), v.into()])
+                .into();
+            f
+        };
+        let mut sales = make(["a", "b"], ["20", "10"]);
+        let mut profits = make(["b", "a"], ["8", "3"]);
+        assert!(join_customers(&mut sales, &profits, false));
+        assert_eq!(sales.rows[0][3], "3");
+        assert_eq!(sales.rows[1][3], "8");
+        profits.rows[0][0] = "2026-09".into();
+        assert!(!join_customers(&mut sales, &profits, false));
+        assert_eq!(sales.rows[1][4], "—");
+        assert!(!join_customers(
+            &mut sales,
+            &make(["a", "a"], ["1", "2"]),
+            false
+        ));
+    }
+
+    #[tokio::test]
+    async fn rc13_company_is_not_a_filter_and_unknown_cost_stays_missing() -> Result<()> {
+        let (app, pool) = setup_test_app().await?;
+        let gw = app.gateway.read().await;
+        sqlx::query("INSERT INTO Catalog_Организации VALUES ('o2','ООО Компания','7702')")
+            .execute(&pool)
+            .await?;
+        for text in [
+            "Какую выручку компания получила за август 2026?",
+            "Выручка компании выросла за август 2026?",
+        ] {
+            let mut q = engine::parse(text.to_owned(), app.today);
+            engine::resolve(&pool, &mut q).await?;
+            assert!(q.org.is_none() && !q.missing_entity);
+        }
+        sqlx::query("UPDATE Catalog_Номенклатура SET ЦенаЗакупки=NULL WHERE Ref_Key='i1'")
+            .execute(&pool)
+            .await?;
+        let (out, _) = answer(
+            &app,
+            &pool,
+            &gw,
+            "Топ-5 клиентов по выручке за август 2026, прибыль и маржинальность.",
+            None,
+        )
+        .await;
+        assert_eq!(out.trace.coverage, "PARTIAL");
+        assert!(
+            out.trace
+                .obligations
+                .iter()
+                .any(|o| !o.satisfied && o.operation == "Profit")
+        );
+        assert_eq!(out.structured_data.rows.len(), 5);
+        assert_eq!(
+            out.structured_data.columns,
+            ["Период", "Контрагент", "Выручка, ₽"]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rc13_rejected_plan_keeps_sales_scope_and_signed_balances() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (app, pool) = setup_test_app().await?;
+        sqlx::query(
+            "INSERT INTO Document_ПоступлениеДенежныхСредств VALUES
+            ('settled','1','2026-10-10',1,'o1','c6','ord6','6000000',''),
+            ('advance','2','2026-10-10',1,'o1','c5','ord5','5000001',''),
+            ('future','3','2026-12-02',1,'o1','c4','ord4','4000000','')",
+        )
+        .execute(&pool)
+        .await?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/api/v1/chat/completions", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 32768];
+            let n = socket.read(&mut buf).await.unwrap();
+            let payload = String::from_utf8_lossy(&buf[..n]);
+            assert!(payload.contains("permitted=Revenue,Debt;"));
+            for raw in ["Клиент", "2026", "август", "6000000", "ord6"] {
+                assert!(!payload.contains(raw));
+            }
+            let body = r#"{"choices":[{"message":{"role":"assistant","content":"{}"},"finish_reason":"stop"}]}"#;
+            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+        });
+        let dir = std::path::Path::new(".private").join(format!("rc13_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+        let gw =
+            Gateway::for_test_loopback("polza", "deepseek/deepseek-v4.1-flash-1214", url, &dir)?;
+        let (out, _) = answer(
+            &app,
+            &pool,
+            &gw,
+            "Топ-3 клиентов по выручке за август 2026 и их текущая задолженность.",
+            None,
+        )
+        .await;
+        assert_eq!(out.trace.failure_stage.as_deref(), Some("Plan"));
+        assert!(out.llm.fallback && !out.llm.answer_valid && !out.llm.plan_valid);
+        assert_eq!(out.trace.coverage, "PARTIAL");
+        assert_eq!(out.llm.network_calls, 1);
+        server.await?;
+        let grid = out.structured_data;
+        assert_eq!(grid.rows.len(), 3);
+        assert_eq!(grid.columns.len(), 4);
+        for (row, (name, net)) in grid.rows.iter().zip([
+            ("Клиент 6", "0.00"),
+            ("Клиент 5", "-1.00"),
+            ("Клиент 4", "4000000.00"),
+        ]) {
+            assert_eq!(row[0], "2026-08");
+            assert_eq!(row[1], name);
+            assert_eq!(row[3], net);
+        }
+        assert!(!out.answer.contains("Всё время"));
+        Ok(())
+    }
 
     async fn setup_test_app() -> anyhow::Result<(App, SqlitePool)> {
         let pool = SqlitePool::connect("sqlite::memory:").await?;
@@ -2421,6 +2772,12 @@ mod rc7_tests {
         assert_eq!(rej.trace.coverage, "PARTIAL");
         assert_eq!(rej.trace.validation, "REJECTED");
         assert!(rej.llm.fallback);
+        assert!(!rej.llm.answer_valid);
+        assert_eq!(rej.trace.failure_stage.as_deref(), Some("Analyze"));
+        assert_eq!(
+            rej.trace.rejection_reason.as_deref(),
+            Some("SYNTH_STRUCTURE")
+        );
 
         let reqs = captured.lock().await;
         assert_eq!(reqs.len(), 4);

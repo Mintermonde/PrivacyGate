@@ -1,7 +1,7 @@
 param([switch]$Lab)
 $ErrorActionPreference = 'Stop'
 Set-Location "$PSScriptRoot/.."
-$release = (Resolve-Path dist/v1.0.0-rc.12).Path
+$release = (Resolve-Path dist/v1.0.0-rc.13).Path
 $exe = Get-Item "$release/desktop/PrivacyGate.exe"
 if ((Get-FileHash $exe.FullName).Hash -cne ((Get-Content "$($exe.FullName).sha256") -split ' ')[0]) { throw 'Invalid checksum' }
 $checks = Get-Content "$release/SHA256SUMS.txt"
@@ -11,7 +11,7 @@ foreach ($line in $checks) {
     if ((Get-FileHash "$release/$name").Hash -cne $hash) { throw 'Checksum mismatch' }
 }
 $dir = New-Item -ItemType Directory -Force -Path "$env:TEMP/opencode/.private/rc-$([guid]::NewGuid())"
-Expand-Archive "$release/PrivacyGate-1.0.0-rc.12-x64.zip" -DestinationPath $dir.FullName
+Expand-Archive "$release/PrivacyGate-1.0.0-rc.13-x64.zip" -DestinationPath $dir.FullName
 if (@(Get-ChildItem $dir.FullName -Force -Recurse).Count -ne 2) { throw 'Unexpected ZIP contents' }
 foreach ($name in 'PrivacyGate.exe','WebView2Loader.dll') {
     if ((Get-FileHash "$release/desktop/$name").Hash -cne (Get-FileHash "$($dir.FullName)/$name").Hash) { throw 'Invalid ZIP member' }

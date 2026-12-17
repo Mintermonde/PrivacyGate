@@ -122,6 +122,7 @@ pub struct Semantics {
     pub cost_price_audit: bool,
     pub counterfactual_cost_structure: bool,
     pub customer_orders_debt_join: bool,
+    pub revenue_cohort: bool,
     pub compare: bool,
     pub blocked: bool,
     pub scenario: Option<ScenarioSpec>,
@@ -303,6 +304,46 @@ pub(crate) fn refine(q: &mut Request) {
     {
         ir.group = Group::Customer;
         ir.sort.get_or_insert(Sort::Desc);
+        ir.revenue_cohort = q.ops.contains(&Revenue)
+            && q.ops.len() > 1
+            && q.ops
+                .iter()
+                .all(|op| matches!(op, Revenue | Profit | Margin | Average | Markup | Debt))
+            && (has(&[
+                "по выруч",
+                "по оборот",
+                "наибольшей выруч",
+                "максимальной выруч",
+            ]) || q.limit.is_none());
+        if ir.revenue_cohort {
+            q.ops.sort_by_key(|op| *op != Revenue);
+            let sales = q
+                .op_periods
+                .iter()
+                .find(|(op, _)| *op == Revenue)
+                .map_or_else(|| q.periods.clone(), |(_, p)| p.clone());
+            if sales.is_empty() && !has(&["за все время", "за весь период"])
+                || sales.len() > 1
+                || q.op_periods
+                    .iter()
+                    .any(|(op, p)| *op != Debt && *p != sales)
+            {
+                q.clarify = Some("Уточните единый период продаж для рейтинга.".into());
+            }
+            if q.ops.contains(&Debt) {
+                let as_of = if has(&["текущ", "сегодня", "сейчас"]) {
+                    q.today.to_string()
+                } else {
+                    q.op_periods
+                        .iter()
+                        .find(|(op, _)| *op == Debt)
+                        .and_then(|(_, p)| p.first())
+                        .map_or_else(|| q.today.to_string(), |p| p.1.clone())
+                };
+                q.op_periods = vec![(Debt, vec![("0001-01-01".into(), as_of)])];
+            }
+            q.periods = sales;
+        }
         ir.ambiguous_profit = has(&[
             "прибыльных",
             "прибыльные",

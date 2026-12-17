@@ -158,7 +158,7 @@ export type Result = {
   status: "ok" | "clarify" | "unsupported" | "blocked" | "partial"
   answer: string
   structured_data: Grid
-  sections?: { title: string; summary: string; grid: Grid; metrics: {kind:string;value:string;unit:string}[] }[]
+  sections?: { title: string; summary: string; grid: Grid; scenarios?: Grid; metrics: {kind:string;value:string;unit:string}[] }[]
   local_sources: string[]
   warnings: string[]
   clarification_required: boolean

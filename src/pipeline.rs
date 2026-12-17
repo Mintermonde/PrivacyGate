@@ -201,6 +201,14 @@ fn merge_grid(
         grid.rows.extend(fact_rows);
         return;
     }
+    if grid.columns.iter().chain(&fact_cols).any(|c| {
+        matches!(
+            c.as_str(),
+            "Контрагент" | "Менеджер" | "Склад" | "Товар" | "Группа" | "Организация"
+        )
+    }) {
+        return;
+    }
     // Keep independently scoped measures on their own dates, even for one-row facts.
     let dated = grid.columns[0] == "Период" && fact_cols[0] == "Период";
     if dated && grid.rows.len() == 1 && fact_rows.len() == 1 && grid.rows[0][0] != fact_rows[0][0] {
@@ -238,15 +246,20 @@ fn merge_grid(
         }
         return;
     }
-    // Merge multi-row series that share the exact same key column ("Период") and row keys.
-    if dated
-        && grid.rows.len() == fact_rows.len()
-        && grid
-            .rows
-            .iter()
-            .zip(&fact_rows)
-            .all(|(a, b)| a.first() == b.first())
-    {
+    // A period alone cannot identify rows of a grouped series.
+    if dated && grid.rows.len() == fact_rows.len() {
+        let by_period: std::collections::BTreeMap<_, _> =
+            fact_rows.iter().map(|r| (&r[0], r)).collect();
+        if by_period.len() != grid.rows.len()
+            || grid
+                .rows
+                .iter()
+                .map(|r| &r[0])
+                .collect::<std::collections::BTreeSet<_>>()
+                != by_period.keys().copied().collect()
+        {
+            return;
+        }
         for (idx, col) in fact_cols.iter().enumerate().skip(1) {
             grid.columns.push(col.clone());
             if !grid.column_units.is_empty() {
@@ -254,8 +267,8 @@ fn merge_grid(
                     .push(unit_tags.get(idx).cloned().unwrap_or_else(|| "text".into()));
             }
         }
-        for (dst, src) in grid.rows.iter_mut().zip(fact_rows) {
-            dst.extend(src.into_iter().skip(1));
+        for dst in &mut grid.rows {
+            dst.extend_from_slice(&by_period[&dst[0]][1..]);
         }
     }
 }
@@ -499,7 +512,8 @@ pub(crate) fn validate_fact(
         if f.rows.len() != n.min(q.limit.unwrap_or(n)) {
             return Some("Количество строк не соответствует отбору и лимиту.");
         }
-        if (ir.filtered() || ir.sort.is_some() || q.limit.is_some())
+        if !(ir.revenue_cohort && op == Debt)
+            && (ir.filtered() || ir.sort.is_some() || q.limit.is_some())
             && let Some(j) = f.metric
         {
             let mut prior = None;
@@ -529,6 +543,9 @@ pub async fn ask(
     let id = Uuid::new_v4();
     let scoped_ref = RequestScopedRef::from_nonce(id.as_u128());
     let mut q = engine::parse(question, app.today);
+    if q.semantic.revenue_cohort {
+        return Ok(crate::report::answer(app, db, gw, &q.text, None).await.0);
+    }
     let blocked = q.semantic.blocked;
     if !blocked && !q.ops.is_empty() && q.clarify.is_none() {
         engine::resolve(db, &mut q).await?;

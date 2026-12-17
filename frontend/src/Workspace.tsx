@@ -218,19 +218,35 @@ function duration(seconds?: number) {
 
 // Only render text and a small set of formatting marks. Never fetch model-provided URLs.
 function formattedLine(line: string) {
-  return line.split(/(\*\*[^*\n]+\*\*)/g).map((part, i) =>
-    i % 2 ? <strong key={i}>{part.slice(2, -2)}</strong> : part)
+  return line.split(/(\*\*[^*\n]+\*\*|[+−-]?\d[\d  ]*(?:,\d+)?\s*(?:₽|%|п\.п\.))/g).map((part, i) =>
+    i % 2 ? <strong key={i}>{part.replaceAll("**", "")}</strong> : part.replaceAll("**", ""))
+}
+
+function plain(text: string) {
+  return text.replace(/```[\s\S]*?(?:```|$)/g, "Технический блок не отображается.")
+    .replace(/^[ \t]*(?:\{.*|\[\s*\{.*|[}\]]\s*,?|"[^"]+"\s*:.*)$/gm, "Некорректный формат ответа.")
+    .replace(/\{\{[^}\n]*(?:\}\}|$)/gm, "не подтверждено")
+    .replace(/!?\[([^\]]+)\]\([^)]+\)/g, "$1").replace(/[`~]/g, "")
+    .replace(/^\s*(?:#{1,6}|>)\s+/gm, "").replace(/__([^_]+)__/g, "$1")
+    .replace(/(?<!\*)\*([^*\n]+)\*(?!\*)/g, "$1")
 }
 
 function AnswerText({ text }: { text: string }) {
   const blocks = []
-  const lines = text.split(/\r?\n/)
+  const lines = plain(text).split(/\r?\n/)
   const kind = (line: string) => /^\s*[-*•]\s+/.test(line) ? "ul" : /^\s*\d+[.)]\s+/.test(line) ? "ol" : "p"
   for (let i = 0; i < lines.length;) {
     if (!lines[i].trim()) { i++; continue }
+    const heading = /^(Анализ|Гипотезы|Рекомендации|Ограничения данных|Ключевые факты|Риск неплатежа):\s*(.*)$/.exec(lines[i])
+    if (heading) {
+      blocks.push(<h4 key={`title-${i}`}>{heading[1]}</h4>)
+      if (heading[2]) blocks.push(<p key={i}>{formattedLine(heading[2])}</p>)
+      i++
+      continue
+    }
     const start = i
     const Tag = kind(lines[i])
-    while (i < lines.length && lines[i].trim() && kind(lines[i]) === Tag) i++
+    do { i++ } while (Tag !== "p" && i < lines.length && kind(lines[i]) === Tag)
     const group = lines.slice(start, i)
     blocks.push(Tag === "p"
       ? <p key={start}>{formattedLine(group.join("\n"))}</p>
@@ -249,15 +265,23 @@ function decimal(value: string) {
 function readable(text: string) {
   return text.replace(/\b(\d{4})-(\d\d)-(\d\d)\b/g, "$3.$2.$1")
     .replace(/\b(\d{4})-(\d\d)\b/g, "$2.$1")
-    .replace(/(?<![\d.])-?\d+\.\d{2}(?![\d.])/g, decimal)
+    .replace(/(?<![\d.])-?\d+\.\d+(?=\s*(?:%|₽|п\.п\.))|(?<![\d.])-?\d+\.\d{2}(?!\d|\.\d)/g, decimal)
     .replace(/(\d)%/g, "$1\u00a0%")
 }
 
 function cellValue(title: string, value: string, unit?: ColumnUnit) {
+  if (title === "Вариант") return readable(value)
+  if (title.startsWith("Изменение") && /^[+-]?\d/.test(value)) {
+    const delta = parseFloat(value)
+    const good = /себестоим|расход|затрат|задолж|долг/i.test(title) ? delta < 0 : delta > 0
+    const currency = unit === "rubles" || title.includes("₽")
+    const change = readable(value.replace(/^([+-]?\d+(?:\.\d+)?)/, n => `${delta > 0 && !n.startsWith("+") ? "+" : ""}${decimal(n)}${currency ? " ₽" : ""}`))
+    return <strong className={delta === 0 ? "" : good ? "text-mint" : "text-red-300"}>{change}</strong>
+  }
   if (unit === "date" || /^(Период|Дата|На конец дня|Изменение)/.test(title)) {
     if (/^\d{4}-\d{2}(-\d{2})?$/.test(value)) return readable(value)
   }
-  if (!/^-?\d+(\.\d+)?$/.test(value)) return value
+  if (!/^-?\d+(\.\d+)?$/.test(value)) return plain(value)
   if (unit === "rubles") return decimal(value) + "\u00a0₽"
   if (unit === "percent") return decimal(value) + "\u00a0%"
   if (unit === "percent_points") return decimal(value) + "\u00a0п.п."
@@ -276,14 +300,22 @@ function Results({grid, label}: {grid:Result["structured_data"];label:string}) {
   const visibleIndices = !expanded && hiddenSet.size > 0 && hiddenSet.size < columns.length
     ? columns.map((_, i) => i).filter(i => !hiddenSet.has(i))
     : columns.map((_, i) => i)
-  const canTranspose = rows.length === 2 && columns[0] === "Период" && visibleIndices.length >= 5
+  const canTranspose = rows.length === 2 && columns[0] === "Период" && rows[0][0] !== rows[1][0] && !columns.includes("Контрагент") && visibleIndices.length >= 5
   if (!expanded && canTranspose) {
     const tCols = ["Показатель", readable(rows[0][0]), readable(rows[1][0])]
-    const tRows = visibleIndices.slice(1).map(idx => [
-      columns[idx],
-      cellValue(columns[idx], rows[0][idx], column_units?.[idx]),
-      cellValue(columns[idx], rows[1][idx], column_units?.[idx]),
-    ])
+    const changes = visibleIndices.filter(i => columns[i].startsWith("Изменение"))
+    if (changes.length) tCols.push("Изменение")
+    const tRows = visibleIndices.slice(1).filter(i => !changes.includes(i)).map(idx => {
+      const name = columns[idx].split(",")[0].toLowerCase()
+      const delta = changes.find(i => columns[i].toLowerCase().includes(name)
+        || (name.includes("прибыл") && /прибыл/i.test(columns[i])))
+      return [
+        columns[idx],
+        cellValue(columns[idx], rows[0][idx], column_units?.[idx]),
+        cellValue(columns[idx], rows[1][idx], column_units?.[idx]),
+        ...(changes.length ? [delta == null ? "—" : cellValue(columns[delta], rows[1][delta], column_units?.[delta])] : []),
+      ]
+    })
     return <div className="grid min-w-0 gap-2">
       <GridTable columns={tCols} rows={tRows} label={label} />
       <div>
@@ -291,7 +323,7 @@ function Results({grid, label}: {grid:Result["structured_data"];label:string}) {
       </div>
     </div>
   }
-  const viewCols = visibleIndices.map(i => columns[i])
+  const viewCols = visibleIndices.map(i => readable(columns[i]))
   const viewRows = rows.map(row => visibleIndices.map(i => cellValue(columns[i], row[i], column_units?.[i])))
   const table = <GridTable columns={viewCols} rows={viewRows} label={label} />
   return <div className="grid min-w-0 gap-2">
@@ -304,30 +336,63 @@ function Results({grid, label}: {grid:Result["structured_data"];label:string}) {
   </div>
 }
 
+function ResponseBody({text, grid, scenarios, label}: {text:string;grid:Result["structured_data"];scenarios?:Result["structured_data"];label:string}) {
+  const scenario = !grid.no_table && scenarios?.rows.length ? scenarios : undefined
+  const lines = [...new Set(text.split(/\r?\n/).map(s => s.trim()).filter(Boolean))]
+  const lead = lines.filter(s => /^(Сравнение альтернатив:|Эффективнее |Эффективность |Рост выручки может)/.test(s))
+  const methods: string[] = []
+  const body = lines.filter(s => {
+    if (lead.includes(s)) return false
+    if (scenario && /^Сценарий \d+ \(/.test(s)) return false
+    if (!grid.no_table && grid.rows.length === 1 && grid.columns.some((col, i) =>
+      s === `${col.split(/ [(,]/)[0]}: ${grid.rows[0][i]} ₽`)) return false
+    if (!grid.no_table && grid.rows.length && (/^Период: .*; /.test(s) || /: (рост|снижение|без изменения), с .*Изменение:/.test(s))) return false
+    if (/^(Критерий |По дате проведённых|По строкам связанных|Валовая прибыль \/|Сумма реализаций \/)/.test(s)) {
+      methods.push(s)
+      return false
+    }
+    return true
+  })
+  if (scenario?.rows.length === 2 && !lead.length) lead.push(`Прогнозная валовая прибыль: ${scenario.rows[1][1]} ₽.`)
+  if (!lead.length && !body.length && grid.rows.length === 1 && grid.columns[0] === "Период") {
+    const i = grid.columns.includes("Контрагент") ? 2 : 1
+    if (grid.columns[i]) {
+      const value = cellValue(grid.columns[i], grid.rows[0][i], grid.column_units?.[i])
+      if (typeof value === "string") lead.push(`${grid.columns[i].split(",")[0]} за ${grid.rows[0][0]}: ${value}.`)
+    }
+  }
+  return <>
+    {lead.length > 0 && <AnswerText text={readable(lead.join("\n"))} />}
+    {body.length > 0 && <AnswerText text={readable(body.join("\n"))} />}
+    <Results grid={scenario ?? grid} label={scenario ? "Сценарии" : label} />
+    {methods.length > 0 && <details><summary>Методика расчёта</summary><AnswerText text={readable(methods.join("\n"))} /></details>}
+  </>
+}
+
 function Answer({ report, result, inspect, source, fill, origin }: Links & { report: (text: string) => void; origin?: string; result: Result; fill: (text: string) => void }) {
   const [details, setDetails] = useState(!result.database_id)
   const { columns, rows } = result.structured_data
   const chart = columns.length === 2 && rows.length > 1 && rows.length <= 20 &&
     rows.every(row => /^-?\d+([.,]\d+)?$/.test(row[1]) && Number.isFinite(Number(row[1].replace(",", "."))))
   if (result.status === "unsupported") {
-    return <SystemMessage text={[result.answer, ...result.warnings].filter(Boolean).join("\n") || "Запрос не выполнен."} />
+    return <SystemMessage text={plain([result.answer, ...result.warnings].filter(Boolean).join("\n")) || "Запрос не выполнен."} />
   }
   return <div className="response">
       {(origin || result.status !== "ok") && <div className="row">
         {origin && <span className="row text-xs text-muted"><Database size={14} />{origin}</span>}
         {result.status !== "ok" && <Status value={result.status} />}
       </div>}
-      {result.sections && result.sections.length > 1 ? result.sections.map(({title,summary,grid},i) =>
+      {Array.from(new Set(result.warnings)).map((w, index) => <SystemMessage key={index} text={plain(w)} />)}
+      {result.sections && result.sections.length > 1 ? result.sections.map(({title,summary,grid,scenarios},i) =>
         <section key={i} className="grid min-w-0 gap-3">
           <h3 className="font-semibold">{title}</h3>
-          <AnswerText text={readable(summary)} />
-          <Results grid={grid} label={title} />
-        </section>) : <AnswerText text={result.sections ? readable(result.answer) : result.answer} />}
-      {Array.from(new Set(result.warnings)).map((w, index) => <SystemMessage key={index} text={w} />)}
+          <ResponseBody text={summary} grid={grid} scenarios={scenarios} label={title} />
+        </section>) : <ResponseBody text={result.answer} grid={result.structured_data} scenarios={result.sections?.[0]?.scenarios} label="Результаты" />}
       {(result.clarification_required || result.status === "clarify") &&
         <Button variant="outline" onClick={() => fill(result.question)}>Уточнить вопрос</Button>}
-      <Results grid={result.structured_data} label="Результаты" />
       {chart && <Suspense fallback={<Loading />}><Chart title={columns[1]} rows={rows} /></Suspense>}
+      <details open={details} onToggle={e => setDetails(e.currentTarget.open)}>
+      <summary>Источники и диагностика</summary>
       {result.local_sources.length > 0 && <div className="row flex-wrap">
         <span className="text-muted">Источники:</span>
         {result.local_sources.map((name, i) => <Button key={i} disabled={!!origin} size="compact" variant="link" onClick={() => source(name)}><Database />{name}</Button>)}
@@ -348,6 +413,7 @@ function Answer({ report, result, inspect, source, fill, origin }: Links & { rep
           <p className="row"><ShieldCheck size={18} />{result.privacy_summary}</p>
         <Button variant="link" onClick={() => inspect(result.request_id)}><ScanLine />Открыть инспектор</Button>
       </div>}
+      </details>
       <AnswerTools result={result} inspect={inspect} fill={fill} report={report}
         details={details} toggle={() => setDetails(!details)} />
     </div>

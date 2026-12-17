@@ -17,7 +17,7 @@ if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
 $src = Get-Item target/distribution/privacygate.exe
 $version = $src.VersionInfo.ProductVersion
-if ($version -ne '1.0.0-rc.12') { throw 'Missing or stale Windows version resource' }
+if ($version -ne '1.0.0-rc.13') { throw 'Missing or stale Windows version resource' }
 $imports = objdump.exe -p $src.FullName | Select-String 'DLL Name:\s*(\S+)' | ForEach-Object { $_.Matches[0].Groups[1].Value }
 if ($LASTEXITCODE -or !$imports -or ($imports | Where-Object { $_ -notmatch '^(api-ms-win-|ext-ms-win-)' -and $_ -ne 'WebView2Loader.dll' -and !(Test-Path "$env:SystemRoot\System32\$_") })) {
     throw 'Check non-system runtime dependencies'

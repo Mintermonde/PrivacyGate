@@ -345,6 +345,16 @@ pub fn classify_error(err: &anyhow::Error) -> &'static str {
 
 pub fn safe_rejection_code(err: &anyhow::Error) -> &'static str {
     let msg = err.to_string();
+    for code in [
+        "SYNTH_STRUCTURE",
+        "SYNTH_TYPE",
+        "SYNTH_PLACEHOLDER",
+        "SYNTH_SEMANTIC",
+    ] {
+        if msg.starts_with(code) {
+            return code;
+        }
+    }
     if msg.starts_with("provider_http:") {
         return classify_error(err);
     }
@@ -404,6 +414,12 @@ pub fn safe_error_message(code: &str, http_status: Option<u16>) -> String {
             "План модели содержит недопустимую топологию графа (дубли или цикл).".into()
         }
         "UNSUPPORTED_OPERATION" => "План модели запросил операцию вне разрешённой области.".into(),
+        "SYNTH_STRUCTURE" => "В ответе модели нарушена структура полей.".into(),
+        "SYNTH_TYPE" => "Модель вернула поле неверного типа.".into(),
+        "SYNTH_PLACEHOLDER" => "Не подтверждены ссылки модели на показатели.".into(),
+        "SYNTH_SEMANTIC" => {
+            "Модель пропустила обязательный вывод или добавила непроверенные сведения.".into()
+        }
         "SCHEMA_MISMATCH" | "schema_mismatch" => {
             "Ответ модели нарушил схему или ограничения подстановки значений.".into()
         }

@@ -71,6 +71,8 @@ pub struct Section {
     pub title: String,
     pub summary: String,
     pub grid: Grid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scenarios: Option<Grid>,
     pub metrics: Vec<Measure>,
 }
 

@@ -248,7 +248,7 @@ const PLAN_SYS: &str = concat!(
     "steps (non-empty acyclic topological array of objects {id:string, kind:string, inputs:array of strings}), ",
     "focus (string), table_preference (string), extra_checks (array of strings, max 4). ",
     "ID format: 1 to 16 ASCII letters, digits, or underscore (e.g. s0, s1, n0). ",
-    "Cover every metric in candidates and include permitted companion metrics or CounterfactualScenario when cf=true, scen=true, eff=true, fin=true, div=true, or alt=true. ",
+    "Cover every candidate. Use CounterfactualScenario when cf=true. For Revenue with Debt use Select with both source IDs, never invent Orders. Use only permitted metrics. ",
     "Valid step kind: Select, ComparePeriods, ComputeCostBreakdown, ComputeMarginEfficiency, DetectDivergence, JoinOrdersDebt (only if Orders and Debt both in sources), AuditPurchasePrices, CounterfactualScenario, EvaluateRisks, FormulateRecommendations. ",
     "Valid focus: FinancialPerformance, CreditRisk, CostStructure, InventoryRisk, ComparativeDynamics, DialogueDrilldown. ",
     "Valid table_preference: Compact, Detailed, SummaryOnly, TransposedComparison. ",
@@ -256,7 +256,7 @@ const PLAN_SYS: &str = concat!(
     "Minimal valid structure (emit standard double quotes): {'sources':[{'id':'s0','metric':'Revenue'}],'steps':[{'id':'n0','kind':'Select','inputs':['s0']}],'focus':'FinancialPerformance','table_preference':'Compact','extra_checks':[]}"
 );
 
-const SYNTH_SYS: &str = "Write all JSON values in Russian (Cyrillic). Output ONE valid JSON object with EXACT keys: headline (string), facts (array of 1 to 6 strings), analysis (string), hypotheses (array of 0 to 4 strings), recommendations (array of 0 to 4 strings), data_gaps (array of 0 to 4 strings). No extra keys. In analysis cite supplied {{F...}} tokens verbatim and explain business implications, including scenario impact (Baseline vs Projected, or Alternative comparisons if AltProjected tokens exist), efficiency, or period dynamics. Neutral only marks baseline reference values or counts without an intrinsic sign; you MAY compare Baseline or Reference tokens against Projected, Target, or Alt tokens. Prefer ExpectedRepayment, ProjectedProfit, or AltProjectedProfit if supplied. Tokens already include units: never append percent or currency signs. No digits outside tokens, formulas, dates, names or IDs. Do not invent causes or gaps. Use only supplied tokens in facts.";
+const SYNTH_SYS: &str = "Write Russian (Cyrillic). Output ONE JSON object with EXACT keys: headline (string), facts (array of 1 to 6 strings), analysis (string), hypotheses (array of 0 to 4 strings), recommendations (array of 0 to 4 strings), data_gaps (array of 0 to 4 strings). No extra keys, nulls or nested objects. In analysis explain business implications using supplied tokens verbatim. Cite EACH supplied BaselineProfit, ProjectedProfit and AltProjectedProfit token. Label alternatives in words only. If div=true explain how costs can outpace revenue. If risk=true explicitly discuss risk in analysis or hypotheses. If rec=true include a concrete recommendation. Tokens already include units. No digits outside tokens, formulas, currency or percent signs, dates, names or IDs. Do not invent causes or gaps. Use only supplied tokens in facts.";
 
 pub fn op_dag_name(op: Operation) -> Option<&'static str> {
     Some(match op {
@@ -406,6 +406,20 @@ impl SafeSemanticRequest {
             .into_iter()
             .filter_map(op_dag_name)
             .collect();
+        let mut kinds = vec![
+            "Select",
+            "ComparePeriods",
+            "ComputeCostBreakdown",
+            "ComputeMarginEfficiency",
+            "DetectDivergence",
+            "AuditPurchasePrices",
+            "CounterfactualScenario",
+            "EvaluateRisks",
+            "FormulateRecommendations",
+        ];
+        if permitted_names.contains(&"Orders") && permitted_names.contains(&"Debt") {
+            kinds.push("JoinOrdersDebt");
+        }
         serde_json::json!({
             "type": "object",
             "properties": {
@@ -431,18 +445,7 @@ impl SafeSemanticRequest {
                         "type": "object",
                         "properties": {
                             "id": {"type": "string"},
-                            "kind": {"type": "string", "enum": [
-                                "Select",
-                                "ComparePeriods",
-                                "ComputeCostBreakdown",
-                                "ComputeMarginEfficiency",
-                                "DetectDivergence",
-                                "JoinOrdersDebt",
-                                "AuditPurchasePrices",
-                                "CounterfactualScenario",
-                                "EvaluateRisks",
-                                "FormulateRecommendations"
-                            ]},
+                            "kind": {"type": "string", "enum": kinds},
                             "inputs": {
                                 "type": "array",
                                 "items": {"type": "string"},
@@ -776,24 +779,36 @@ pub fn validate_and_bind_synthesis(
     if trimmed.is_empty() {
         bail!("INVALID_JSON: empty synthesis");
     }
-    ensure!(
-        trimmed.starts_with('{'),
-        "INVALID_JSON: expected JSON object"
-    );
+    if !trimmed.starts_with('{') {
+        if serde_json::from_str::<serde_json::Value>(trimmed).is_ok() {
+            bail!("SYNTH_STRUCTURE: expected JSON object");
+        }
+        bail!("INVALID_JSON: invalid synthesis");
+    }
     let wire: WireSynth = serde_json::from_str(trimmed).map_err(|e| {
         if e.is_eof() {
             anyhow!("TRUNCATED: incomplete JSON synthesis")
         } else if e.is_syntax() {
             anyhow!("INVALID_JSON: malformed JSON synthesis")
         } else {
-            anyhow!("SCHEMA_MISMATCH: invalid synthesis")
+            let reason = e.to_string();
+            if reason.starts_with("invalid type") {
+                anyhow!("SYNTH_TYPE: invalid field type")
+            } else {
+                anyhow!("SYNTH_STRUCTURE: unexpected, missing or duplicate field")
+            }
         }
     })?;
     ensure!(
-        !wire.headline.trim().is_empty(),
-        "SCHEMA_MISMATCH: empty headline"
+        !wire.headline.trim().is_empty()
+            && !wire.analysis.trim().is_empty()
+            && (1..=6).contains(&wire.facts.len())
+            && wire.facts.iter().all(|f| !f.trim().is_empty())
+            && wire.hypotheses.len() <= 4
+            && wire.recommendations.len() <= 4
+            && wire.data_gaps.len() <= 4,
+        "SYNTH_SEMANTIC: empty content or list outside bounds"
     );
-    ensure!(!wire.facts.is_empty(), "SCHEMA_MISMATCH: empty facts");
 
     let valid_tokens: BTreeSet<&str> = bundle
         .placeholders
@@ -804,13 +819,13 @@ pub fn validate_and_bind_synthesis(
     let mut used = BTreeSet::new();
 
     let mut check_and_bind = |text: &str| -> Result<String> {
-        ensure!(text.len() <= 1600, "synthesis text exceeds bound");
+        ensure!(text.len() <= 1600, "SYNTH_SEMANTIC: text exceeds bound");
         ensure!(
             !text.contains("http://")
                 && !text.contains("https://")
                 && !text.to_ascii_uppercase().contains("SELECT ")
                 && !text.to_ascii_uppercase().contains("UNION "),
-            "unsafe content in model synthesis"
+            "SYNTH_SEMANTIC: unsafe content"
         );
         // Extract all {{...}} tokens and ensure each is authorized.
         let mut cursor = 0usize;
@@ -822,11 +837,11 @@ pub fn validate_and_bind_synthesis(
             let rest = &text[abs_open..];
             let close = rest
                 .find("}}")
-                .ok_or_else(|| anyhow!("schema_mismatch: unclosed placeholder"))?;
+                .ok_or_else(|| anyhow!("SYNTH_PLACEHOLDER: unclosed token"))?;
             let token = &rest[..close + 2];
             ensure!(
                 valid_tokens.contains(token),
-                "UNSUPPORTED_OPERATION: unauthorized placeholder"
+                "SYNTH_PLACEHOLDER: unauthorized token"
             );
             used.insert(token.to_owned());
             local_used.insert(token.to_owned());
@@ -836,16 +851,16 @@ pub fn validate_and_bind_synthesis(
         stripped.push_str(&text[cursor..]);
         ensure!(
             !stripped.contains(['{', '}']),
-            "schema_mismatch: stray placeholder"
+            "SYNTH_PLACEHOLDER: stray token"
         );
 
         // Block hallucinated numbers, currencies or percentages outside placeholders.
         if stripped.contains(['₽', '$', '€', '%']) {
-            bail!("unverified currency or percent symbol outside placeholder");
+            bail!("SYNTH_SEMANTIC: unverified currency or percent");
         }
         ensure!(
             !stripped.chars().any(|c| !c.is_ascii() && c.is_numeric()),
-            "unverified numeric symbol"
+            "SYNTH_SEMANTIC: unverified numeric symbol"
         );
         let bytes = stripped.as_bytes();
         let mut i = 0;
@@ -859,7 +874,7 @@ pub fn validate_and_bind_synthesis(
                 }
                 let num = stripped[start..i].trim_end_matches(['.', ',']);
                 if !allowed_lits.contains(num) {
-                    bail!("unverified numeric figure outside placeholder");
+                    bail!("SYNTH_SEMANTIC: unverified numeric figure");
                 }
             } else {
                 i += 1;
@@ -872,7 +887,7 @@ pub fn validate_and_bind_synthesis(
             let replacement = values
                 .0
                 .get(&tok)
-                .ok_or_else(|| anyhow!("missing local value for {tok}"))?;
+                .ok_or_else(|| anyhow!("SYNTH_PLACEHOLDER: missing local binding"))?;
             bound = bound.replace(&tok, replacement);
         }
         Ok(bound)
@@ -904,7 +919,23 @@ pub fn validate_and_bind_synthesis(
     }
     ensure!(
         !used.is_empty() || bundle.placeholders.is_empty(),
-        "schema_mismatch: synthesis referenced no verified placeholders"
+        "SYNTH_PLACEHOLDER: no verified placeholders"
+    );
+    ensure!(
+        !bundle.wants_recommendation || !recommendations.is_empty(),
+        "SYNTH_SEMANTIC: recommendation omitted"
+    );
+    ensure!(
+        !bundle.wants_risks
+            || std::iter::once(&analysis)
+                .chain(&hypotheses)
+                .any(|s| s.to_lowercase().contains("риск")),
+        "SYNTH_SEMANTIC: risk omitted"
+    );
+    ensure!(
+        !bundle.wants_explanation
+            || wire.analysis.chars().filter(|c| c.is_alphabetic()).count() >= 12,
+        "SYNTH_SEMANTIC: explanation omitted"
     );
     if bundle
         .placeholders
@@ -920,7 +951,7 @@ pub fn validate_and_bind_synthesis(
             ) {
                 ensure!(
                     used.contains(&p.token),
-                    "SCHEMA_MISMATCH: missing scenario evidence"
+                    "SYNTH_PLACEHOLDER: missing scenario evidence"
                 );
             }
         }
@@ -1082,7 +1113,11 @@ pub(crate) fn mock_synthesis_response(bundle: &SafeEvidenceBundle) -> String {
             "Аналитический разбор опирается строго на проверенные агрегаты ({primary}); различия показателей отражают структуру операций без смешения знаменателей."
         )
     };
-    let hypotheses = vec![if only_audit_counts {
+    let hypotheses = vec![if bundle.wants_risks {
+        format!(
+            "Риск: без проверки сроков и полноты документов показатель {primary} может дать неверную оценку ситуации."
+        )
+    } else if only_audit_counts {
         format!(
             "Гипотеза для проверки: проверьте заполнение закупочных цен и связей строк заказов (счётчик проверки: {primary})."
         )
@@ -1225,6 +1260,20 @@ mod tests {
             wants_no_table: false,
         };
         assert!(validate_cloud_plan(MINIMAL_VALID_DAG_EXAMPLE, &min_req).is_ok());
+        let mut linked = min_req.clone();
+        linked.grouping = SafeGrouping::Customer;
+        linked.candidates.push(Operation::Debt);
+        assert_eq!(linked.permitted_ops(), linked.candidates);
+        assert!(!linked.schema_end().contains("JoinOrdersDebt"));
+        let linked_plan = mock_plan_response(&linked);
+        assert!(validate_cloud_plan(&linked_plan, &linked).is_ok());
+        assert!(
+            validate_cloud_plan(&linked_plan.replace("Select", "JoinOrdersDebt"), &linked).is_err()
+        );
+        assert!(
+            validate_cloud_plan(&linked_plan.replace("\"Debt\"", "\"Orders\""), &linked).is_err()
+        );
+        assert!(validate_cloud_plan(&linked_plan, &min_req).is_err());
         let mut scenario = min_req.clone();
         scenario.has_cost_counterfactual = true;
         assert!(validate_cloud_plan(MINIMAL_VALID_DAG_EXAMPLE, &scenario).is_err());
@@ -1291,6 +1340,25 @@ mod tests {
         values.0.insert("{{F0}}".into(), "350 000,00 ₽".into());
         values.0.insert("{{F1}}".into(), "28,40 %".into());
         let ok_json = mock_synthesis_response(&bundle);
+        for (field, value, code) in [
+            ("extra", serde_json::json!(true), "SYNTH_STRUCTURE"),
+            ("facts", serde_json::json!("text"), "SYNTH_TYPE"),
+            (
+                "headline",
+                serde_json::json!("{{F99}}"),
+                "SYNTH_PLACEHOLDER",
+            ),
+            ("analysis", serde_json::json!("Рост 70%"), "SYNTH_SEMANTIC"),
+            ("recommendations", serde_json::json!([]), "SYNTH_SEMANTIC"),
+            ("hypotheses", serde_json::json!([]), "SYNTH_SEMANTIC"),
+        ] {
+            let mut invalid: serde_json::Value = serde_json::from_str(&ok_json).unwrap();
+            invalid[field] = value;
+            let error = validate_and_bind_synthesis(&invalid.to_string(), &bundle, &values)
+                .err()
+                .unwrap();
+            assert_eq!(crate::safe_rejection_code(&error), code);
+        }
         let bound = validate_and_bind_synthesis(&ok_json, &bundle, &values).unwrap();
         assert!(bound.analysis_has_token);
         let mut qualitative: serde_json::Value = serde_json::from_str(&ok_json).unwrap();

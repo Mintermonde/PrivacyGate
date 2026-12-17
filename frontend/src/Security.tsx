@@ -28,6 +28,10 @@ const rejectionLabel: Record<string, string> = {
   truncated: "Обрыв генерации по лимиту токенов (finish_reason=length)",
   INVALID_JSON: "Пустой или синтаксически неверный JSON ответа",
   SCHEMA_MISMATCH: "Нарушение JSON-схемы или ограничений ответа",
+  SYNTH_STRUCTURE: "Синтез: неверная структура ответа",
+  SYNTH_TYPE: "Синтез: неверный тип поля",
+  SYNTH_PLACEHOLDER: "Синтез: не подтверждены ссылки на показатели",
+  SYNTH_SEMANTIC: "Синтез: не выполнены требования к содержанию",
   INVALID_GRAPH: "Недопустимая топология DAG (цикл или дубль узла)",
   UNSUPPORTED_OPERATION: "Неподдерживаемая операция или область DAG",
 }

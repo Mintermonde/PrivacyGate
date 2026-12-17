@@ -505,8 +505,9 @@ fn intent(s: &str) -> Vec<Operation> {
 }
 
 fn clause_split(s: &str) -> Vec<&str> {
-    static SEP: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"[.?!;]+|\s*,\s*а\s+|\s+а\s+также\s+|\s+и\s+").unwrap());
+    static SEP: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"[?!;]+|\.+(?:\s+|$)|\s*,\s*а\s+|\s+а\s+также\s+|\s+и\s+").unwrap()
+    });
     SEP.split(s)
         .map(str::trim)
         .filter(|part| !part.is_empty())
@@ -889,6 +890,18 @@ mod tests {
             Some(5)
         );
         assert_eq!(ask("Топ три позиции").limit, Some(3));
+    }
+
+    #[test]
+    fn rc13_sales_and_debt_scopes() {
+        let q = ask(
+            "Покажи топ-5 клиентов по выручке за ноябрь 2026 и их задолженность на 15.12.2026.",
+        );
+        assert!(q.semantic.revenue_cohort && q.clarify.is_none());
+        assert_eq!(q.range_for(Revenue), ("2026-11-01", "2026-11-30"));
+        assert_eq!(q.range_for(Debt).1, "2026-12-15");
+        let missing = ask("Топ-5 клиентов по выручке и их текущая задолженность");
+        assert!(missing.clarify.is_some());
     }
 
     #[test]
