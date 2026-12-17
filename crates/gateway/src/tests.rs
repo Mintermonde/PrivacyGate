@@ -317,6 +317,31 @@ fn completion(content: Value) -> ResponseTemplate {
 }
 
 #[tokio::test]
+async fn interrupted_audit_after_post_stops_retries() {
+    let dir = Scratch::new();
+    let server = MockServer::start().await;
+    let gateway = Gateway::for_test(&server, &dir.0, 1);
+    let log = dir.0.join("audit.jsonl");
+    let path = log.clone();
+    Mock::given(method("POST"))
+        .respond_with(move |_: &wiremock::Request| {
+            fs::rename(&path, path.with_extension("saved")).unwrap();
+            fs::create_dir(&path).unwrap();
+            ResponseTemplate::new(503)
+        })
+        .mount(&server)
+        .await;
+    assert!(gateway.plan(Uuid::new_v4(), &[Debt]).await.is_err());
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    fs::remove_dir(&log).unwrap();
+    fs::rename(log.with_extension("saved"), &log).unwrap();
+    let raw = gateway.audit().await.unwrap();
+    let event: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(event["delivery_status"], "attempted");
+    assert_eq!(fs::read_to_string(log).unwrap(), raw);
+}
+
+#[tokio::test]
 async fn no_delivery_without_a_complete_journal_record() {
     let dir = Scratch::new();
     let server = MockServer::start().await;
