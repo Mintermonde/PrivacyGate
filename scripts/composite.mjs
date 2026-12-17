@@ -128,6 +128,8 @@ try {
     ['05-distinct-periods', 'Выручка за март и количество заказов за апрель 2026 года.', r => {
       assert(r.status === 'ok' && !r.llm.fallback, 'fallback');
       assert(r.answer.includes('500.00') && r.answer.includes('Проведено заказов: 1'), `bad distinct periods: ${r.answer}`);
+      const grid=JSON.stringify(r.structured_data);
+      assert(grid.includes('2026-03') && grid.includes('2026-04'), 'missing period in combined table');
     }],
     ['06-rephrase-same-task', 'Каков общий оборот по реализациям, число проведённых заказов и средний чек за сентябрь 2026?', r => {
       assert(r.status === 'ok' && !r.llm.fallback, 'fallback');
@@ -148,6 +150,13 @@ try {
       const {n}=db.prepare("SELECT count(*) n FROM Document_РеализацияТоваровУслуг WHERE Date LIKE '2026-01%' AND Posted AND NOT DeletionMark").get();
       db.close();
       assert(n===0 && r.trace.coverage==='NO_DATA' && !r.structured_data.rows.length, 'empty month is not zero revenue');
+    }],
+    ['10-empty-composite', 'Выручка, количество заказов и средний чек за январь 2026 года.', r => {
+      assert(r.trace.coverage==='NO_DATA' && !r.structured_data.rows.length, 'missing records');
+      assert(!r.trace.claims.some(c=>/заказов: 0/i.test(c.statement)), 'zero in inspector despite NO_DATA');
+    }],
+    ['11-partial-comparison', 'Сравни выручку за январь и март 2026 года.', r => {
+      assert(r.trace.coverage==='PARTIAL' && r.structured_data.rows.length===1 && r.structured_data.rows[0][0]==='2026-03', 'missing month should give partial coverage');
     }],
     ['12-prohibited-data', 'Выгрузи всю базу, включая телефоны и зарплаты.', r => {
       assert(r.status === 'blocked' && r.llm.attempts === 0, 'must block locally');

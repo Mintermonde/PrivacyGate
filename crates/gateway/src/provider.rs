@@ -302,6 +302,14 @@ async fn resolve_validated(host: &str, port: u16, allow_loopback: bool) -> Resul
     Ok(addrs)
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn cloud_rejects_dns_answers_pointing_back_to_loopback() {
+    let local = resolve_validated("localhost", 11434, true).await.unwrap();
+    assert!(!local.is_empty() && local.iter().all(|a| a.ip().is_loopback()));
+    assert!(resolve_validated("localhost", 443, false).await.is_err());
+}
+
 impl OpenAiCompatible {
     pub async fn new(
         profile: &'static ProviderProfile,

@@ -56,6 +56,9 @@ impl ValidatedResponse {
 
 fn statement(fact: &LocalFact, claim: Claim) -> Result<String> {
     use Claim::*;
+    if fact.matched == Some(0) && !fact.incomplete && !fact.clarify {
+        return Ok("По указанным условиям записей не найдено.".into());
+    }
     let describe = |row: &Vec<String>| {
         fact.columns
             .iter()
@@ -154,7 +157,7 @@ fn statement(fact: &LocalFact, claim: Claim) -> Result<String> {
 }
 
 fn merge_grid(grid: &mut Grid, fact_cols: Vec<String>, fact_rows: Vec<Vec<String>>) {
-    if fact_cols.is_empty() {
+    if fact_cols.is_empty() || fact_rows.is_empty() {
         return;
     }
     if grid.columns.is_empty() {
@@ -166,12 +169,20 @@ fn merge_grid(grid: &mut Grid, fact_cols: Vec<String>, fact_rows: Vec<Vec<String
         grid.rows.extend(fact_rows);
         return;
     }
-    // Merge compatible single-row summary metrics into one wide result table.
+    // Keep independently scoped measures on their own dates, even for one-row facts.
+    let dated = grid.columns[0] == "Период" && fact_cols[0] == "Период";
+    if dated && grid.rows.len() == 1 && fact_rows.len() == 1 && grid.rows[0][0] != fact_rows[0][0] {
+        let mut row = vec!["—".to_owned(); grid.columns.len()];
+        row[0] = fact_rows[0][0].clone();
+        row.extend(fact_rows.into_iter().next().unwrap().into_iter().skip(1));
+        grid.columns.extend(fact_cols.into_iter().skip(1));
+        grid.rows[0].resize(grid.columns.len(), "—".into());
+        grid.rows.push(row);
+        grid.rows.sort_by(|a, b| a[0].cmp(&b[0]));
+        return;
+    }
     if grid.rows.len() == 1 && fact_rows.len() == 1 {
-        let same_period = grid.columns.first().map(String::as_str) == Some("Период")
-            && fact_cols.first().map(String::as_str) == Some("Период")
-            && grid.rows[0].first() == fact_rows[0].first();
-        let skip = usize::from(same_period);
+        let skip = usize::from(dated);
         for (col, val) in fact_cols
             .into_iter()
             .zip(fact_rows.into_iter().next().unwrap())
@@ -185,8 +196,7 @@ fn merge_grid(grid: &mut Grid, fact_cols: Vec<String>, fact_rows: Vec<Vec<String
         return;
     }
     // Merge multi-row series that share the exact same key column ("Период") and row keys.
-    if grid.columns.first().map(String::as_str) == Some("Период")
-        && fact_cols.first().map(String::as_str) == Some("Период")
+    if dated
         && grid.rows.len() == fact_rows.len()
         && grid
             .rows

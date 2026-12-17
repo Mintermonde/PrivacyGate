@@ -59,27 +59,20 @@ fn customer_kind(q: &Request) -> &'static str {
 
 fn count_period(q: &Request, op: Operation) -> Option<String> {
     let (from, to) = q.periods_for(op).first()?;
-    if let (Ok(a), Ok(b)) = (
-        NaiveDate::parse_from_str(from, "%Y-%m-%d"),
-        NaiveDate::parse_from_str(to, "%Y-%m-%d"),
-    ) && a.day() == 1
-        && a.year() == b.year()
-        && a.month() == b.month()
-        && b.succ_opt().is_some_and(|next| next.month() != a.month())
-    {
-        Some(format!("{:04}-{:02}", a.year(), a.month()))
-    } else {
-        Some(format!("{from} — {to}"))
-    }
+    Some(crate::accounting::period_label(q, op, from, to))
 }
 
 fn count(fact: &mut LocalFact, op: Operation, q: &Request, label: &str, n: usize) {
-    fact.answer = match count_period(q, op) {
-        Some(period) => format!("Период {period} · {label}: {n}."),
-        None => format!("{label}: {n}."),
-    };
     fact.columns = vec![label.into()];
     fact.rows = vec![vec![n.to_string()]];
+    fact.answer = format!("{label}: {n}.");
+    if let Some(period) = count_period(q, op) {
+        fact.answer = format!("Период {period} · {}", fact.answer);
+        if !q.op_periods.is_empty() {
+            fact.columns.insert(0, "Период".into());
+            fact.rows[0].insert(0, period);
+        }
+    }
     fact.disclosure = crate::DisclosureMeta {
         is_aggregate: true,
         min_group_size: n,

@@ -80,7 +80,8 @@ function oracle(id,r) {
     }
     if(process.argv.includes('--diagnose')) console.log('categories',rows.length,counts.size,'counts',rows.every(([k,n])=>counts.get(k)===+n),'tip',rows.every(x=>x[2]?.length>10),'total',r.answer.includes(`обращений: ${[...counts.values()].reduce((a,b)=>a+b,0)}`))
     return rows.length===counts.size && new Set(rows.map(x=>x[0])).size===counts.size &&
-      rows.every(([k,n,tip])=>counts.get(k)===+n && tip?.length>10) &&
+      rows.every(([k,n,tip])=>counts.get(k)===+n && tip?.length>10 &&
+        (k==='Задержка доставки'?/срок|перенос/:k==='Проблема с товаром'?/комплект|упаков/:/уточн|разобрать/i).test(tip)) &&
       r.answer.includes(`обращений: ${[...counts.values()].reduce((a,b)=>a+b,0)}`) && r.warnings.some(x=>x.includes('ключев'))
   }
   if (id===6) {
@@ -102,7 +103,8 @@ function oracle(id,r) {
       AND r.DeletionMark=0 AND o.DeletionMark=0 AND p.DeletionMark=0 AND substr(r.Date,1,7)=?`,m)
     return {m,rev,avg,n,profit,cost:rev-profit,margin:100*profit/rev}
   })
-  if(id===9) return expected[0].rev===null && !expected[0].n && !rows.length && /нет записей|записей не найдено/i.test(r.answer)
+  if(id===9) return expected[0].rev===null && !expected[0].n && !rows.length && /нет записей|записей не найдено/i.test(r.answer) &&
+    !r.trace.claims.some(c=>/заказов: 0/i.test(c.statement))
   if(id===1) return rows.length===1 && val(rows[0],/^Период/)==='2026-09' && close(val(rows[0],/^Выручка/),expected[0].rev)
     && close(val(rows[0],/^Средний чек/),expected[0].avg) && close(val(rows[0],/заказов/),expected[0].n)
   const metrics = [['rev',/^Выручка/]]
@@ -111,7 +113,8 @@ function oracle(id,r) {
     const j=c.findIndex(x=>rx.test(x)), delta=expected[1][k]-expected[0][k]
     const d=rows[1][j+1]?.match(/-?\d+(?:\.\d+)?/g)
     return j>=0 && rows.every((row,i)=>close(row[j],expected[i][k])) && close(d?.[0],delta) && close(d?.[1],delta*100/expected[0][k])
-      && (k!=='margin' || (rows[1][j+1].includes('п.п.') && r.answer.includes(expected[delta>0?1:0].m) && /эффектив/i.test(r.answer)))
+      && (k!=='margin' || (rows[1][j+1].includes('п.п.') && (delta===0 ? r.answer.includes('Эффективность одинакова') :
+        r.answer.includes(`Эффективнее ${expected[delta>0?1:0].m}:`) && /рубль выручки.*валовой прибыли/i.test(r.answer))))
   }) && !r.trace.operations.some(x=>['Stock','Shortage'].includes(x))
 }
 
@@ -224,8 +227,8 @@ async function run() {
           ms:m.latency_ms,input:m.prompt_tokens,output:m.completion_tokens,charge,reserved:slots()/8,reason:r.trace.rejection_reason,http:r.trace.http_status}
         console.log(JSON.stringify(summary))
         appendFileSync(join(budget,'checks.jsonl'),JSON.stringify(summary)+'\n')
-        if(!payload||slots()-before!==calls||calls>2||charge>calls/8||m.prompt_tokens>calls*16384||m.completion_tokens>calls*512) throw Error('accounting')
-        if(!valid) process.exitCode=1
+        if(!payload||slots()-before!==calls||calls>2||!Number.isFinite(charge)||charge<0||charge>calls/8||m.prompt_tokens>calls*16384||m.completion_tokens>calls*512) throw Error('accounting')
+        if(!valid||!ok||!coverage) throw Error('validation')
       }
       console.log(`T${String(id).padStart(2,'0')}`,ok?'PASS':'FAIL',r.status,r.trace.operations.join(','),'coverage',coverage)
       if(!ok||!coverage) process.exitCode=1
