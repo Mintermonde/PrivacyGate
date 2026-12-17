@@ -1,3 +1,9 @@
+# Iteration 11 · RC.7
+
+A. Завершён архитектурный аудит RC.6 (`12ddf2f`), зафиксирован в [docs/RC7_ARCHITECTURE_AUDIT.md](docs/RC7_ARCHITECTURE_AUDIT.md). Подтверждены: отсутствие композиционного AST выражений (`Semantics` — только `lower`/`upper`), хрупкость префиксного `dialogue::resolve_turn`, ложные `COMPLETE` из-за неполных `Obligation`, ограниченность `Claim` / `Goal::Review` шестью фиксированными шаблонами, избыточная таблица в `accounting::inventory` при чистом `Count` и пробелы в независимом генеративном/мутационном покрытии. Production-код на этапе A не изменялся.
+
+---
+
 # Iteration 10 · RC.6
 
 A. Аудит завершён на `c49ba30`: см. `docs/RC6_*AUDIT.md`, `docs/RC6_ROOT_CAUSE_ANALYSIS.md`. Ветку iteration-10 продвинули fast-forward от `19957df`, без merge. Снят локальный baseline T11–15. Платных запросов 0.
