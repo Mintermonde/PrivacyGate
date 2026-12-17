@@ -4,6 +4,8 @@ pub mod cloud;
 mod journal;
 mod privacy;
 mod provider;
+#[cfg(test)]
+mod rc9;
 pub mod registry;
 
 use anyhow::{Result, anyhow, bail, ensure};

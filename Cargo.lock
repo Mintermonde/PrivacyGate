@@ -1201,6 +1201,7 @@ dependencies = [
  "engine",
  "proptest",
  "reqwest 0.12.28",
+ "rust_decimal",
  "secrecy",
  "serde",
  "serde_json",
