@@ -15,3 +15,5 @@ F. Локальные проверки пройдены, см. `docs/RC6_TEST_RE
 G. Qwen Polza: синтетика и 19 ответов в чате пройдены. Пять POST, 0,00545374 ₽ usage при 0,625 ₽ резерва. `docs/CLOUD_VALIDATION_REPORT.md`, `docs/RC6_LLM_UTILITY_AUDIT.md`.
 
 H. EXE и ZIP в `dist/v1.0.0-rc.6`, контрольные суммы в `SHA256SUMS.txt`. WebView2 3/3, перенос RC.5 → RC.6 PASS, 19/19 × Mock, Ollama, Polza. Итого 9 POST, 0,01008609 ₽. См. `docs/RELEASE_NOTES_RC6.md`.
+
+I. Подготовлена `iteration-10` для отправки в origin. Дополнительный контроль EXE без ответов моделей — 19/19, 4 отказа до сети. Актуализированы установка, демо, матрица требований и передача. Общий статус PARTIAL: ограничения плана, локальных кандидатов IR и проверки полноты перечислены в `docs/REQUIREMENTS_MATRIX.md`. Платные проверки закрыты.

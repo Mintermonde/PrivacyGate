@@ -1,8 +1,8 @@
-# PrivacyGate Desktop 1.0.0-rc.5 — чистая установка
+# PrivacyGate Desktop 1.0.0-rc.6 — чистая установка
 
 Windows 10/11 x64, обычная учётная запись, [Microsoft Edge WebView2 Runtime Evergreen](https://developer.microsoft.com/microsoft-edge/webview2/). Если окно сообщает об отсутствии среды, установите Evergreen x64 и повторите запуск. Rust, Node.js, npm, IDE и отдельный сервер не нужны. Ollama нужна только для локальной модели.
 
-1. Выполните `Get-FileHash .\PrivacyGate-1.0.0-rc.5-x64.zip -Algorithm SHA256` и сравните с [контрольной суммой](TEST_REPORT.md). Распакуйте **оба файла** в отдельную папку, например `%LOCALAPPDATA%\Programs\PrivacyGate`. `PrivacyGate.exe` не подписан. Соседний `WebView2Loader.dll` подписан Microsoft и обязателен для этой сборки.
+1. Выполните `Get-FileHash .\PrivacyGate-1.0.0-rc.6-x64.zip -Algorithm SHA256` и сравните с [контрольной суммой](RELEASE_NOTES_RC6.md). Распакуйте **оба файла** в отдельную папку, например `%LOCALAPPDATA%\Programs\PrivacyGate`. `PrivacyGate.exe` не подписан. Соседний `WebView2Loader.dll` подписан Microsoft и обязателен для этой сборки.
 2. Запустите EXE двойным щелчком. На чистом профиле работает Mock, без БД доступны настройки. Встроенный сервер слушает `127.0.0.1`, пробует 8787, при конфликте выбирает свободный порт. Вход в окне автоматический. Если билет истёк, перезапустите приложение.
 3. Закройте окно для остановки сервера. Выход из учётной записи только отзывает сеанс. Одновременно доступен один экземпляр EXE на профиль.
 4. Подключите базу данных без перезапуска: откройте «Настройки → Источники данных → Добавить источник» либо нажмите значок «База данных» в чате и выберите локальный файл `.sqlite`, `.sqlite3` или `.db` через системный диалог. Приложение автоматически проверит совместимость 15 таблиц схемы и откроет файл исключительно в режиме чтения (`read_only` + `query_only=ON`). Выбранный путь сохраняется в профиле под защитой Windows DPAPI; исходный файл на диске не изменяется и не перемещается.
@@ -24,6 +24,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release-smoke.ps1
 ```
 
-Сборка проверяет версию, импорты и подпись загрузчика, создаёт `dist\v1.0.0-rc.5\desktop\PrivacyGate.exe`, DLL, ZIP и SHA-256 для EXE и ZIP. Хеш относится к конкретной сборке. Smoke запускайте после завершения сборки: он использует временный профиль под `.private`, синтетическую SQLite и Mock. Только в тестовом процессе включён отладочный порт WebView2, назначаемый динамически. На другом ПК повторите шаги 1–5 с чистым профилем.
+Сборка проверяет версию, импорты и подпись загрузчика, создаёт `dist\v1.0.0-rc.6\desktop\PrivacyGate.exe`, DLL, ZIP и `dist\v1.0.0-rc.6\SHA256SUMS.txt`. Хеш относится к конкретной сборке. Smoke запускайте после завершения сборки: он распаковывает ZIP вне репозитория и использует временный профиль под `.private`, синтетическую SQLite и Mock. Только в тестовом процессе включён отладочный порт WebView2, назначаемый динамически. На другом ПК повторите шаги 1–5 с чистым профилем.
 
-Резервная сборка: `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release.ps1 -Browser`. Запустите EXE из `dist\v1.0.0-rc.5\browser`. В окне браузера введите локальный токен оператора или скопируйте автоматически созданный через `Get-Content "$env:LOCALAPPDATA\PrivacyGate\.private\access-token" | Set-Clipboard`. Для остановки введите `exit` в консоли.
+Резервная сборка: `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release.ps1 -Browser`. Запустите EXE из `dist\v1.0.0-rc.6\browser`. В окне браузера введите локальный токен оператора. Для остановки введите `exit` в консоли.

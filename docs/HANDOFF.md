@@ -1,4 +1,10 @@
-# Передача работы · v1.0.0-rc.5
+# Передача работы · v1.0.0-rc.6
+
+`iteration-10`, исходная версия RC.5 `c49ba30`. [Результаты и команды](RC6_TEST_REPORT.md) · [Сборка и хеши](RELEASE_NOTES_RC6.md) · [План](QUERY_PLAN_SPECIFICATION.md) · [Контекст](DIALOGUE_CONTEXT.md) · [Аудит модели](RC6_LLM_UTILITY_AUDIT.md) · [Статус требований](REQUIREMENTS_MATRIX.md).
+
+Для бесплатной проверки после `scripts/test.ps1` и `cargo build --locked` выполните `node --no-warnings scripts/semantic.mjs`. Привязанный чат и исходный протокол проверяются отдельно. На машине приёмки доступен `node --no-warnings scripts/rc5.mjs --rc6 --native --local-questions` (Mock). Нужны собранный portable и локальная база. Платная проверка RC.6 завершена, не сбрасывайте каталоги резервов. Следующие задачи — в [корневом HANDOFF](../HANDOFF.md).
+
+## Архив · v1.0.0-rc.5
 
 - **Репозиторий:** `https://github.com/Mintermonde/PrivacyGate`
 - **Ветка:** `iteration-09`. До начала работ выполнен fast-forward от `0ce65a3` к RC.4 `19957df` из `iteration-10`.

@@ -129,7 +129,9 @@ async function run() {
   const stage=process.argv[2]
   const v2=process.argv.includes('--rc6')
   const synthetic=v2&&['--synthetic-smoke','--paid-smoke'].includes(stage)
-  const ollama=process.argv.includes('--ollama')
+  const fault=stage==='--offline-fault'
+  if(fault&&!v2)throw Error('RC6 only')
+  const ollama=process.argv.includes('--ollama')||fault
   const paid=['--paid-smoke','--paid-suite','--paid-secondary','--paid-empty'].includes(stage)
   const preflight=stage==='--catalog'||paid
   const secondary=stage==='--paid-secondary'
@@ -220,7 +222,12 @@ async function run() {
       const before=paid?slots():0
       const blocked=id===7||id===8||id==='15'
       if(paid && !blocked && before+2>40) throw Error('budget')
+      const review=v2&&[5,10,'11','11b','smoke'].includes(id)
+      // Only the disposable profile: a directory cannot be opened for appending bytes.
+      const journal=join(home,'.private','audit.jsonl')
+      if(fault&&review)mkdirSync(journal)
       const r=await api('chat/query',{question})
+      if(fault&&review)rmSync(journal,{recursive:true})
       let ok=synthetic?r.structured_data.rows.length===1&&close(r.structured_data.rows[0][4],4000)&&
         close(r.sections?.[0].metrics.find(x=>x.kind==='share')?.value,100*4000/6000):
         typeof id==='string'?verifyReport(id,r,sql):oracle(id,r)
@@ -235,12 +242,17 @@ async function run() {
       }
       const coverage=r.trace.coverage===(id===9?'NO_DATA':blocked?'BLOCKED':id==='14'?'NEEDS_CLARIFICATION':'COMPLETE')
       if(v2){
-        const review=[5,10,'11','11b','smoke'].includes(id)
         const calls=(ollama||paid)&&review?1:0
         const m=r.llm
         const missing=r.trace.obligations.filter(x=>!x.satisfied).map(x=>x.requirement)
         const complete=r.trace.coverage==='COMPLETE'
-        const valid=!m.fallback&&m.network_calls===calls&&m.responses===calls&&m.validated===+review&&m.attempts===+review&&
+        const valid=fault&&review?
+          m.fallback&&m.source==='fallback'&&m.attempts===1&&m.failures===1&&!m.validated&&!m.answer_valid&&
+          !m.network_calls&&!m.responses&&!m.total_tokens&&!r.trace.audit_ids.length&&!r.trace.claims.length&&
+          r.trace.validation==='REJECTED'&&r.trace.failure_stage==='Review'&&r.trace.fallback_used&&
+          r.warnings.some(w=>w.includes('без предложения модели'))&&complete&&!missing.length&&
+          r.trace.obligations.length>0&&r.trace.execution==='OK':
+          !m.fallback&&m.network_calls===calls&&m.responses===calls&&m.validated===+review&&m.attempts===+review&&
           m.source===(review?(calls?'model':'mock'):'local')&&r.trace.claims.length===+review&&
           (!review||m.payload_verified&&r.trace.validation==='VALIDATED'&&r.trace.relation==='Verification')&&
           m.answer_valid===review&&!m.plan_valid&&r.trace.audit_ids.length===calls&&
