@@ -200,8 +200,8 @@ impl Local {
 
 const CATALOG: &str = "Design a minimal financial computation DAG. Derive intermediate quantities yourself. \
 Return JSON with nodes (array, zero-based indices) and outputs (array of [goal,index] pairs). \
-Each node is an object with op and, only for non-reads, args array. Use strictly earlier indices. \
-Full catalog: revenue or cost reads period A money (no args); up or down [moneyIndex,rateLetter] \
+Each node is an object with op and, only for non-reads, params array. Use strictly earlier indices. \
+Full catalog: revenue or cost reads period A money (no params); up or down [moneyIndex,rateLetter] \
 changes a base by that relative rate; sub [leftIndex,rightIndex] subtracts money; \
 percent [numeratorIndex,denominatorIndex] yields percentage; complement [percentageIndex] yields 100 minus it. \
 Every reference is the position of a node, counting from zero, independent of the order of goals. \
@@ -216,9 +216,10 @@ const ENDPOINT: &str = "http://127.0.0.1:11434/api/chat";
 fn graph_schema() -> Value {
     let index = json!({"type":"integer","minimum":0,"maximum":11});
     let pair = |a: &Value, b: &Value| json!({"type":"array","prefixItems":[a,b],"minItems":2,"maxItems":2});
-    let operator = |ops: &[&str], args: Value| {
+    // Keep the opcode before the operands even when schema keys are sorted.
+    let operator = |ops: &[&str], params: Value| {
         json!({"type":"object","additionalProperties":false,
-        "properties":{"op":{"type":"string","enum":ops},"args":args},"required":["op","args"]})
+        "properties":{"op":{"type":"string","enum":ops},"params":params},"required":["op","params"]})
     };
     let read = json!({"type":"object","properties":{"op":{"type":"string","enum":["revenue","cost"]}},
         "required":["op"],"additionalProperties":false});
@@ -369,7 +370,7 @@ fn pairs(log: &str, sent: &[Vec<u8>], endpoint: &str) -> Result<usize> {
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(
     tag = "op",
-    content = "args",
+    content = "params",
     rename_all = "lowercase",
     deny_unknown_fields
 )]
@@ -410,7 +411,16 @@ impl Verified {
         let mut types = vec![];
         let mut used = vec![false; graph.nodes.len()];
         for (i, node) in graph.nodes.iter().enumerate() {
-            ensure!(!graph.nodes[..i].contains(node), "duplicate node");
+            if graph.nodes[..i].contains(node) {
+                bail!(
+                    "duplicate {} at node {i}",
+                    match node {
+                        Node::Revenue | Node::Cost => "read",
+                        Node::Up(..) | Node::Down(..) => "change",
+                        _ => "derived operation",
+                    }
+                );
+            }
             let mut input = |j: usize| -> Result<Kind> {
                 ensure!(j < i, "non-ancestor");
                 used[j] = true;
@@ -599,8 +609,8 @@ fn execution_follows_graph() -> Result<()> {
     let task = baseline(IMPLICIT)?;
     let mut paths = vec![];
     for nodes in [
-        r#"[{"op":"revenue"},{"op":"cost"},{"op":"sub","args":[0,1]},{"op":"percent","args":[2,0]}]"#,
-        r#"[{"op":"revenue"},{"op":"cost"},{"op":"percent","args":[1,0]},{"op":"complement","args":[2]}]"#,
+        r#"[{"op":"revenue"},{"op":"cost"},{"op":"sub","params":[0,1]},{"op":"percent","params":[2,0]}]"#,
+        r#"[{"op":"revenue"},{"op":"cost"},{"op":"percent","params":[1,0]},{"op":"complement","params":[2]}]"#,
     ] {
         let response = format!(r#"{{"nodes":{nodes},"outputs":[["margin",3]]}}"#);
         let plan = task.validate(&response)?;
@@ -617,7 +627,7 @@ fn execution_follows_graph() -> Result<()> {
 
 #[test]
 fn invalid_graph_never_reads() -> Result<()> {
-    let response = r#"{"nodes":[{"op":"revenue"},{"op":"cost"},{"op":"down","args":[0,"X"]},{"op":"down","args":[1,"Y"]},{"op":"sub","args":[2,3]},{"op":"percent","args":[4,2]}],"outputs":[["profit",4],["margin",5]]}"#;
+    let response = r#"{"nodes":[{"op":"revenue"},{"op":"cost"},{"op":"down","params":[0,"X"]},{"op":"down","params":[1,"Y"]},{"op":"sub","params":[2,3]},{"op":"percent","params":[4,2]}],"outputs":[["profit",4],["margin",5]]}"#;
     for q in [SCENARIO, REORDER, SUBSTITUTE] {
         let task = baseline(q)?;
         let rows = task.validate(response)?.execute(source, &mut vec![])?;

@@ -5,8 +5,8 @@
 #include <iostream>
 #include <string>
 
-// Constrain syntax only; the same vocabulary and cardinalities apply to every question.
-static const char *grammar = R"gbnf(root ::= "{\"changes\":[" (change ("," change)?)? "],\"goals\":[" (goal ("," goal){0,3})? "],\"period\":\"A\"}"
+// Require a slot for each masked literal. The model still binds its role, direction and measure.
+static const char *grammar = R"gbnf(root ::= "{\"changes\":[" slots "],\"goals\":[" (goal ("," goal){0,3})? "],\"period\":\"A\"}"
 change ::= "{\"measure\":" base ",\"direction\":" ("\"up\"" | "\"down\"") ",\"rate\":" ("\"X\"" | "\"Y\"") "}"
 base ::= "\"revenue\"" | "\"cost\""
 goal ::= base | "\"profit\"" | "\"margin\""
@@ -90,7 +90,12 @@ int main(int argc, char **argv) {
         if (n <= 0) return 29;
         auto ctx = llama_init_from_model(model, params);
         if (!ctx || llama_decode(ctx, llama_batch_get_one(tokens, n))) return 30;
-        auto syntax = llama_sampler_init_grammar(vocab, grammar, "root");
+        std::string rules = grammar;
+        rules += "slots ::= ";
+        if (question.find("Y процентов") != std::string::npos) rules += "change \",\" change";
+        else if (question.find("X процентов") != std::string::npos) rules += "change";
+        else rules += "\"\"";
+        auto syntax = llama_sampler_init_grammar(vocab, rules.c_str(), "root");
         if (!syntax) return 33;
         auto sampler = llama_sampler_chain_init(llama_sampler_chain_default_params());
         llama_sampler_chain_add(sampler, syntax);
