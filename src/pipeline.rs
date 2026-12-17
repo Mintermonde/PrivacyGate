@@ -399,11 +399,16 @@ pub async fn ask(
     let (plan, focus) = match planned {
         Ok(res) => res,
         Err(err) => {
+            let code = gateway::classify_error(&err);
+            let http = gateway::extract_http_status(&err);
             out.trace.failure_stage = Some("Plan".into());
-            out.trace.rejection_reason = Some(gateway::classify_error(&err).into());
+            out.trace.http_status = http;
+            out.trace.rejection_reason = Some(code.into());
             out.trace.fallback_used = true;
-            out.warnings
-                .push("План провайдера недоступен или отклонён. Выполнен локальный расчёт.".into());
+            out.warnings.push(format!(
+                "{} Выполнен локальный расчёт.",
+                gateway::safe_error_message(code, http)
+            ));
             (QueryPlan(intent.ops().to_vec()), Focus::Evidence)
         }
     };
@@ -453,12 +458,16 @@ pub async fn ask(
         {
             Ok(validated) => response = validated,
             Err(err) => {
+                let code = gateway::classify_error(&err);
+                let http = gateway::extract_http_status(&err);
                 out.trace.failure_stage = Some("Compose".into());
-                out.trace.rejection_reason = Some(gateway::classify_error(&err).into());
+                out.trace.http_status = http;
+                out.trace.rejection_reason = Some(code.into());
                 out.trace.fallback_used = true;
-                out.warnings.push(
-                    "Ответ модели отклонён или недоступен. Структура сформирована локально.".into(),
-                );
+                out.warnings.push(format!(
+                    "{} Структура сформирована локально.",
+                    gateway::safe_error_message(code, http)
+                ));
             }
         }
     }

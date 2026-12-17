@@ -4,8 +4,33 @@ import { Braces, ClipboardList, Download, ScanLine, Search, ShieldCheck } from "
 import { useApi, useAudit, useHistory, type Audit, type Result } from "./api"
 import { Button, Card, Facts, Failure, Loading, Status } from "./components/ui"
 
+const rejectionLabel: Record<string, string> = {
+  auth_failed: "Ошибка авторизации у провайдера",
+  insufficient_balance: "Недостаточный баланс у провайдера",
+  access_forbidden: "Доступ запрещён провайдером",
+  model_unavailable: "Модель недоступна у провайдера",
+  route_unavailable: "Маршрут поставщика недоступен",
+  price_limit_exceeded: "Превышен лимит стоимости max_price",
+  incompatible_parameter: "Несовместимый параметр запроса для модели",
+  rate_limited: "Превышен лимит запросов (Rate Limit)",
+  provider_http_5xx: "Временная ошибка сервера провайдера",
+  provider_timeout: "Таймаут обращения к провайдеру",
+  provider_error: "Неизвестная ошибка провайдера",
+  duplicate_or_missing_fact: "Дубль или пропуск ссылки на факт",
+  unknown_predicate: "Неизвестный предикат модели",
+  schema_mismatch: "Нарушение схемы ответа модели",
+  invalid_json: "Невалидный JSON ответа модели",
+  payload_blocked: "Заблокировано исходящей политикой",
+  provider_rejected: "Провайдер отклонил ответ",
+  provider_unavailable: "Провайдер недоступен",
+  validation_failed: "Ошибка валидации ответа",
+}
+
 function Payload({ item }: { item: Audit }) {
-  if (!item.request_body) return <p>{item.method === "GET" ? "GET · без тела" : `HTTP: ${item.http_status ?? "нет ответа"}`}</p>
+  if (!item.request_body) {
+    const code = item.error_code ? ` · ${rejectionLabel[item.error_code] ?? item.error_code} (${item.error_code})` : ""
+    return <p>{item.method === "GET" ? `GET · без тела${item.http_status ? ` · HTTP ${item.http_status}` : ""}${code}` : `HTTP: ${item.http_status ?? "нет ответа"}${code}`}</p>
+  }
   return <details>
     <summary>Тело запроса · JSON</summary>
     <pre>{JSON.stringify(item.request_body, null, 2)}</pre>
@@ -33,7 +58,9 @@ function Trace({ result, audit }: { result: Result; audit: (request: string) => 
         <dt>Выбранный план</dt><dd><Steps values={trace.plan} /></dd>
         <dt>Локальные операции</dt><dd><Steps values={trace.operations} /></dd>
         <dt>Решение политики</dt><dd><strong>{trace.decision}</strong><p className="mt-1 text-muted">{result.privacy_summary}</p></dd>
-        <dt>Контроль модели и fallback</dt><dd>{trace.fallback_used ? `Использован локальный fallback (${trace.failure_stage ?? "этап"}: ${trace.rejection_reason ?? "ошибка"})` : "Валидация модели пройдена без fallback"}</dd>
+        <dt>Контроль модели и fallback</dt><dd>{trace.fallback_used
+          ? `Использован локальный fallback (${trace.failure_stage ?? "этап"}${trace.http_status ? ` · HTTP ${trace.http_status}` : ""}: ${trace.rejection_reason ? `${rejectionLabel[trace.rejection_reason] ?? trace.rejection_reason} [${trace.rejection_reason}]` : "ошибка"})`
+          : "Валидация модели пройдена без fallback"}</dd>
         <dt>Результат локальной подстановки</dt><dd>{trace.binding || "Нет данных"}</dd>
       </dl>
       <Status value={result.status} /><p className="whitespace-pre-wrap">{result.answer}</p>

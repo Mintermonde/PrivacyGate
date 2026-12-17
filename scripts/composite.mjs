@@ -79,6 +79,7 @@ const env = {
   CLOUD_PROVIDER: mode === 'ollama' ? 'ollama' : 'mock',
   CLOUD_MODEL: mode === 'ollama' ? 'qwen3:8b' : 'mock-v1',
   CLOUD_BASE_URL: mode === 'ollama' ? 'http://127.0.0.1:11434/v1' : '',
+  CLOUD_TIMEOUT_SECONDS: mode === 'ollama' ? '150' : '20',
 };
 
 const proc = spawn('target\\debug\\privacygate.exe', [], { env, stdio: 'ignore' });
@@ -103,7 +104,7 @@ try {
 
   const cases = [
     ['01-rev-orders-avg', 'Сколько составила общая выручка за сентябрь 2026 года? Укажи количество заказов и средний чек.', r => {
-      assert(r.status === 'ok' && !r.llm.fallback, `unexpected fallback/status: ${r.status}`);
+      assert(r.status === 'ok' && !r.llm.fallback, `unexpected fallback/status: ${r.status} stage=${r.trace.failure_stage} reason=${r.trace.rejection_reason} http=${r.trace.http_status}`);
       assert(r.structured_data.columns.length === 4 && r.structured_data.rows.length === 1, `expected 4-col row, got ${JSON.stringify(r.structured_data)}`);
       assert(r.structured_data.rows[0][0] === '2026-09', `bad period ${r.structured_data.rows[0]}`);
       assert(colVal(r.structured_data, 'выручка') === '4000.00', 'bad revenue');

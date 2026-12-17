@@ -17,6 +17,76 @@ pub enum ReasoningControl {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum SupportLevel {
+    Supported,
+    Unsupported,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CatalogRoute {
+    pub name: String,
+    pub prompt_per_million: Option<String>,
+    pub completion_per_million: Option<String>,
+    pub stores_data_in_russia: Option<bool>,
+    pub is_fz152_compliant: Option<bool>,
+    pub is_unofficial: Option<bool>,
+    pub max_tokens: bool,
+    pub max_completion_tokens: bool,
+    pub temperature: bool,
+    pub json_schema: SupportLevel,
+    pub json_object: SupportLevel,
+    pub reasoning: bool,
+    pub reasoning_efforts: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CatalogEntry {
+    pub id: String,
+    pub name: String,
+    pub curated: bool,
+    pub stores_data_in_russia: Option<bool>,
+    pub is_fz152_compliant: Option<bool>,
+    pub prompt_per_million: Option<String>,
+    pub completion_per_million: Option<String>,
+    pub max_tokens: bool,
+    pub max_completion_tokens: bool,
+    pub temperature: bool,
+    pub json_schema: SupportLevel,
+    pub json_object: SupportLevel,
+    pub reasoning: bool,
+    pub reasoning_efforts: Vec<String>,
+    pub routes: Vec<CatalogRoute>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RoutingOptions {
+    pub only_providers: Vec<String>,
+    pub allow_fallbacks: bool,
+    pub price_limit_enabled: bool,
+    pub max_prompt_rub: u32,
+    pub max_completion_rub: u32,
+    pub max_request_rub: u32,
+    pub data_residency_ru: bool,
+}
+
+impl Default for RoutingOptions {
+    fn default() -> Self {
+        Self {
+            only_providers: Vec::new(),
+            allow_fallbacks: false,
+            price_limit_enabled: true,
+            max_prompt_rub: 20,
+            max_completion_rub: 120,
+            max_request_rub: 0,
+            data_residency_ru: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RetentionPolicy {
     LocalOnly,
     ZeroDataRetention,
@@ -98,7 +168,7 @@ pub const REGISTRY: &[ProviderProfile] = &[
         reasoning_control: ReasoningControl::ReasoningEffortNone,
         supports_usage: true,
         default_timeout_secs: 30,
-        max_timeout_secs: 60,
+        max_timeout_secs: 300,
         retention_policy: RetentionPolicy::LocalOnly,
         privacy_notes: "Шлюз обращается к loopback. Используйте локальную модель и отключите облачные функции сервера.",
         compatibility_status: CompatibilityStatus::Verified,
@@ -238,11 +308,13 @@ pub const REGISTRY: &[ProviderProfile] = &[
         requires_api_key: true,
         auth_mode: AuthMode::Bearer,
         supported_models: &[
+            "google/gemini-3.5-flash-lite",
             "google/gemini-3.1-flash-lite",
+            "z-ai/glm-5.3-flash",
+            "z-ai/glm-4.7-flash",
             "openai/gpt-4o-mini",
-            "openai/gpt-4o",
         ],
-        default_model: "google/gemini-3.1-flash-lite",
+        default_model: "google/gemini-3.5-flash-lite",
         supports_tool_calling: true,
         supports_json_mode: true,
         supports_json_schema: true,
@@ -251,7 +323,7 @@ pub const REGISTRY: &[ProviderProfile] = &[
         default_timeout_secs: 60,
         max_timeout_secs: 60,
         retention_policy: RetentionPolicy::Unknown,
-        privacy_notes: "Для Flash Lite через Google Vertex Polza указывает хранение до 30 дней. Условия конечного провайдера программно не проверены.",
+        privacy_notes: "Условия хранения зависят от выбранного маршрута/провайдера в Polza.AI. Статус и место хранения проверяйте по карточке маршрута.",
         compatibility_status: CompatibilityStatus::ContractTested,
         supports_models_endpoint: true,
     },
@@ -420,4 +492,238 @@ pub const REGISTRY: &[ProviderProfile] = &[
 
 pub fn find_profile(id: &str) -> Option<&'static ProviderProfile> {
     REGISTRY.iter().find(|p| p.id == id)
+}
+
+fn route(
+    name: &str,
+    prompt_per_million: &str,
+    completion_per_million: &str,
+    efforts: &[&str],
+    schema: SupportLevel,
+) -> CatalogRoute {
+    CatalogRoute {
+        name: name.into(),
+        prompt_per_million: Some(prompt_per_million.into()),
+        completion_per_million: Some(completion_per_million.into()),
+        stores_data_in_russia: Some(false),
+        is_fz152_compliant: Some(false),
+        is_unofficial: Some(false),
+        max_tokens: true,
+        max_completion_tokens: false,
+        temperature: true,
+        json_schema: schema,
+        json_object: SupportLevel::Supported,
+        reasoning: !efforts.is_empty(),
+        reasoning_efforts: efforts.iter().map(|s| (*s).into()).collect(),
+    }
+}
+
+/// Curated Polza entries verified against `GET /api/v1/models?type=chat&include_providers=true&include_capabilities=true`.
+/// Used immediately offline and as baseline defaults until live catalog is refreshed.
+pub fn curated_catalog(profile_id: &str) -> Vec<CatalogEntry> {
+    if profile_id == "polza" {
+        return vec![
+            CatalogEntry {
+                id: "google/gemini-3.5-flash-lite".into(),
+                name: "Google: Gemini 3.5 Flash-Lite".into(),
+                curated: true,
+                stores_data_in_russia: Some(false),
+                is_fz152_compliant: Some(false),
+                prompt_per_million: Some("18.96".into()),
+                completion_per_million: Some("158.02".into()),
+                max_tokens: true,
+                max_completion_tokens: false,
+                temperature: true,
+                json_schema: SupportLevel::Supported,
+                json_object: SupportLevel::Supported,
+                reasoning: true,
+                reasoning_efforts: vec![
+                    "minimal".into(),
+                    "low".into(),
+                    "medium".into(),
+                    "high".into(),
+                ],
+                routes: vec![
+                    route(
+                        "google-ai-studio/flex",
+                        "18.96258000",
+                        "158.02150000",
+                        &["minimal", "low", "medium", "high"],
+                        SupportLevel::Supported,
+                    ),
+                    route(
+                        "google-vertex/global/flex",
+                        "18.96258000",
+                        "158.02150000",
+                        &["minimal", "low", "medium", "high"],
+                        SupportLevel::Supported,
+                    ),
+                    route(
+                        "google-ai-studio",
+                        "37.92516000",
+                        "316.04300000",
+                        &["minimal", "low", "medium", "high"],
+                        SupportLevel::Supported,
+                    ),
+                    route(
+                        "google-vertex/global",
+                        "37.92516000",
+                        "316.04300000",
+                        &["minimal", "low", "medium", "high"],
+                        SupportLevel::Supported,
+                    ),
+                ],
+            },
+            CatalogEntry {
+                id: "google/gemini-3.1-flash-lite".into(),
+                name: "Google: Gemini 3.1 Flash Lite".into(),
+                curated: true,
+                stores_data_in_russia: Some(false),
+                is_fz152_compliant: Some(false),
+                prompt_per_million: Some("15.80".into()),
+                completion_per_million: Some("94.81".into()),
+                max_tokens: true,
+                max_completion_tokens: false,
+                temperature: true,
+                json_schema: SupportLevel::Supported,
+                json_object: SupportLevel::Supported,
+                reasoning: true,
+                reasoning_efforts: vec![
+                    "none".into(),
+                    "minimal".into(),
+                    "low".into(),
+                    "medium".into(),
+                    "high".into(),
+                ],
+                routes: vec![
+                    route(
+                        "google-ai-studio/flex",
+                        "15.80215000",
+                        "94.81290000",
+                        &["none", "minimal", "low", "medium", "high"],
+                        SupportLevel::Supported,
+                    ),
+                    route(
+                        "google-vertex/global/flex",
+                        "15.80215000",
+                        "94.81290000",
+                        &["none", "minimal", "low", "medium", "high"],
+                        SupportLevel::Supported,
+                    ),
+                    route(
+                        "google-ai-studio",
+                        "31.60430000",
+                        "189.62580000",
+                        &["none", "minimal", "low", "medium", "high"],
+                        SupportLevel::Supported,
+                    ),
+                    route(
+                        "google-vertex/global",
+                        "31.60430000",
+                        "189.62580000",
+                        &["none", "minimal", "low", "medium", "high"],
+                        SupportLevel::Supported,
+                    ),
+                ],
+            },
+            CatalogEntry {
+                id: "z-ai/glm-5.3-flash".into(),
+                name: "Z.ai: GLM 5.3 Flash".into(),
+                curated: true,
+                stores_data_in_russia: Some(false),
+                is_fz152_compliant: Some(false),
+                prompt_per_million: Some("18.33".into()),
+                completion_per_million: Some("61.12".into()),
+                max_tokens: true,
+                max_completion_tokens: false,
+                temperature: true,
+                json_schema: SupportLevel::Supported,
+                json_object: SupportLevel::Supported,
+                reasoning: true,
+                reasoning_efforts: vec!["low".into(), "high".into(), "max".into()],
+                routes: vec![
+                    route(
+                        "z-ai/fp8",
+                        "18.33468000",
+                        "61.11560000",
+                        &["low", "high", "max"],
+                        SupportLevel::Supported,
+                    ),
+                    route(
+                        "fireworks",
+                        "18.33468000",
+                        "61.11560000",
+                        &["low", "high", "max"],
+                        SupportLevel::Supported,
+                    ),
+                    route(
+                        "together",
+                        "18.33468000",
+                        "61.11560000",
+                        &["low", "high", "max"],
+                        SupportLevel::Supported,
+                    ),
+                ],
+            },
+            CatalogEntry {
+                id: "z-ai/glm-4.7-flash".into(),
+                name: "Z.AI: GLM 4.7 Flash".into(),
+                curated: true,
+                stores_data_in_russia: Some(false),
+                is_fz152_compliant: Some(false),
+                prompt_per_million: Some("7.39".into()),
+                completion_per_million: Some("48.89".into()),
+                max_tokens: true,
+                max_completion_tokens: false,
+                temperature: true,
+                json_schema: SupportLevel::Supported,
+                json_object: SupportLevel::Supported,
+                reasoning: false,
+                reasoning_efforts: Vec::new(),
+                routes: vec![route(
+                    "cloudflare",
+                    "7.39498760",
+                    "48.89248000",
+                    &[],
+                    SupportLevel::Supported,
+                )],
+            },
+        ];
+    }
+    let Some(profile) = find_profile(profile_id) else {
+        return Vec::new();
+    };
+    profile
+        .supported_models
+        .iter()
+        .map(|id| CatalogEntry {
+            id: (*id).into(),
+            name: (*id).into(),
+            curated: true,
+            stores_data_in_russia: None,
+            is_fz152_compliant: None,
+            prompt_per_million: None,
+            completion_per_million: None,
+            max_tokens: profile.id == "ollama",
+            max_completion_tokens: profile.id != "ollama",
+            temperature: true,
+            json_schema: if profile.supports_json_schema {
+                SupportLevel::Supported
+            } else {
+                SupportLevel::Unknown
+            },
+            json_object: if profile.supports_json_mode {
+                SupportLevel::Supported
+            } else {
+                SupportLevel::Unknown
+            },
+            reasoning: profile.reasoning_control != ReasoningControl::None,
+            reasoning_efforts: match profile.reasoning_control {
+                ReasoningControl::ReasoningEffortNone => vec!["none".into()],
+                ReasoningControl::PolzaFlashMinimal => vec!["minimal".into()],
+                ReasoningControl::None => Vec::new(),
+            },
+            routes: Vec::new(),
+        })
+        .collect()
 }

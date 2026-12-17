@@ -242,6 +242,7 @@ mod tests {
             min_group: 5,
             temperature_zero: true,
             custom_admin_approved: false,
+            routing: Default::default(),
         })
         .await
         .unwrap();
@@ -256,6 +257,7 @@ mod tests {
             dataset: Default::default(),
             report: Default::default(),
             scopes: Default::default(),
+            polza_catalog: Default::default(),
         });
         let session = Arc::new(Session::new("synthetic", 8787));
         let api = routes(app, "synthetic".into(), session.clone());

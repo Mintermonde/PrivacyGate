@@ -21,7 +21,7 @@ async fn polza_public_catalog() {
         Box::leak(Box::new(profile)),
         url,
         None,
-        Duration::from_secs(60),
+        Duration::from_secs(10),
         0,
         false,
     )
@@ -33,7 +33,17 @@ async fn polza_public_catalog() {
         .list_models(&journal)
         .await
         .unwrap();
-    assert!(models.iter().any(|m| m == "google/gemini-3.1-flash-lite"));
+    assert!(
+        models
+            .iter()
+            .any(|m| m.id == "google/gemini-3.5-flash-lite")
+    );
+    assert!(
+        models
+            .iter()
+            .any(|m| m.id == "google/gemini-3.1-flash-lite")
+    );
+    assert!(models.iter().any(|m| m.id == "z-ai/glm-5.3-flash"));
 }
 
 #[tokio::test]
@@ -45,7 +55,7 @@ async fn polza_flash_contract() {
     if let CloudProvider::Remote(remote) = &mut gw.provider {
         remote.profile = profile;
     }
-    gw.model = profile.default_model.to_owned();
+    gw.model = "google/gemini-3.1-flash-lite".to_owned();
     Mock::given(method("POST")).respond_with(|req:&wiremock::Request|{
         let body:Value=serde_json::from_slice(&req.body).unwrap();
         let token=&body["response_format"]["json_schema"]["schema"]["properties"]["fact_0"]["enum"][0];
@@ -63,9 +73,10 @@ async fn polza_flash_contract() {
     assert_eq!(body["model"], "google/gemini-3.1-flash-lite");
     assert_eq!(body["reasoning"]["effort"], "minimal");
     assert_eq!(body["provider"]["allow_fallbacks"], false);
+    assert_eq!(body["provider"]["require_parameters"], true);
     assert_eq!(
         body["provider"]["only"],
-        json!(["google-vertex/global/flex"])
+        json!(["google-ai-studio/flex", "google-vertex/global/flex"])
     );
     assert_eq!(body["response_format"]["json_schema"]["strict"], true);
     assert_eq!(body["max_tokens"], 256);
@@ -133,7 +144,8 @@ async fn every_cloud_contract_on_loopback() {
         let catalog = Mock::given(method("GET")).and(path("/v1/models"));
         let catalog = if profile.id == "polza" {
             catalog.and(|req: &wiremock::Request| {
-                !req.headers.contains_key("authorization") && req.url.query() == Some("type=chat")
+                !req.headers.contains_key("authorization")
+                    && req.url.query().is_some_and(|q| q.starts_with("type=chat"))
             })
         } else {
             catalog.and(header("Authorization", "Bearer synthetic-test-key"))
@@ -183,6 +195,7 @@ impl Gateway {
             catalog: Default::default(),
             provider: CloudProvider::Remote(provider),
             model: "gpt-4.1-mini".into(),
+            routing: Default::default(),
             min_group: 5,
             journal: Journal(dir.into()),
             timeout_secs: 2,
@@ -246,6 +259,7 @@ async fn runtime_selection_does_not_trust_free_form_metadata_or_client_approval(
         min_group: 5,
         temperature_zero: true,
         custom_admin_approved: true,
+        routing: Default::default(),
     };
     assert!(
         gw.reconfigure(cfg.clone())
@@ -457,6 +471,7 @@ async fn mock_has_no_audit_file() {
         catalog: Default::default(),
         provider: CloudProvider::Mock(MockProvider),
         model: "mock-v1".into(),
+        routing: Default::default(),
         journal: Journal(dir.0.clone()),
         min_group: 5,
         timeout_secs: 5,
@@ -540,6 +555,7 @@ async fn mock_and_policy_decisions_are_not_counted_as_network_attempts() {
         catalog: Default::default(),
         provider: CloudProvider::Mock(MockProvider),
         model: "mock-v1".into(),
+        routing: Default::default(),
         journal: Journal(dir.0.clone()),
         min_group: 5,
         timeout_secs: 5,
@@ -788,4 +804,158 @@ async fn invalid_structured_llm_response_and_duplicate_fact_reference_are_reject
         classify_error(&err_dup_token),
         "duplicate_or_missing_fact" | "unknown_predicate"
     ));
+}
+
+#[tokio::test]
+async fn polza_glm_and_routing_adapt_parameters_without_lock() {
+    let server = MockServer::start().await;
+    let dir = Scratch::new();
+    let mut gw = Gateway::for_test(&server, &dir.0, 0);
+    let profile = find_profile("polza").unwrap();
+    if let CloudProvider::Remote(remote) = &mut gw.provider {
+        remote.profile = profile;
+    }
+    gw.model = "z-ai/glm-5.3-flash".to_owned();
+    Mock::given(method("POST"))
+        .respond_with(|req: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            let token =
+                &body["response_format"]["json_schema"]["schema"]["properties"]["fact_0"]["enum"][0];
+            completion(json!({"order":[0],"fact_0":token,"presentation":"SummaryFirst","relation":"SingleSummary"}))
+        })
+        .mount(&server)
+        .await;
+    gw.test_connection().await.unwrap();
+    let wire = server.received_requests().await.unwrap();
+    let body: Value = serde_json::from_slice(&wire[0].body).unwrap();
+    // GLM 5.3 Flash does NOT support "minimal" reasoning effort; must omit reasoning & NOT lock google-vertex/global/flex.
+    assert_eq!(body["model"], "z-ai/glm-5.3-flash");
+    assert!(body.get("reasoning").is_none());
+    assert_eq!(body["max_tokens"], 960);
+    assert_eq!(body["provider"]["allow_fallbacks"], false);
+    assert_eq!(body["provider"]["require_parameters"], true);
+    let only: Vec<String> = serde_json::from_value(body["provider"]["only"].clone()).unwrap();
+    assert!(!only.is_empty());
+    assert!(!only.contains(&"google-vertex/global/flex".to_owned()));
+}
+
+#[tokio::test]
+async fn http_error_codes_are_safely_classified_without_raw_body_leakage() {
+    let server = MockServer::start().await;
+    let dir = Scratch::new();
+    let gw = Gateway::for_test(&server, &dir.0, 0);
+    let cases = [
+        (
+            400,
+            json!({"error":{"message":"invalid reasoning_effort: sensitive-raw-text"}}),
+            "incompatible_parameter",
+        ),
+        (
+            401,
+            json!({"error":{"message":"bad key sk-secret-raw"}}),
+            "auth_failed",
+        ),
+        (
+            402,
+            json!({"error":{"message":"insufficient balance"}}),
+            "insufficient_balance",
+        ),
+        (
+            403,
+            json!({"error":{"message":"forbidden raw details"}}),
+            "access_forbidden",
+        ),
+        (
+            404,
+            json!({"error":{"message":"model not found"}}),
+            "model_unavailable",
+        ),
+        (
+            429,
+            json!({"error":{"message":"rate limit raw"}}),
+            "rate_limited",
+        ),
+        (
+            503,
+            json!({"error":{"message":"no provider available for google-vertex/global/flex"}}),
+            "route_unavailable",
+        ),
+    ];
+    for (status, body, expected_code) in cases {
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(status).set_body_json(body))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        let err = gw.plan(Uuid::new_v4(), &[Revenue]).await.unwrap_err();
+        assert_eq!(classify_error(&err), expected_code);
+        assert_eq!(extract_http_status(&err), Some(status));
+        let rendered = format!("{err:?}");
+        assert!(!rendered.contains("sensitive-raw-text"));
+        assert!(!rendered.contains("sk-secret-raw"));
+        assert!(!rendered.contains("forbidden raw details"));
+    }
+    let audit = gw.audit().await.unwrap();
+    assert!(!audit.contains("sensitive-raw-text"));
+    assert!(!audit.contains("sk-secret-raw"));
+    assert!(audit.contains("\"error_code\":\"route_unavailable\""));
+    assert!(audit.contains("\"http_status\":503"));
+}
+
+#[tokio::test]
+async fn catalog_rejects_unstructured_model_and_preserves_capabilities() {
+    let bytes = json!({
+        "data": [
+            {
+                "id": "z-ai/glm-5.3-flash",
+                "name": "Z.ai: GLM 5.3 Flash",
+                "supported_parameters": ["max_tokens","temperature","response_format","structured_outputs","reasoning","reasoning_effort"],
+                "top_provider": {
+                    "name": "z-ai/fp8",
+                    "pricing": {"prompt_per_million": "18.33", "completion_per_million": "61.12"},
+                    "capabilities": {
+                        "json_schema_strict": {"status": "supported"},
+                        "json_object": {"status": "supported"},
+                        "reasoning_effort": {"status": "supported", "values": ["max","high","low"]}
+                    }
+                },
+                "providers": []
+            },
+            {
+                "id": "z-ai/glm-4.5v",
+                "name": "Z.AI: GLM 4.5V",
+                "supported_parameters": ["max_tokens","temperature"],
+                "providers": []
+            }
+        ]
+    })
+    .to_string()
+    .into_bytes();
+    let entries = provider::parse_catalog_response(&bytes, None, "polza").unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].json_schema, SupportLevel::Supported);
+    assert_eq!(entries[1].json_schema, SupportLevel::Unsupported);
+    assert_eq!(entries[1].json_object, SupportLevel::Unsupported);
+
+    let cfg = GatewayConfig {
+        provider_id: "polza".into(),
+        base_url: None,
+        model: Some("z-ai/glm-4.5v".into()),
+        api_key: Some("synthetic-test-key".into()),
+        timeout_secs: 20,
+        retries: 0,
+        min_group: 5,
+        temperature_zero: true,
+        custom_admin_approved: false,
+        routing: RoutingOptions::default(),
+    };
+    let dir = Scratch::new();
+    let server = MockServer::start().await;
+    let gw = Gateway::for_test(&server, &dir.0, 0);
+    let err = gw
+        .reconfigure_with_catalog(cfg, &entries)
+        .await
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("structured JSON output"));
 }

@@ -1,6 +1,8 @@
 use crate::{
     GatewayCallStats, Journal, Phase, ValidatedPayload, decode,
-    registry::{AuthMode, ProviderProfile},
+    registry::{
+        AuthMode, CatalogEntry, CatalogRoute, ProviderProfile, SupportLevel, curated_catalog,
+    },
 };
 use anyhow::{Result, bail, ensure};
 use reqwest::{Client, Response, StatusCode, Url};
@@ -16,6 +18,81 @@ use uuid::Uuid;
 
 const RESPONSE_LIMIT: usize = 32 * 1024;
 const MODELS_LIMIT: usize = 512 * 1024;
+const POLZA_MODELS_LIMIT: usize = 8 * 1024 * 1024;
+const ERROR_SNIFF_LIMIT: usize = 4 * 1024;
+
+fn classify_http_failure(status: StatusCode, snippet: &[u8]) -> &'static str {
+    let text = std::str::from_utf8(snippet)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match status {
+        StatusCode::UNAUTHORIZED => "auth_failed",
+        StatusCode::PAYMENT_REQUIRED => {
+            if text.contains("max_price") || text.contains("price limit") {
+                "price_limit_exceeded"
+            } else {
+                "insufficient_balance"
+            }
+        }
+        StatusCode::FORBIDDEN => "access_forbidden",
+        StatusCode::TOO_MANY_REQUESTS => "rate_limited",
+        StatusCode::NOT_FOUND => {
+            if text.contains("provider") || text.contains("route") || text.contains("fallback") {
+                "route_unavailable"
+            } else {
+                "model_unavailable"
+            }
+        }
+        StatusCode::SERVICE_UNAVAILABLE => {
+            if text.contains("max_price") || text.contains("price") {
+                "price_limit_exceeded"
+            } else {
+                "route_unavailable"
+            }
+        }
+        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => {
+            if text.contains("max_price")
+                || text.contains("price_limit")
+                || text.contains("price limit")
+            {
+                "price_limit_exceeded"
+            } else if text.contains("no endpoints")
+                || text.contains("no provider")
+                || text.contains("allow_fallbacks")
+                || text.contains("data_residency")
+                || (text.contains("provider")
+                    && (text.contains("unavailable")
+                        || text.contains("not found")
+                        || text.contains("disabled")))
+            {
+                "route_unavailable"
+            } else if text.contains("model")
+                && (text.contains("not found")
+                    || text.contains("unknown")
+                    || text.contains("unavailable")
+                    || text.contains("does not exist"))
+            {
+                "model_unavailable"
+            } else if text.contains("reasoning")
+                || text.contains("response_format")
+                || text.contains("json_schema")
+                || text.contains("structured_outputs")
+                || text.contains("max_tokens")
+                || text.contains("max_completion_tokens")
+                || text.contains("temperature")
+                || text.contains("unsupported")
+                || text.contains("invalid parameter")
+                || text.contains("unrecognized")
+            {
+                "incompatible_parameter"
+            } else {
+                "provider_error"
+            }
+        }
+        s if s.is_server_error() => "provider_http_5xx",
+        _ => "provider_error",
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct CompletionMeta {
@@ -287,7 +364,10 @@ impl OpenAiCompatible {
 
     fn models_destination(&self) -> String {
         if self.profile.id == "polza" {
-            return format!("{}/models?type=chat", self.base_url);
+            return format!(
+                "{}/models?type=chat&include_providers=true&include_capabilities=true",
+                self.base_url
+            );
         }
         format!("{}/models", self.base_url)
     }
@@ -347,11 +427,11 @@ impl OpenAiCompatible {
             let limit = if body.is_some() {
                 RESPONSE_LIMIT
             } else if self.profile.id == "polza" {
-                4 * 1024 * 1024
+                POLZA_MODELS_LIMIT
             } else {
                 MODELS_LIMIT
             };
-            let (retry, bytes) = tokio::spawn(async move {
+            let (retry, outcome) = tokio::spawn(async move {
                 let result = request.send().await;
                 let status = result.as_ref().ok().map(|r| r.status().as_u16());
                 let retry = match &result {
@@ -364,32 +444,47 @@ impl OpenAiCompatible {
                     }
                     Err(e) => e.is_timeout() || e.is_connect(),
                 };
-                let bytes = match result {
-                    Ok(r) if r.status() == StatusCode::OK => read_limited(r, limit).await,
-                    _ => Err(anyhow::anyhow!("provider request failed")),
-                };
-                log.finish(id, audit_id, provider, &url, status, bytes.is_ok())
+                let outcome: std::result::Result<Vec<u8>, (&'static str, Option<u16>)> =
+                    match result {
+                        Ok(r) if r.status() == StatusCode::OK => read_limited(r, limit)
+                            .await
+                            .map_err(|_| ("provider_error", status)),
+                        Ok(r) => {
+                            let st = r.status();
+                            let snippet =
+                                read_limited(r, ERROR_SNIFF_LIMIT).await.unwrap_or_default();
+                            Err((classify_http_failure(st, &snippet), Some(st.as_u16())))
+                        }
+                        Err(e) => {
+                            let code = if e.is_timeout() {
+                                "provider_timeout"
+                            } else {
+                                "provider_error"
+                            };
+                            Err((code, None))
+                        }
+                    };
+                let audit_outcome = outcome.as_ref().map(|_| ()).map_err(|(c, _)| *c);
+                log.finish(id, audit_id, provider, &url, status, audit_outcome)
                     .await?;
-                Ok::<_, anyhow::Error>((retry, bytes))
+                Ok::<_, anyhow::Error>((retry, outcome))
             })
             .await
             .map_err(|_| anyhow::anyhow!("transport interrupted"))??;
-            stats.responses += u64::from(bytes.is_ok());
-            if !retry {
-                return bytes;
+            stats.responses += u64::from(outcome.is_ok());
+            if !retry || attempt == self.retries {
+                return outcome.map_err(|(code, status)| {
+                    let st = status.map_or_else(|| "none".to_owned(), |s| s.to_string());
+                    anyhow::anyhow!("provider_http:{code}:{st}")
+                });
             }
         }
-        bail!("provider unavailable")
+        bail!("provider_http:route_unavailable:none")
     }
 
-    pub async fn list_models(&self, journal: &Journal) -> Result<Vec<String>> {
+    pub async fn list_models(&self, journal: &Journal) -> Result<Vec<CatalogEntry>> {
         if !self.profile.supports_models_endpoint {
-            return Ok(self
-                .profile
-                .supported_models
-                .iter()
-                .map(|s| (*s).to_owned())
-                .collect());
+            return Ok(curated_catalog(self.profile.id));
         }
         let bytes = self
             .send(
@@ -399,29 +494,254 @@ impl OpenAiCompatible {
                 &mut GatewayCallStats::default(),
             )
             .await?;
-        #[derive(Deserialize)]
-        struct ModelsList {
-            data: Vec<ModelEntry>,
-        }
-        #[derive(Deserialize)]
-        struct ModelEntry {
-            id: String,
-        }
-        let list: ModelsList =
-            serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid models list"))?;
-        Ok(list
-            .data
-            .into_iter()
-            .map(|m| m.id)
-            .filter(|m| {
-                crate::valid_model_id(m)
-                    && !self
-                        .key
-                        .as_ref()
-                        .is_some_and(|k| m.contains(k.expose_secret()))
-            })
-            .collect())
+        parse_catalog_response(
+            &bytes,
+            self.key.as_ref().map(ExposeSecret::expose_secret),
+            self.profile.id,
+        )
     }
+}
+
+#[derive(Deserialize)]
+struct RawCatalog {
+    data: Vec<RawModel>,
+}
+
+#[derive(Deserialize)]
+struct RawModel {
+    id: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    is_fz152_compliant: Option<bool>,
+    #[serde(default)]
+    stores_data_in_russia: Option<bool>,
+    #[serde(default)]
+    supported_parameters: Vec<String>,
+    #[serde(default)]
+    top_provider: Option<RawProvider>,
+    #[serde(default)]
+    providers: Vec<RawProvider>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawProvider {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    is_fz152_compliant: Option<bool>,
+    #[serde(default)]
+    stores_data_in_russia: Option<bool>,
+    #[serde(default)]
+    is_unofficial: Option<bool>,
+    #[serde(default)]
+    pricing: Option<RawPricing>,
+    #[serde(default)]
+    supported_parameters: Vec<String>,
+    #[serde(default)]
+    capabilities: std::collections::BTreeMap<String, RawCapability>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawPricing {
+    #[serde(default)]
+    prompt_per_million: Option<String>,
+    #[serde(default)]
+    completion_per_million: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawCapability {
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    values: Vec<String>,
+}
+
+fn cap_level(
+    caps: &std::collections::BTreeMap<String, RawCapability>,
+    cap_key: &str,
+    params: &[String],
+    param_key: &str,
+) -> SupportLevel {
+    if let Some(c) = caps.get(cap_key)
+        && let Some(st) = c.status.as_deref()
+    {
+        return match st {
+            "supported" => SupportLevel::Supported,
+            "rejected" | "unsupported" | "ignored" => SupportLevel::Unsupported,
+            _ => SupportLevel::Unknown,
+        };
+    }
+    if !params.is_empty() {
+        if params.iter().any(|p| p == param_key) {
+            return SupportLevel::Supported;
+        }
+        return SupportLevel::Unsupported;
+    }
+    SupportLevel::Unknown
+}
+
+fn parse_route(p: &RawProvider, fallback_params: &[String]) -> CatalogRoute {
+    let params = if p.supported_parameters.is_empty() {
+        fallback_params
+    } else {
+        &p.supported_parameters
+    };
+    let json_schema = cap_level(
+        &p.capabilities,
+        "json_schema_strict",
+        params,
+        "structured_outputs",
+    );
+    let json_object = cap_level(&p.capabilities, "json_object", params, "response_format");
+    let reasoning = params
+        .iter()
+        .any(|x| x == "reasoning" || x == "reasoning_effort")
+        || p.capabilities.contains_key("reasoning_effort");
+    let reasoning_efforts = p
+        .capabilities
+        .get("reasoning_effort")
+        .map(|c| c.values.clone())
+        .unwrap_or_default();
+    CatalogRoute {
+        name: p.name.clone().unwrap_or_default(),
+        prompt_per_million: p
+            .pricing
+            .as_ref()
+            .and_then(|x| x.prompt_per_million.clone()),
+        completion_per_million: p
+            .pricing
+            .as_ref()
+            .and_then(|x| x.completion_per_million.clone()),
+        stores_data_in_russia: p.stores_data_in_russia,
+        is_fz152_compliant: p.is_fz152_compliant,
+        is_unofficial: p.is_unofficial,
+        max_tokens: params.is_empty() || params.iter().any(|x| x == "max_tokens"),
+        max_completion_tokens: params.iter().any(|x| x == "max_completion_tokens"),
+        temperature: params.is_empty() || params.iter().any(|x| x == "temperature"),
+        json_schema,
+        json_object,
+        reasoning,
+        reasoning_efforts,
+    }
+}
+
+pub(super) fn parse_catalog_response(
+    bytes: &[u8],
+    secret: Option<&str>,
+    profile_id: &str,
+) -> Result<Vec<CatalogEntry>> {
+    let list: RawCatalog =
+        serde_json::from_slice(bytes).map_err(|_| anyhow::anyhow!("invalid models list"))?;
+    let mut entries = Vec::with_capacity(list.data.len());
+    for raw in list.data {
+        if !crate::valid_model_id(&raw.id) || secret.is_some_and(|k| raw.id.contains(k)) {
+            continue;
+        }
+        let routes: Vec<CatalogRoute> = raw
+            .providers
+            .iter()
+            .filter(|p| {
+                p.name
+                    .as_deref()
+                    .is_some_and(crate::privacy::valid_route_id)
+            })
+            .map(|p| parse_route(p, &raw.supported_parameters))
+            .collect();
+        let top = raw.top_provider.as_ref();
+        let top_params = top
+            .filter(|t| !t.supported_parameters.is_empty())
+            .map(|t| t.supported_parameters.as_slice())
+            .unwrap_or(&raw.supported_parameters);
+        let empty_caps = Default::default();
+        let top_caps = top.map(|t| &t.capabilities).unwrap_or(&empty_caps);
+
+        let any_schema = routes
+            .iter()
+            .any(|r| r.json_schema == SupportLevel::Supported);
+        let all_schema_unsupported = !routes.is_empty()
+            && routes
+                .iter()
+                .all(|r| r.json_schema == SupportLevel::Unsupported);
+        let mut json_schema = cap_level(
+            top_caps,
+            "json_schema_strict",
+            top_params,
+            "structured_outputs",
+        );
+        if any_schema {
+            json_schema = SupportLevel::Supported;
+        } else if all_schema_unsupported {
+            json_schema = SupportLevel::Unsupported;
+        }
+
+        let any_json = routes
+            .iter()
+            .any(|r| r.json_object == SupportLevel::Supported);
+        let mut json_object = cap_level(top_caps, "json_object", top_params, "response_format");
+        if any_json {
+            json_object = SupportLevel::Supported;
+        }
+
+        let mut efforts = top_caps
+            .get("reasoning_effort")
+            .map(|c| c.values.clone())
+            .unwrap_or_default();
+        if efforts.is_empty()
+            && let Some(r) = routes.iter().find(|r| !r.reasoning_efforts.is_empty())
+        {
+            efforts = r.reasoning_efforts.clone();
+        }
+        let max_tokens = if top_params.is_empty() {
+            profile_id == "ollama" || profile_id == "polza"
+        } else {
+            top_params.iter().any(|x| x == "max_tokens")
+        };
+        let max_completion_tokens = if top_params.is_empty() {
+            profile_id != "ollama" && profile_id != "polza"
+        } else {
+            top_params.iter().any(|x| x == "max_completion_tokens")
+        };
+        let temperature = top_params.is_empty() || top_params.iter().any(|x| x == "temperature");
+        let reasoning = top_params
+            .iter()
+            .any(|x| x == "reasoning" || x == "reasoning_effort")
+            || !efforts.is_empty();
+
+        let display = raw
+            .name
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| raw.id.clone());
+        entries.push(CatalogEntry {
+            id: raw.id,
+            name: display,
+            curated: false,
+            stores_data_in_russia: raw.stores_data_in_russia,
+            is_fz152_compliant: raw.is_fz152_compliant,
+            prompt_per_million: top
+                .and_then(|t| t.pricing.as_ref())
+                .and_then(|p| p.prompt_per_million.clone())
+                .or_else(|| routes.first().and_then(|r| r.prompt_per_million.clone())),
+            completion_per_million: top
+                .and_then(|t| t.pricing.as_ref())
+                .and_then(|p| p.completion_per_million.clone())
+                .or_else(|| {
+                    routes
+                        .first()
+                        .and_then(|r| r.completion_per_million.clone())
+                }),
+            max_tokens,
+            max_completion_tokens,
+            temperature,
+            json_schema,
+            json_object,
+            reasoning,
+            reasoning_efforts: efforts,
+            routes,
+        });
+    }
+    Ok(entries)
 }
 
 impl CloudProvider {
@@ -453,9 +773,9 @@ impl CloudProvider {
         }
     }
 
-    pub async fn list_models(&self, journal: &Journal) -> Result<Vec<String>> {
+    pub async fn list_models(&self, journal: &Journal) -> Result<Vec<CatalogEntry>> {
         match self {
-            Self::Mock(_) => Ok(vec!["mock-v1".into()]),
+            Self::Mock(_) => Ok(curated_catalog("mock")),
             Self::Remote(remote) => remote.list_models(journal).await,
         }
     }

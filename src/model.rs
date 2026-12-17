@@ -33,6 +33,8 @@ pub struct Trace {
     #[serde(default)]
     pub failure_stage: Option<String>,
     #[serde(default)]
+    pub http_status: Option<u16>,
+    #[serde(default)]
     pub rejection_reason: Option<String>,
     #[serde(default)]
     pub fallback_used: bool,

@@ -15,7 +15,7 @@ mod standalone;
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Path, Request, State},
+    extract::{DefaultBodyLimit, Path, Query, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -24,7 +24,7 @@ use axum::{
 use chrono::NaiveDate;
 use gateway::{
     ConnectionTestResult, Gateway, GatewayConfig, GatewayStatus,
-    registry::{ProviderProfile, REGISTRY},
+    registry::{CatalogEntry, ProviderProfile, REGISTRY, RoutingOptions, curated_catalog},
 };
 use model::*;
 use secrecy::{ExposeSecret, SecretString};
@@ -46,6 +46,7 @@ struct App {
     dataset: PathBuf,
     report: RwLock<Option<benchmark::Report>>,
     scopes: tokio::sync::Mutex<Vec<engine::ScopeFingerprint>>,
+    polza_catalog: RwLock<Vec<CatalogEntry>>,
 }
 type Shared = Arc<App>;
 type Api<T> = Result<Json<T>, StatusCode>;
@@ -158,6 +159,8 @@ struct ProvidersState {
     restore_failed: bool,
     persistent: bool,
     registry: &'static [ProviderProfile],
+    catalog: Vec<CatalogEntry>,
+    polza_catalog: Vec<CatalogEntry>,
 }
 
 #[derive(serde::Deserialize)]
@@ -171,16 +174,26 @@ struct SelectProvider {
     retries: Option<u8>,
     temperature_zero: Option<bool>,
     custom_admin_approved: Option<bool>,
+    #[serde(default)]
+    routing: Option<RoutingOptions>,
 }
 
 async fn providers_get(State(app): State<Shared>) -> Json<ProvidersState> {
     let gw = app.gateway.read().await;
+    let cached_polza = app.polza_catalog.read().await;
+    let polza_catalog = if cached_polza.is_empty() {
+        curated_catalog("polza")
+    } else {
+        cached_polza.clone()
+    };
     Json(ProvidersState {
         active: gw.status(),
         restore_failed: app.restore_failed,
         persistent: cfg!(windows),
         connected: app.saved.lock().await.iter().map(Gateway::status).collect(),
         registry: REGISTRY,
+        catalog: gw.catalog_snapshot(),
+        polza_catalog,
     })
 }
 
@@ -212,6 +225,7 @@ async fn providers_select(
         min_group,
         temperature_zero: input.temperature_zero.unwrap_or(true),
         custom_admin_approved: input.custom_admin_approved == Some(true),
+        routing: input.routing.unwrap_or_default(),
     };
     let storage_error = |_| {
         (
@@ -222,12 +236,20 @@ async fn providers_select(
         )
     };
     app.store.reuse_key(&mut cfg).map_err(storage_error)?;
-    let next = active.reconfigure(cfg.clone()).await.map_err(|e| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-    })?;
+    let extra = if cfg.provider_id == "polza" {
+        app.polza_catalog.read().await.clone()
+    } else {
+        Vec::new()
+    };
+    let next = active
+        .reconfigure_with_catalog(cfg.clone(), &extra)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
     app.store.select(&next, Some(&cfg)).map_err(storage_error)?;
     let mut saved = app.saved.lock().await;
     saved.retain(|g| !same_model(g, &next));
@@ -296,16 +318,28 @@ async fn providers_test(
     let gw = app.gateway.read().await;
     check_revision(&gw, &headers).map_err(provider_busy)?;
     gw.test_connection().await.map(Json).map_err(|e| {
+        let code = gateway::classify_error(&e);
+        let http_status = gateway::extract_http_status(&e);
         (
             StatusCode::BAD_GATEWAY,
-            Json(serde_json::json!({ "error": e.to_string() })),
+            Json(serde_json::json!({
+                "error": gateway::safe_error_message(code, http_status),
+                "code": code,
+                "http_status": http_status
+            })),
         )
     })
+}
+
+#[derive(serde::Deserialize, Default)]
+struct ModelsQuery {
+    provider_id: Option<String>,
 }
 
 async fn providers_models(
     State(app): State<Shared>,
     headers: HeaderMap,
+    Query(query): Query<ModelsQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let _guard = app
         .report
@@ -313,15 +347,50 @@ async fn providers_models(
         .map_err(|_| provider_busy(StatusCode::CONFLICT))?;
     let gw = app.gateway.read().await;
     check_revision(&gw, &headers).map_err(provider_busy)?;
-    let models = gw.list_models().await.map_err(|e| {
+    if query.provider_id.as_deref() == Some("polza") && gw.provider() != "polza" {
+        let catalog = Gateway::fetch_public_polza_catalog().await.map_err(|e| {
+            let code = gateway::classify_error(&e);
+            let http_status = gateway::extract_http_status(&e);
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({
+                    "error": gateway::safe_error_message(code, http_status),
+                    "code": code,
+                    "http_status": http_status
+                })),
+            )
+        })?;
+        *app.polza_catalog.write().await = catalog.clone();
+        let models: Vec<String> = catalog.iter().map(|c| c.id.clone()).collect();
+        return Ok(Json(serde_json::json!({
+            "models": models,
+            "catalog": catalog,
+            "provider": "polza",
+            "base_url": "https://polza.ai/api/v1"
+        })));
+    }
+    let catalog = gw.list_catalog().await.map_err(|e| {
+        let code = gateway::classify_error(&e);
+        let http_status = gateway::extract_http_status(&e);
         (
             StatusCode::BAD_GATEWAY,
-            Json(serde_json::json!({ "error": e.to_string() })),
+            Json(serde_json::json!({
+                "error": gateway::safe_error_message(code, http_status),
+                "code": code,
+                "http_status": http_status
+            })),
         )
     })?;
-    Ok(Json(
-        serde_json::json!({ "models": models,"provider":gw.provider(),"base_url":gw.status().base_url }),
-    ))
+    if gw.provider() == "polza" {
+        *app.polza_catalog.write().await = catalog.clone();
+    }
+    let models: Vec<String> = catalog.iter().map(|c| c.id.clone()).collect();
+    Ok(Json(serde_json::json!({
+        "models": models,
+        "catalog": catalog,
+        "provider": gw.provider(),
+        "base_url": gw.status().base_url
+    })))
 }
 
 #[utoipa::path(post,path="/api/chat/query",request_body=Question,responses((status=200,body=LocalAnswer),(status=400,description="Некорректный запрос")))]
@@ -647,6 +716,7 @@ async fn backend(
         history,
         report: RwLock::new(None),
         scopes: tokio::sync::Mutex::new(Vec::new()),
+        polza_catalog: RwLock::new(Vec::new()),
     });
     let port = env::var("PRIVACYGATE_PORT")
         .unwrap_or_else(|_| "8787".into())

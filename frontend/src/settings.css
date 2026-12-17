@@ -100,8 +100,10 @@
   background-color: var(--hover); color: var(--ink); margin: 0;
 }
 .tools option { background: var(--surface); }
-.tools .setting-line > :is(select,input:not([type=checkbox]),.model-field) { width: min(52%,330px); min-width: 0; }
-.tools .setting-line .model-field input { min-width: 0; }
+.tools .setting-line > :is(select,input:not([type=checkbox]),.model-field) { width: min(56%,360px); min-width: 0; }
+.tools .setting-line .model-field { display: flex; flex-wrap: nowrap; align-items: center; gap: 8px; }
+.tools .setting-line .model-field input { min-width: 0; flex: 1 1 auto; }
+.tools .setting-line .model-field [data-slot=button] { white-space: nowrap; flex-shrink: 0; }
 .tools .appearance select { max-width: 200px; }
 .tools .setting-line input[type=number] { max-width: 86px; }
 .tools [data-slot=button] { font-size: 13px; font-weight: 550; min-height: 34px; padding: 6px 12px; justify-self: start; }

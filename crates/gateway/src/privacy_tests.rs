@@ -5,9 +5,12 @@ use proptest::prelude::*;
 fn default_opts() -> PayloadOptions<'static> {
     PayloadOptions {
         model: "gpt-4.1-mini",
-        reasoning_control: ReasoningControl::None,
-        use_json_schema: true,
+        store_false: true,
         temperature_zero: false,
+        token_param: TokenParam::MaxCompletionTokens(960),
+        reasoning_param: ReasoningParam::None,
+        polza: None,
+        use_json_schema: true,
         goals: &[Goal::Result],
     }
 }
@@ -17,21 +20,35 @@ fn validate(text: String) -> bool {
 }
 
 fn plan() -> String {
-    encode(default_opts(), Phase::Plan, &[Revenue, Debt])
+    encode(default_opts(), Phase::Plan, &[Revenue, Debt]).unwrap()
 }
 
 #[test]
 fn flash_route_and_cost_limits_are_part_of_the_byte_grammar() {
+    let routes = vec![
+        "google-ai-studio/flex".to_owned(),
+        "google-vertex/global/flex".to_owned(),
+    ];
     let opts = PayloadOptions {
         model: "google/gemini-3.1-flash-lite",
-        reasoning_control: ReasoningControl::PolzaFlashMinimal,
+        token_param: TokenParam::MaxTokens(256),
+        reasoning_param: ReasoningParam::PolzaEffort("minimal"),
+        polza: Some(PolzaPayload {
+            only: &routes,
+            allow_fallbacks: false,
+            require_parameters: true,
+            max_prompt_rub: Some(20),
+            max_completion_rub: Some(120),
+            max_request_rub: Some(0),
+            data_residency_ru: false,
+        }),
         ..default_opts()
     };
-    let text = encode(opts, Phase::Plan, &[Revenue]);
+    let text = encode(opts, Phase::Plan, &[Revenue]).unwrap();
     for (from, to) in [
         ("256", "960"),
         ("minimal", "high"),
-        ("global/flex", "global"),
+        ("google-vertex/global/flex", "evil-route"),
         ("fallbacks\":false", "fallbacks\":true"),
         ("120", "999"),
     ] {
@@ -46,7 +63,7 @@ fn compose_rejects_indirect_identifiers_and_hidden_context() {
     let phase = Phase::compose(Focus::Highlights);
     let opts = default_opts();
     let ops = [Revenue, Debt];
-    let original = encode(opts, phase, &ops);
+    let original = encode(opts, phase, &ops).unwrap();
     for data in [
         "age=51;job=ceo;city=small",
         "ivan.petrov",

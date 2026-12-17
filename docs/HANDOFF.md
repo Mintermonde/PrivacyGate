@@ -1,16 +1,24 @@
-# Передача работы (Handoff · RC.3 / iteration-09)
+# Передача работы (Handoff · RC.4 / iteration-10)
 
 - **Репозиторий:** `https://github.com/Mintermonde/PrivacyGate`
-- **Ветка:** `iteration-09` (создана от `iteration-08` `78e0162`)
+- **Ветка:** `iteration-10` (создана от `iteration-09` `0ce65a3`)
 
-## Что выполнено в RC.3 (iteration-09)
+## Что выполнено в RC.4 (iteration-10)
 
-- **Semantic Privacy Compiler (`crates/engine`):** устранена потеря операций из-за ранних выходов и блокировок в `intake::intent()` (например, запрос «выручка + количество заказов + средний чек» теперь стабильно планирует все 3 операции), добавлены пооперационные периоды (`op_periods`) и счётчики (`op_counts` с поддержкой реализаций и уникальных клиентов), дедупликация периодов в `dates::periods()`, а также выделение неподдерживаемых фрагментов (`unsupported`) со статусом `partial`.
-- **Структурированный контракт LLM (`crates/gateway`, `src/pipeline.rs`):** воспроизведён и устранён сбой `qwen3:8b` в фазе `Compose` (общий массив `claims` позволял модели выбрать `fact0` дважды и пропустить `fact1`). Массив `claims` заменён обязательными полями `fact_0..fact_{n-1}` с персональными enum-допустимыми предикатами на каждый факт, добавлено типизированное поле `relation` (`Relation`), сохранена обратная совместимость `goal=` для одиночных целей и `goals=` для составных.
-- **Качество ответов и диагностика (`src/pipeline.rs`, `frontend/src/Security.tsx`):** объединение совместимых однострочных/серийных метрик в `structured_data` без дублирования строк, явный период в счётчике заказов, примечание о различии заказов и реализаций, классификация ошибок модели (`classify_error`) и вывод `goals`, `unsupported`, `failure_stage`, `rejection_reason`, `fallback_used` в Inspector без редизайна.
-- **Тесты и сборка `v1.0.0-rc.3`:** Rust workspace `62/62` (1 opt-in ignored), Native `13/13`, `rustfmt` & `clippy` PASS, Vitest `4/4`, Playwright `12/12`, Argus Mock Strict `73/73`, Argus Ollama Strict `73/73` (парный аудит `142/142`, `0` fallback, `0` утечек), Composite Mock & Ollama `10/10` + негативные контрактные тесты `10–11`, `release.ps1` + `release-smoke.ps1` PASS.
+- **Диагностика сбоя Polza.AI (HTTP 503 и список из 2 моделей):**
+  - В `crates/gateway/src/privacy.rs` и `lib.rs` маршрут `google-vertex/global/flex` с `allow_fallbacks:false` и `reasoning.effort="minimal"` жёстко применялся для `default_model`, а при любом HTTP не-200 `provider.rs` отбрасывал код статуса и возвращал `provider unavailable`.
+  - В `frontend/src/Providers.tsx` использовался только браузерный `<datalist>` (фильтруемый текущим введённым префиксом `google/gemini-3.1-flash-lite`) без отдельного поиска и карточек каталога, а `reconfigure()` сбрасывал загруженный каталог и не переиспользовал ключ при смене модели того же провайдера.
+- **Динамический каталог, совместимость и маршрутизация:**
+  - Реализован разбор `CatalogEntry` / `CatalogRoute` с `pricing` (`₽/1М`), флагами `is_fz152_compliant` / `stores_data_in_russia` / `is_unofficial` и матрицей совместимости (`json_schema`, `json_object`, `max_tokens`, `max_completion_tokens`, `temperature`, `reasoning_efforts`) и лимитом `8 MiB` для ответа каталога Polza.
+  - Для `polza` публичный каталог (`GET /api/v1/models?type=chat&include_providers=true&include_capabilities=true`) доступен по кнопке «Список» даже до подключения активного профиля (без ключа и списаний), а локальный curated fallback включает `google/gemini-3.5-flash-lite`, `google/gemini-3.1-flash-lite`, `z-ai/glm-5.3-flash`, `z-ai/glm-4.7-flash` и `openai/gpt-4o-mini`.
+  - Убрана глобальная привязка к `google-vertex/global/flex`: добавлены `RoutingOptions` (`only_providers`, `allow_fallbacks=false`, `price_limit_enabled=true`, `max_prompt_rub=20`, `max_completion_rub=120`, `max_request_rub=0`, `data_residency_ru=false`) с сохранением в Windows DPAPI и проверкой каждого поля в `ValidatedPayload`.
+  - Для моделей семейства GLM (`z-ai/glm-5.3-flash` с `efforts=["low","high","max"]`) неподдерживаемый `"effort":"minimal"` больше не отправляется; модели без `json_schema` и `json_object` (например, `z-ai/glm-4.5v`) отклоняются до отправки без перехода к свободному тексту.
+- **Диагностика ошибок и UI:**
+  - Добавлена безопасная классификация HTTP-ответов `400`, `401`, `402`, `403`, `404`, `429`, `503`, `5xx` и таймаутов (`auth_failed`, `insufficient_balance`, `access_forbidden`, `model_unavailable`, `route_unavailable`, `price_limit_exceeded`, `incompatible_parameter`, `rate_limited`, `provider_http_5xx`, `provider_timeout`) с записью `http_status` и `error_code` в `.private/audit.jsonl`, Inspector и `/api/providers/test` без раскрытия сырых ответов провайдера.
+  - Исправлен перенос кнопки «Список» (`whitespace-nowrap`, `settings.css`), добавлены поиск в каталоге, отображение цен и совместимости, выбор маршрута и настройка `max_price`.
+- **Сборка и проверки RC.4:**
+  - Rust `65/65` (1 opt-in ignored), Native `13/13`, `fmt` & `clippy` PASS, Vitest `5/5`, Playwright `12/12`, Argus Mock Strict `73/73`, Argus Ollama Strict `73/73` (`142/142` парный аудит, `0` утечек), Composite Mock & Ollama `10/10`, `release.ps1` + `release-smoke.ps1` PASS.
 
-## Что остаётся на следующие шаги
+## Что проверить после передачи
 
-1. При необходимости — ручная проверка интерактивного файлового диалога Windows (`pick_database`) в запущенном `PrivacyGate.exe` и живая платная проверка одного облачного профиля (после согласования бюджета).
-2. Реализация сетевых драйверов PostgreSQL, MS SQL Server и MySQL (в UI отмечены как «В разработке»).
+1. После согласования с пользователем выполнить ручной live-тест подключения в UI RC.4 для `google/gemini-3.5-flash-lite` (или `google/gemini-3.1-flash-lite` с маршрутом `Авто`) и `z-ai/glm-5.3-flash` через Polza.AI (1 минимальный запрос без данных БД через кнопку «Проверить подключение»).

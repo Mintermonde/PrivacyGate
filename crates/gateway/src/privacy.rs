@@ -1,4 +1,4 @@
-use crate::{Claim, Focus, Goal, registry::ReasoningControl};
+use crate::{Claim, Focus, Goal};
 use anyhow::{Result, ensure};
 use engine::Operation;
 use std::fmt::Write;
@@ -9,13 +9,50 @@ pub(super) enum Phase {
     Compose(Focus, [u8; 12]),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TokenParam {
+    MaxTokens(u16),
+    MaxCompletionTokens(u16),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReasoningParam<'a> {
+    None,
+    Effort(&'a str),
+    PolzaEffort(&'a str),
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PolzaPayload<'a> {
+    pub only: &'a [String],
+    pub allow_fallbacks: bool,
+    pub require_parameters: bool,
+    pub max_prompt_rub: Option<u32>,
+    pub max_completion_rub: Option<u32>,
+    pub max_request_rub: Option<u32>,
+    pub data_residency_ru: bool,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct PayloadOptions<'a> {
     pub model: &'a str,
-    pub reasoning_control: ReasoningControl,
-    pub use_json_schema: bool,
+    pub store_false: bool,
     pub temperature_zero: bool,
+    pub token_param: TokenParam,
+    pub reasoning_param: ReasoningParam<'a>,
+    pub polza: Option<PolzaPayload<'a>>,
+    pub use_json_schema: bool,
     pub goals: &'a [Goal],
+}
+
+pub fn valid_route_id(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && !name.contains("..")
+        && !name.starts_with('/')
+        && !name.ends_with('/')
+        && name.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'/' | b'-' | b'_')
+        })
 }
 
 pub(super) fn valid_model_id(name: &str) -> bool {
@@ -61,22 +98,121 @@ fn tool(op: Operation) -> &'static str {
 }
 
 const START: &str = r#"{"model":""#;
-const STORE_FALSE: &str = r#"","store":false"#;
+const CLOSE_QUOTE: &str = r#"""#;
+const STORE_FALSE: &str = r#","store":false"#;
 const TEMP_ZERO: &str = r#","temperature":0"#;
-const REASONING_NONE: &str = r#","reasoning_effort":"none""#;
-const MAX_TOKENS: &str = r#","max_completion_tokens":960,"messages":[{"role":"system","content":""#;
-const POLZA_FLASH: &str = r#","reasoning":{"effort":"minimal"},"provider":{"only":["google-vertex/global/flex"],"allow_fallbacks":false,"max_price":{"prompt":20,"completion":120,"request":0}},"max_tokens":256,"messages":[{"role":"system","content":""#;
-
-fn limits(control: ReasoningControl) -> &'static str {
-    if control == ReasoningControl::PolzaFlashMinimal {
-        POLZA_FLASH
-    } else {
-        MAX_TOKENS
-    }
-}
+const MESSAGES_START: &str = r#","messages":[{"role":"system","content":""#;
 const USER: &str = r#""},{"role":"user","content":""#;
 const FORMAT_SCHEMA: &str = r#""}],"response_format":{"type":"json_schema","json_schema":{"name":"result","strict":true,"schema":"#;
 const FORMAT_JSON_OBJECT: &str = r#""}],"response_format":{"type":"json_object"}}"#;
+
+fn encode_options_prefix(opts: PayloadOptions<'_>) -> Result<String> {
+    let mut prefix = String::with_capacity(256);
+    prefix.push_str(START);
+    prefix.push_str(opts.model);
+    prefix.push_str(CLOSE_QUOTE);
+    if opts.store_false {
+        prefix.push_str(STORE_FALSE);
+    }
+    if opts.temperature_zero {
+        prefix.push_str(TEMP_ZERO);
+    }
+    match opts.reasoning_param {
+        ReasoningParam::None => {}
+        ReasoningParam::Effort(effort) => {
+            ensure!(
+                matches!(
+                    effort,
+                    "none" | "minimal" | "low" | "medium" | "high" | "max"
+                ),
+                "invalid reasoning effort"
+            );
+            write!(prefix, r#","reasoning_effort":"{effort}""#).unwrap();
+        }
+        ReasoningParam::PolzaEffort(effort) => {
+            ensure!(
+                matches!(
+                    effort,
+                    "none" | "minimal" | "low" | "medium" | "high" | "max"
+                ),
+                "invalid polza reasoning effort"
+            );
+            write!(prefix, r#","reasoning":{{"effort":"{effort}"}}"#).unwrap();
+        }
+    }
+    if let Some(polza) = opts.polza {
+        prefix.push_str(r#","provider":{"#);
+        let mut first = true;
+        let sep = |s: &mut String, first: &mut bool| {
+            if !*first {
+                s.push(',');
+            }
+            *first = false;
+        };
+        if !polza.only.is_empty() {
+            ensure!(polza.only.len() <= 8, "too many routes");
+            sep(&mut prefix, &mut first);
+            prefix.push_str(r#""only":["#);
+            for (idx, r) in polza.only.iter().enumerate() {
+                ensure!(valid_route_id(r), "invalid route id");
+                if idx > 0 {
+                    prefix.push(',');
+                }
+                write!(prefix, r#""{r}""#).unwrap();
+            }
+            prefix.push(']');
+        }
+        sep(&mut prefix, &mut first);
+        write!(prefix, r#""allow_fallbacks":{}"#, polza.allow_fallbacks).unwrap();
+        if polza.require_parameters {
+            sep(&mut prefix, &mut first);
+            prefix.push_str(r#""require_parameters":true"#);
+        }
+        if polza.data_residency_ru {
+            sep(&mut prefix, &mut first);
+            prefix.push_str(r#""data_residency":"ru""#);
+        }
+        if polza.max_prompt_rub.is_some()
+            || polza.max_completion_rub.is_some()
+            || polza.max_request_rub.is_some()
+        {
+            sep(&mut prefix, &mut first);
+            prefix.push_str(r#""max_price":{"#);
+            let mut pf = true;
+            if let Some(p) = polza.max_prompt_rub {
+                write!(prefix, r#""prompt":{p}"#).unwrap();
+                pf = false;
+            }
+            if let Some(c) = polza.max_completion_rub {
+                if !pf {
+                    prefix.push(',');
+                }
+                write!(prefix, r#""completion":{c}"#).unwrap();
+                pf = false;
+            }
+            if let Some(r) = polza.max_request_rub {
+                if !pf {
+                    prefix.push(',');
+                }
+                write!(prefix, r#""request":{r}"#).unwrap();
+            }
+            prefix.push('}');
+        }
+        prefix.push('}');
+    }
+    match opts.token_param {
+        TokenParam::MaxTokens(n) => {
+            ensure!((1..=4096).contains(&n), "invalid max_tokens");
+            write!(prefix, r#","max_tokens":{n}"#).unwrap();
+        }
+        TokenParam::MaxCompletionTokens(n) => {
+            ensure!((1..=4096).contains(&n), "invalid max_completion_tokens");
+            write!(prefix, r#","max_completion_tokens":{n}"#).unwrap();
+        }
+    }
+    prefix.push_str(MESSAGES_START);
+    Ok(prefix)
+}
 
 impl Phase {
     pub fn compose(focus: Focus) -> Self {
@@ -199,18 +335,8 @@ impl Phase {
 
 pub(super) struct ValidatedPayload(String);
 
-fn encode(opts: PayloadOptions<'_>, phase: Phase, ops: &[Operation]) -> String {
-    let mut body = String::with_capacity(512);
-    body.push_str(START);
-    body.push_str(opts.model);
-    body.push_str(STORE_FALSE);
-    if opts.temperature_zero {
-        body.push_str(TEMP_ZERO);
-    }
-    if opts.reasoning_control == ReasoningControl::ReasoningEffortNone {
-        body.push_str(REASONING_NONE);
-    }
-    body.push_str(limits(opts.reasoning_control));
+fn encode(opts: PayloadOptions<'_>, phase: Phase, ops: &[Operation]) -> Result<String> {
+    let mut body = encode_options_prefix(opts)?;
     body.push_str(phase.instructions());
     body.push_str(USER);
     body.push_str(&phase.context(opts.goals, ops));
@@ -220,7 +346,7 @@ fn encode(opts: PayloadOptions<'_>, phase: Phase, ops: &[Operation]) -> String {
     } else {
         body.push_str(FORMAT_JSON_OBJECT);
     }
-    body
+    Ok(body)
 }
 
 impl ValidatedPayload {
@@ -235,7 +361,7 @@ impl ValidatedPayload {
             ops.iter().enumerate().all(|(i, op)| !ops[..i].contains(op)),
             "duplicate operation"
         );
-        Self::check(encode(opts, phase, ops), opts, phase, ops)
+        Self::check(encode(opts, phase, ops)?, opts, phase, ops)
     }
 
     // Exact byte grammar: reject even equivalent JSON, extra keys, escapes or whitespace.
@@ -250,25 +376,9 @@ impl ValidatedPayload {
             text.len() <= 4096 && text.is_ascii() && !text.contains(['\\', '@', '+', '%']),
             "forbidden payload pattern"
         );
+        let expected_prefix = encode_options_prefix(opts)?;
         let rest = text
-            .strip_prefix(START)
-            .and_then(|s| s.strip_prefix(opts.model))
-            .and_then(|s| s.strip_prefix(STORE_FALSE))
-            .and_then(|s| {
-                if opts.temperature_zero {
-                    s.strip_prefix(TEMP_ZERO)
-                } else {
-                    Some(s)
-                }
-            })
-            .and_then(|s| {
-                if opts.reasoning_control == ReasoningControl::ReasoningEffortNone {
-                    s.strip_prefix(REASONING_NONE)
-                } else {
-                    Some(s)
-                }
-            })
-            .and_then(|s| s.strip_prefix(limits(opts.reasoning_control)))
+            .strip_prefix(&expected_prefix)
             .and_then(|s| s.strip_prefix(phase.instructions()))
             .and_then(|s| s.strip_prefix(USER))
             .ok_or_else(|| anyhow::anyhow!("invalid payload envelope"))?;

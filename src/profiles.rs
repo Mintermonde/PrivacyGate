@@ -49,6 +49,9 @@ mod windows {
         retries: u8,
         temperature_zero: bool,
         approved: bool,
+        #[zeroize(skip)]
+        #[serde(default)]
+        routing: gateway::registry::RoutingOptions,
     }
 
     impl Profile {
@@ -63,6 +66,7 @@ mod windows {
                 retries: self.retries,
                 temperature_zero: self.temperature_zero,
                 custom_admin_approved: self.approved,
+                routing: self.routing.clone(),
             }
         }
     }
@@ -115,11 +119,22 @@ mod windows {
                 .trim_end_matches('/');
             let name = cfg.model.as_deref().unwrap_or(provider.default_model);
             let vault = self.read()?;
-            if let Some(record) = vault.profiles.iter().find(|p| {
-                p.id.provider == cfg.provider_id
-                    && p.id.url.trim_end_matches('/') == url
-                    && p.id.model == name
-            }) {
+            if let Some(record) = vault
+                .profiles
+                .iter()
+                .find(|p| {
+                    p.id.provider == cfg.provider_id
+                        && p.id.url.trim_end_matches('/') == url
+                        && p.id.model == name
+                })
+                .or_else(|| {
+                    vault.profiles.iter().find(|p| {
+                        p.id.provider == cfg.provider_id
+                            && p.id.url.trim_end_matches('/') == url
+                            && p.key.is_some()
+                    })
+                })
+            {
                 cfg.api_key = record.key.clone().map(SecretString::from);
             }
             Ok(())
@@ -137,6 +152,7 @@ mod windows {
                     retries: cfg.retries,
                     temperature_zero: cfg.temperature_zero,
                     approved: cfg.custom_admin_approved,
+                    routing: cfg.routing.clone(),
                 });
             }
             vault.active = Some(id);
@@ -190,6 +206,7 @@ mod windows {
                 retries: 0,
                 temperature_zero: true,
                 approved: false,
+                routing: Default::default(),
             };
             let mock = Gateway::from_config(profile.config(5)).await.unwrap();
             let mut cfg = profile.config(5);

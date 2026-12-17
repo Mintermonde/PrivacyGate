@@ -45,6 +45,48 @@ export type ProviderProfile = {
   compatibility_status: "verified" | "contract_tested" | "configured_unverified"
   supports_models_endpoint: boolean
 }
+export type SupportLevel = "supported" | "unsupported" | "unknown"
+export type CatalogRoute = {
+  name: string
+  prompt_per_million?: string | null
+  completion_per_million?: string | null
+  stores_data_in_russia?: boolean | null
+  is_fz152_compliant?: boolean | null
+  is_unofficial?: boolean | null
+  max_tokens: boolean
+  max_completion_tokens: boolean
+  temperature: boolean
+  json_schema: SupportLevel
+  json_object: SupportLevel
+  reasoning: boolean
+  reasoning_efforts: string[]
+}
+export type CatalogEntry = {
+  id: string
+  name: string
+  curated: boolean
+  stores_data_in_russia?: boolean | null
+  is_fz152_compliant?: boolean | null
+  prompt_per_million?: string | null
+  completion_per_million?: string | null
+  max_tokens: boolean
+  max_completion_tokens: boolean
+  temperature: boolean
+  json_schema: SupportLevel
+  json_object: SupportLevel
+  reasoning: boolean
+  reasoning_efforts: string[]
+  routes: CatalogRoute[]
+}
+export type RoutingOptions = {
+  only_providers: string[]
+  allow_fallbacks: boolean
+  price_limit_enabled: boolean
+  max_prompt_rub: number
+  max_completion_rub: number
+  max_request_rub: number
+  data_residency_ru: boolean
+}
 export type GatewayStatus = {
   revision: string
   provider: string
@@ -58,8 +100,20 @@ export type GatewayStatus = {
   retention_policy: string
   compatibility_status: string
   attempts: number
+  routing?: RoutingOptions
+  model_json_schema?: SupportLevel
+  model_json_object?: SupportLevel
+  active_routes?: string[]
 }
-export type ProvidersState = { persistent?: boolean; restore_failed?: boolean; connected?: GatewayStatus[]; active: GatewayStatus; registry: ProviderProfile[] }
+export type ProvidersState = {
+  persistent?: boolean
+  restore_failed?: boolean
+  connected?: GatewayStatus[]
+  active: GatewayStatus
+  registry: ProviderProfile[]
+  catalog?: CatalogEntry[]
+  polza_catalog?: CatalogEntry[]
+}
 export type SelectProviderInput = {
   provider_id: string
   base_url?: string
@@ -69,6 +123,7 @@ export type SelectProviderInput = {
   retries?: number
   temperature_zero?: boolean
   custom_admin_approved?: boolean
+  routing?: RoutingOptions
 }
 export type ConnectionTestResult = {
   cost_rub?: number | null
@@ -109,6 +164,7 @@ export type Result = {
     relation?: string
     unsupported?: string[]
     failure_stage?: string | null
+    http_status?: number | null
     rejection_reason?: string | null
     fallback_used?: boolean
   }
@@ -124,6 +180,7 @@ export type Audit = {
   request_body: object | null
   method?: string
   http_status?: number | null
+  error_code?: string | null
 }
 export type Source = {
   connected: boolean
@@ -245,9 +302,11 @@ export function createApi(token: Credential, expired: () => void) {
     testProvider: (revision: string) => json<ConnectionTestResult>("providers/test", {
       method: "POST", headers: { "X-Provider-Revision": revision },
     }),
-    providerModels: (revision: string) => json<{ models: string[]; provider: string; base_url: string }>("providers/models", {
-      headers: { "X-Provider-Revision": revision },
-    }),
+    providerModels: (revision: string, providerId?: string) =>
+      json<{ models: string[]; catalog?: CatalogEntry[]; provider: string; base_url: string }>(
+        providerId === "polza" ? "providers/models?provider_id=polza" : "providers/models",
+        { headers: { "X-Provider-Revision": revision } },
+      ),
     sources: () => json<DataSourceItem[]>("sources"),
     checkSource: (id: string) => json<SourceCheckResult>(`sources/${encodeURIComponent(id)}/check`, { method: "POST" }),
     renameSource: (id: string, name: string) =>

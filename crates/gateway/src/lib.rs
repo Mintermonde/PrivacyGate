@@ -8,9 +8,15 @@ pub mod registry;
 use anyhow::{Result, anyhow, bail, ensure};
 use engine::Operation;
 use journal::Journal;
-use privacy::{PayloadOptions, Phase, ValidatedPayload, valid_model_id};
+use privacy::{
+    PayloadOptions, Phase, PolzaPayload, ReasoningParam, TokenParam, ValidatedPayload,
+    valid_model_id, valid_route_id,
+};
 use provider::{CloudProvider, CompletionMeta, MockProvider, OpenAiCompatible};
-use registry::{CompatibilityStatus, ProviderProfile, RetentionPolicy, find_profile};
+use registry::{
+    CatalogEntry, CatalogRoute, CompatibilityStatus, ProviderProfile, RetentionPolicy,
+    RoutingOptions, SupportLevel, curated_catalog, find_profile,
+};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use std::{env, time::Duration};
@@ -18,9 +24,10 @@ use uuid::Uuid;
 
 pub struct Gateway {
     revision: Uuid,
-    catalog: std::sync::Mutex<Vec<String>>,
+    catalog: std::sync::Mutex<Vec<CatalogEntry>>,
     provider: CloudProvider,
     model: String,
+    routing: RoutingOptions,
     journal: Journal,
     min_group: usize,
     timeout_secs: u64,
@@ -189,8 +196,31 @@ fn validate_answer(text: &str, phase: Phase, ops: &[Operation]) -> Result<Compos
     })
 }
 
+pub fn extract_http_status(err: &anyhow::Error) -> Option<u16> {
+    let msg = err.to_string();
+    let rest = msg.strip_prefix("provider_http:")?;
+    let (_, st) = rest.split_once(':')?;
+    st.parse().ok()
+}
+
 pub fn classify_error(err: &anyhow::Error) -> &'static str {
     let msg = err.to_string();
+    if let Some(rest) = msg.strip_prefix("provider_http:") {
+        let code = rest.split(':').next().unwrap_or_default();
+        return match code {
+            "auth_failed" => "auth_failed",
+            "insufficient_balance" => "insufficient_balance",
+            "access_forbidden" => "access_forbidden",
+            "model_unavailable" => "model_unavailable",
+            "route_unavailable" => "route_unavailable",
+            "price_limit_exceeded" => "price_limit_exceeded",
+            "incompatible_parameter" => "incompatible_parameter",
+            "rate_limited" => "rate_limited",
+            "provider_http_5xx" => "provider_http_5xx",
+            "provider_timeout" => "provider_timeout",
+            _ => "provider_error",
+        };
+    }
     if msg.contains("invalid reference") || msg.contains("missing reference") {
         "duplicate_or_missing_fact"
     } else if msg.contains("unknown_predicate") {
@@ -207,6 +237,32 @@ pub fn classify_error(err: &anyhow::Error) -> &'static str {
         "provider_unavailable"
     } else {
         "validation_failed"
+    }
+}
+
+pub fn safe_error_message(code: &str, http_status: Option<u16>) -> String {
+    let status = http_status.map_or(String::new(), |s| format!(" (HTTP {s})"));
+    match code {
+        "auth_failed" => format!("Ошибка авторизации{status}: проверьте API-ключ провайдера."),
+        "insufficient_balance" => format!("Недостаточный баланс у провайдера{status}."),
+        "access_forbidden" => format!("Доступ запрещён политикой провайдера{status}."),
+        "model_unavailable" => {
+            format!("Выбранная модель недоступна или не найдена у провайдера{status}.")
+        }
+        "route_unavailable" => {
+            format!("Нет доступного маршрута поставщика под текущие ограничения{status}.")
+        }
+        "price_limit_exceeded" => {
+            format!("Стоимость маршрута превышает заданный лимит max_price{status}.")
+        }
+        "incompatible_parameter" => format!(
+            "Модель или маршрут отклонили параметры запроса (reasoning/response_format/max_tokens){status}."
+        ),
+        "rate_limited" => format!("Превышен лимит запросов провайдера{status}. Повторите позже."),
+        "provider_http_5xx" => format!("Временная ошибка сервера провайдера{status}."),
+        "provider_timeout" => "Истекло время ожидания ответа провайдера.".into(),
+        "provider_error" => format!("Ошибка обращения к провайдеру{status}."),
+        _ => "Ответ провайдера отклонён проверкой структуры.".into(),
     }
 }
 
@@ -247,6 +303,7 @@ pub struct GatewayConfig {
     pub min_group: usize,
     pub temperature_zero: bool,
     pub custom_admin_approved: bool,
+    pub routing: RoutingOptions,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -263,6 +320,10 @@ pub struct GatewayStatus {
     pub retention_policy: RetentionPolicy,
     pub compatibility_status: CompatibilityStatus,
     pub attempts: u64,
+    pub routing: RoutingOptions,
+    pub model_json_schema: SupportLevel,
+    pub model_json_object: SupportLevel,
+    pub active_routes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -315,14 +376,29 @@ impl Gateway {
             min_group,
             temperature_zero,
             custom_admin_approved,
+            routing: RoutingOptions::default(),
         })
         .await
     }
 
     pub async fn from_config(cfg: GatewayConfig) -> Result<Self> {
+        Self::from_config_with_catalog(cfg, Vec::new()).await
+    }
+
+    async fn from_config_with_catalog(
+        cfg: GatewayConfig,
+        mut cached_catalog: Vec<CatalogEntry>,
+    ) -> Result<Self> {
         if cfg.provider_id == "polza" {
             Self::check_endpoint(&cfg)?;
             ensure!(cfg.retries == 0, "Polza.AI retries must be zero");
+            for route in &cfg.routing.only_providers {
+                ensure!(valid_route_id(route), "invalid routing provider slug");
+            }
+            ensure!(
+                cfg.routing.only_providers.len() <= 8,
+                "too many routing providers"
+            );
         }
         ensure!(cfg.min_group >= 2, "invalid privacy threshold");
         let profile =
@@ -344,6 +420,16 @@ impl Gateway {
                         .as_ref()
                         .is_some_and(|url| url.contains(key.expose_secret())),
                 "invalid provider configuration"
+            );
+        }
+        if cached_catalog.is_empty() {
+            cached_catalog = curated_catalog(profile.id);
+        }
+        if let Some(entry) = cached_catalog.iter().find(|e| e.id == model) {
+            ensure!(
+                entry.json_schema != SupportLevel::Unsupported
+                    || entry.json_object != SupportLevel::Unsupported,
+                "model does not support structured JSON output"
             );
         }
         let has_api_key = cfg.api_key.is_some();
@@ -368,9 +454,10 @@ impl Gateway {
         };
         Ok(Self {
             revision: Uuid::new_v4(),
-            catalog: Default::default(),
+            catalog: std::sync::Mutex::new(cached_catalog),
             provider,
             model,
+            routing: cfg.routing,
             journal: Journal(".private".into()),
             min_group: cfg.min_group,
             timeout_secs: cfg.timeout_secs,
@@ -400,8 +487,158 @@ impl Gateway {
         self.revision = Uuid::new_v4();
     }
 
+    pub fn routing(&self) -> &RoutingOptions {
+        &self.routing
+    }
+
+    pub fn set_catalog(&self, entries: Vec<CatalogEntry>) {
+        if let Ok(mut guard) = self.catalog.lock() {
+            *guard = entries;
+        }
+    }
+
+    pub fn catalog_snapshot(&self) -> Vec<CatalogEntry> {
+        self.catalog.lock().map(|c| c.clone()).unwrap_or_default()
+    }
+
+    fn resolve_model_entry(&self) -> Option<CatalogEntry> {
+        if let Ok(guard) = self.catalog.lock()
+            && let Some(found) = guard.iter().find(|e| e.id == self.model)
+        {
+            return Some(found.clone());
+        }
+        curated_catalog(self.profile().id)
+            .into_iter()
+            .find(|e| e.id == self.model)
+    }
+
+    fn select_polza_routes(&self, entry: Option<&CatalogEntry>) -> Vec<String> {
+        if !self.routing.only_providers.is_empty() {
+            return self.routing.only_providers.clone();
+        }
+        let Some(entry) = entry else {
+            return Vec::new();
+        };
+        let within_price = |r: &CatalogRoute| -> bool {
+            if !self.routing.price_limit_enabled {
+                return true;
+            }
+            let ok_p = r
+                .prompt_per_million
+                .as_deref()
+                .and_then(|s| s.parse::<f64>().ok())
+                .is_none_or(|v| v <= f64::from(self.routing.max_prompt_rub));
+            let ok_c = r
+                .completion_per_million
+                .as_deref()
+                .and_then(|s| s.parse::<f64>().ok())
+                .is_none_or(|v| v <= f64::from(self.routing.max_completion_rub));
+            ok_p && ok_c
+        };
+        let ok_residency = |r: &CatalogRoute| -> bool {
+            !self.routing.data_residency_ru
+                || r.is_fz152_compliant == Some(true)
+                || r.stores_data_in_russia == Some(true)
+        };
+        let mut eligible: Vec<&CatalogRoute> = entry
+            .routes
+            .iter()
+            .filter(|r| {
+                !r.is_unofficial.unwrap_or(false)
+                    && ok_residency(r)
+                    && within_price(r)
+                    && (r.json_schema == SupportLevel::Supported
+                        || r.json_object != SupportLevel::Unsupported)
+            })
+            .collect();
+        // Prefer routes with strict json_schema support first.
+        let schema_routes: Vec<&CatalogRoute> = eligible
+            .iter()
+            .copied()
+            .filter(|r| r.json_schema == SupportLevel::Supported)
+            .collect();
+        if !schema_routes.is_empty() {
+            eligible = schema_routes;
+        }
+        eligible.sort_by(|a, b| {
+            let cost = |r: &CatalogRoute| {
+                r.prompt_per_million
+                    .as_deref()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .unwrap_or(1e9)
+                    + r.completion_per_million
+                        .as_deref()
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .unwrap_or(1e9)
+            };
+            cost(a).total_cmp(&cost(b))
+        });
+        eligible
+            .into_iter()
+            .take(8)
+            .map(|r| r.name.clone())
+            .collect()
+    }
+
     pub fn status(&self) -> GatewayStatus {
         let p = self.profile();
+        let entry = self.resolve_model_entry();
+        let active_routes = if p.id == "polza" {
+            self.select_polza_routes(entry.as_ref())
+        } else {
+            Vec::new()
+        };
+        let (model_json_schema, model_json_object) = match &entry {
+            Some(e) => {
+                if !active_routes.is_empty() {
+                    let matched: Vec<&CatalogRoute> = e
+                        .routes
+                        .iter()
+                        .filter(|r| active_routes.contains(&r.name))
+                        .collect();
+                    if matched.is_empty() {
+                        (e.json_schema, e.json_object)
+                    } else {
+                        let js = if matched
+                            .iter()
+                            .all(|r| r.json_schema == SupportLevel::Supported)
+                        {
+                            SupportLevel::Supported
+                        } else if matched
+                            .iter()
+                            .all(|r| r.json_schema == SupportLevel::Unsupported)
+                        {
+                            SupportLevel::Unsupported
+                        } else {
+                            SupportLevel::Unknown
+                        };
+                        let jo = if matched
+                            .iter()
+                            .any(|r| r.json_object == SupportLevel::Supported)
+                        {
+                            SupportLevel::Supported
+                        } else {
+                            e.json_object
+                        };
+                        (js, jo)
+                    }
+                } else {
+                    (e.json_schema, e.json_object)
+                }
+            }
+            None => (
+                if p.supports_json_schema {
+                    SupportLevel::Supported
+                } else {
+                    SupportLevel::Unknown
+                },
+                if p.supports_json_mode {
+                    SupportLevel::Supported
+                } else {
+                    SupportLevel::Unknown
+                },
+            ),
+        };
         GatewayStatus {
             revision: self.revision.to_string(),
             provider: p.id.to_owned(),
@@ -415,6 +652,10 @@ impl Gateway {
             retention_policy: p.retention_policy,
             compatibility_status: p.compatibility_status,
             attempts: self.attempts(),
+            routing: self.routing.clone(),
+            model_json_schema,
+            model_json_object,
+            active_routes,
         }
     }
 
@@ -427,12 +668,37 @@ impl Gateway {
     }
 
     pub async fn list_models(&self) -> Result<Vec<String>> {
-        let models = self.provider.list_models(&self.journal).await?;
+        let entries = self.list_catalog().await?;
+        Ok(entries.into_iter().map(|e| e.id).collect())
+    }
+
+    pub async fn list_catalog(&self) -> Result<Vec<CatalogEntry>> {
+        let entries = self.provider.list_models(&self.journal).await?;
         self.catalog
             .lock()
             .map_err(|_| anyhow!("model catalog unavailable"))?
-            .clone_from(&models);
-        Ok(models)
+            .clone_from(&entries);
+        Ok(entries)
+    }
+
+    /// Fetch official public catalog for Polza.AI without an API key (zero billing).
+    pub async fn fetch_public_polza_catalog() -> Result<Vec<CatalogEntry>> {
+        let mut profile = find_profile("polza")
+            .ok_or_else(|| anyhow!("unknown cloud provider"))?
+            .clone();
+        profile.auth_mode = registry::AuthMode::None;
+        let leaked: &'static ProviderProfile = Box::leak(Box::new(profile));
+        let remote = OpenAiCompatible::new(
+            leaked,
+            leaked.base_url,
+            None,
+            Duration::from_secs(30),
+            0,
+            false,
+        )
+        .await?;
+        let journal = Journal(".private".into());
+        remote.list_models(&journal).await
     }
 
     fn check_endpoint(cfg: &GatewayConfig) -> Result<()> {
@@ -465,6 +731,14 @@ impl Gateway {
     }
 
     pub async fn reconfigure(&self, cfg: GatewayConfig) -> Result<Self> {
+        self.reconfigure_with_catalog(cfg, &[]).await
+    }
+
+    pub async fn reconfigure_with_catalog(
+        &self,
+        cfg: GatewayConfig,
+        extra_catalog: &[CatalogEntry],
+    ) -> Result<Self> {
         Self::check_endpoint(&cfg)?;
         let profile =
             find_profile(&cfg.provider_id).ok_or_else(|| anyhow!("unknown cloud provider"))?;
@@ -474,18 +748,27 @@ impl Gateway {
             .filter(|s| !s.is_empty())
             .unwrap_or(profile.base_url)
             .trim_end_matches('/');
+        let current = self.provider() == profile.id && self.provider.base_url() == url;
+        let mut combined_catalog = if !extra_catalog.is_empty() {
+            extra_catalog.to_vec()
+        } else if current {
+            self.catalog_snapshot()
+        } else {
+            Vec::new()
+        };
+        if combined_catalog.is_empty() {
+            combined_catalog = curated_catalog(profile.id);
+        }
         if let Some(model) = cfg.model.as_ref().filter(|s| !s.is_empty()) {
-            let current = self.provider() == profile.id && self.provider.base_url() == url;
             ensure!(
                 model == profile.default_model
                     || profile.supported_models.contains(&model.as_str())
-                    || (current
-                        && (model == self.model()
-                            || self.catalog.lock().is_ok_and(|list| list.contains(model)))),
+                    || combined_catalog.iter().any(|e| e.id == *model)
+                    || (current && model == self.model()),
                 "model not in profile or active catalog"
             );
         }
-        Self::from_config(cfg).await
+        Self::from_config_with_catalog(cfg, combined_catalog).await
     }
 
     pub async fn test_connection(&self) -> Result<ConnectionTestResult> {
@@ -523,16 +806,117 @@ impl Gateway {
     ) -> Result<CompletionMeta> {
         stats.attempts += 1;
         let profile = self.profile();
-        let legacy_polza = profile.id == "polza" && self.model != profile.default_model;
+        let entry = self.resolve_model_entry();
+        let active_routes = if profile.id == "polza" {
+            self.select_polza_routes(entry.as_ref())
+        } else {
+            Vec::new()
+        };
+        let matched_routes: Vec<&CatalogRoute> = entry
+            .as_ref()
+            .map(|e| {
+                e.routes
+                    .iter()
+                    .filter(|r| active_routes.contains(&r.name))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let (use_json_schema, json_object_ok, use_max_tokens, supports_temp, efforts) =
+            if profile.id == "mock" {
+                (true, true, false, false, Vec::new())
+            } else if profile.id == "ollama" {
+                (true, true, false, true, vec!["none".to_owned()])
+            } else if !matched_routes.is_empty() {
+                let js = matched_routes
+                    .iter()
+                    .all(|r| r.json_schema == SupportLevel::Supported);
+                let jo = matched_routes
+                    .iter()
+                    .all(|r| r.json_object != SupportLevel::Unsupported);
+                let mt = matched_routes.iter().all(|r| r.max_tokens);
+                let temp = matched_routes.iter().all(|r| r.temperature);
+                let eff: Vec<String> = matched_routes[0]
+                    .reasoning_efforts
+                    .iter()
+                    .filter(|e| {
+                        matched_routes[1..]
+                            .iter()
+                            .all(|r| r.reasoning_efforts.contains(e))
+                    })
+                    .cloned()
+                    .collect();
+                (js, jo, mt, temp, eff)
+            } else if let Some(e) = &entry {
+                (
+                    e.json_schema == SupportLevel::Supported,
+                    e.json_object != SupportLevel::Unsupported,
+                    e.max_tokens && !e.max_completion_tokens || profile.id == "polza",
+                    e.temperature,
+                    e.reasoning_efforts.clone(),
+                )
+            } else {
+                (
+                    profile.supports_json_schema && profile.id != "polza",
+                    profile.supports_json_mode,
+                    profile.id == "polza",
+                    true,
+                    Vec::new(),
+                )
+            };
+
+        if !use_json_schema && !json_object_ok {
+            self.blocked(id).await?;
+            bail!("provider_http:incompatible_parameter:none");
+        }
+
+        let (reasoning_param, token_budget) = if profile.id == "ollama" {
+            (ReasoningParam::Effort("none"), 960)
+        } else if profile.id == "polza" {
+            if efforts.iter().any(|e| e == "minimal") {
+                (ReasoningParam::PolzaEffort("minimal"), 256)
+            } else if efforts.iter().any(|e| e == "none") {
+                (ReasoningParam::PolzaEffort("none"), 512)
+            } else {
+                (ReasoningParam::None, 960)
+            }
+        } else {
+            (ReasoningParam::None, 960)
+        };
+
+        let token_param = if use_max_tokens {
+            TokenParam::MaxTokens(token_budget)
+        } else {
+            TokenParam::MaxCompletionTokens(token_budget)
+        };
+
+        let polza = (profile.id == "polza").then(|| PolzaPayload {
+            only: &active_routes,
+            allow_fallbacks: self.routing.allow_fallbacks,
+            require_parameters: true,
+            max_prompt_rub: self
+                .routing
+                .price_limit_enabled
+                .then_some(self.routing.max_prompt_rub),
+            max_completion_rub: self
+                .routing
+                .price_limit_enabled
+                .then_some(self.routing.max_completion_rub),
+            max_request_rub: self
+                .routing
+                .price_limit_enabled
+                .then_some(self.routing.max_request_rub),
+            data_residency_ru: self.routing.data_residency_ru,
+        });
+
         let opts = PayloadOptions {
             model: &self.model,
-            reasoning_control: if legacy_polza {
-                registry::ReasoningControl::None
-            } else {
-                profile.reasoning_control
-            },
-            use_json_schema: profile.supports_json_schema && !legacy_polza,
-            temperature_zero: self.temperature_zero && profile.id != "mock",
+            store_false: profile.id != "mock",
+            temperature_zero: self.temperature_zero && profile.id != "mock" && supports_temp,
+            token_param,
+            reasoning_param,
+            polza,
+            use_json_schema,
             goals,
         };
         let payload = match ValidatedPayload::new(opts, phase, ops) {
