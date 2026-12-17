@@ -4,35 +4,55 @@ use crate::{Gateway, GatewayCallStats, cloud::build_ascii_envelope, privacy::Pay
 use std::{fmt::Write as _, fs};
 
 const DEST: &str = "https://polza.ai/api/v1/chat/completions";
-const ANALYST: &str = "Analyze the supplied financial evidence. observed means actual, projected compares with actual. \
-Select the conclusion justified by the direction of gross profit and margin. Divergence means opposing signs. \
-Choose a quantitative action: for observed results stress test the break-even boundary; for projected results \
-restore actual gross profit. Pick which lever to solve for and the correct arithmetic relative to the other \
-fixed lever: sales floor equals fixed cost plus target profit; cost ceiling equals fixed sales minus target profit. \
-Select a relevant initial diagnostic to test, never assert a cause. Discounts or volume inform sales; \
-purchase prices or product mix inform cost. Use positive_margin or negative_margin only for observed. \
-For sales_floor select discounts or volume. For cost_ceiling select purchase_prices or product_mix. \
-Output only the required fields.";
+const ANALYST: &str = "Choose the conclusion supported by the evidence. For observed results classify the sign \
+of gross margin. For projected results compare both movements against actual: both_down if both declined, \
+both_up if both improved, divergence if they moved in opposite directions. Select a financial action to meet \
+the specified target: solve for sales with fixed cost or cost with fixed sales. Choose a relevant diagnostic \
+to investigate first. Do not claim a cause.";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Advice {
     conclusion: String,
     target: String,
+    action: Action,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Action {
     lever: String,
     formula: String,
     check: String,
 }
 
-fn advice_schema() -> Value {
+fn advice_schema(projected: bool) -> Value {
     let choices = |options: &[&str]| json!({"type":"string","enum":options});
+    let action = |lever: &str, formula: &str, checks: &[&str]| {
+        json!({
+            "type":"object","additionalProperties":false,"required":["lever","formula","check"],
+            "properties":{"lever":choices(&[lever]),"formula":choices(&[formula]),"check":choices(checks)}
+        })
+    };
+    let (target, conclusions) = if projected {
+        (
+            "actual_profit",
+            choices(&["divergence", "both_down", "both_up"]),
+        )
+    } else {
+        (
+            "break_even",
+            choices(&["positive_margin", "negative_margin"]),
+        )
+    };
     json!({"type":"object","additionalProperties":false,
-        "required":["conclusion","target","lever","formula","check"],"properties":{
-        "conclusion":choices(&["positive_margin","negative_margin","divergence","both_down","both_up"]),
-        "target":choices(&["break_even","actual_profit"]),
-        "lever":choices(&["sales_floor","cost_ceiling"]),
-        "formula":choices(&["add_target_to_cost","subtract_target_from_sales"]),
-        "check":choices(&["discounts","volume","purchase_prices","product_mix"])
+        "required":["conclusion","target","action"],"properties":{
+        "conclusion":conclusions,
+        "target":choices(&[target]),
+        "action":{"oneOf":[
+            action("sales_floor","add_target_to_cost",&["discounts","volume"]),
+            action("cost_ceiling","subtract_target_from_sales",&["purchase_prices","product_mix"])
+        ]}
     }})
 }
 
@@ -82,7 +102,7 @@ impl Phase<'_> {
                 }
                 (CATALOG, s, graph_schema())
             }
-            Self::Analysis(e) => (ANALYST, e.safe()?, advice_schema()),
+            Self::Analysis(e) => (ANALYST, e.safe()?, advice_schema(e.projected)),
         };
         ensure!(
             message
@@ -252,6 +272,7 @@ impl Evidence {
         } else {
             "покрыть себестоимость"
         };
+        let a = a.action;
         let (action, check) = match (a.lever.as_str(), a.formula.as_str(), a.check.as_str()) {
             ("sales_floor", "add_target_to_cost", check @ ("discounts" | "volume")) => (
                 format!(
@@ -444,12 +465,13 @@ fn closed_phases_and_bound_advice() -> Result<()> {
         decoded["messages"][1]["content"] == "projected;gross_profit=down;gross_margin=up",
         "analysis disclosure"
     );
-    let advice = r#"{"conclusion":"divergence","target":"actual_profit","lever":"cost_ceiling","formula":"subtract_target_from_sales","check":"purchase_prices"}"#;
+    let advice = r#"{"conclusion":"divergence","target":"actual_profit","action":{"lever":"cost_ceiling","formula":"subtract_target_from_sales","check":"purchase_prices"}}"#;
     ensure!(e.explain(advice)?.contains("6400.00"), "wrong ceiling");
     for s in [
         advice.replace("divergence", "both_down"),
         advice.replace("actual_profit", "break_even"),
         advice.replace("purchase_prices", "discounts"),
+        advice.replace("subtract_target_from_sales", "add_target_to_cost"),
     ] {
         ensure!(e.explain(&s).is_err(), "unverified synthesis");
     }
