@@ -1,3 +1,9 @@
+# Iteration 12 · RC.8
+
+A. На ветке `iteration-12` (от RC.7 `f4f7508`) завершён Stage A архитектурный аудит: см. [docs/RC8_ARCHITECTURE_AUDIT.md](docs/RC8_ARCHITECTURE_AUDIT.md). Воспроизведены по исходникам все 11 дефектов ручной приёмки RC.7 (включая `%` в денежном столбце по эвристике `Workspace.tsx:261`, коллизию `"закуп"` с `Shortage` в `intake.rs:256`, сброс диалога на `Ok(None)` в `report.rs:269` и `main.rs:482`, статические шаблоны `analyze_safe`/`review`, блокировку рекомендаций вне `Reason` и отсутствие аудита `NULL`/`0` закупочных цен).
+
+---
+
 # Iteration 11 · RC.7
 
 A. Завершён архитектурный аудит RC.6 (`12ddf2f`), зафиксирован в [docs/RC7_ARCHITECTURE_AUDIT.md](docs/RC7_ARCHITECTURE_AUDIT.md). Подтверждены: отсутствие композиционного AST выражений (`Semantics` — только `lower`/`upper`), хрупкость префиксного `dialogue::resolve_turn`, ложные `COMPLETE` из-за неполных `Obligation`, ограниченность `Claim` / `Goal::Review` шестью фиксированными шаблонами, избыточная таблица в `accounting::inventory` при чистом `Count` и пробелы в независимом генеративном/мутационном покрытии. Production-код на этапе A не изменялся.
