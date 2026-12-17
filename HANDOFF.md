@@ -1,6 +1,6 @@
 # RC.8 · iteration-12
 
-**Текущий этап:** Собрана и локально проверена `PrivacyGate Desktop v1.0.0-rc.8`; итоговый статус **PARTIAL** из-за ограничений текущей среды (нет Python, Ollama, `.private/uchebnye-dannye/company.sqlite` и `.git`).  
+**Текущий этап:** Финальная сборка `PrivacyGate Desktop v1.0.0-rc.8`. Локальная приёмка и Ollama пройдены. Общий статус **PARTIAL**: реальный Polza.AI не прошёл строгую приёмку. См. [протокол и ограничения](docs/RC8_ACCEPTANCE_REPORT.md).
 **Базовый коммит:** `f4f7508` (от `iteration-11`, RC.7) / контрольные точки `b4e85f2`, `57f386a`, `a6c9b9b`.  
 **Релизные артефакты (`dist/v1.0.0-rc.8/`):** `desktop/PrivacyGate.exe`, `desktop/WebView2Loader.dll`, `PrivacyGate-1.0.0-rc.8-x64.zip`, `SHA256SUMS.txt`.  
 **Ключевые документы RC.8:** [docs/RC8_ARCHITECTURE_AUDIT.md](docs/RC8_ARCHITECTURE_AUDIT.md), [docs/RC8_ACCEPTANCE_REPORT.md](docs/RC8_ACCEPTANCE_REPORT.md), [docs/PRIVACY_EXPLANATION.md](docs/PRIVACY_EXPLANATION.md), [RELEASE_NOTES.md](RELEASE_NOTES.md).
@@ -11,11 +11,7 @@
 - **C (done):** Универсальный вычислительный движок (независимые фильтры, `Orders JOIN Debt`, закупочная стоимость vs дефицит, исправление `ORDER_FILTER`, аудит `NULL`/`0` цен, маржинальные/затратные сценарии).
 - **D–E (done):** Полноценное наследование контекста диалога (включая `PARTIAL` и смену формата), аналитический вывод (факты / вычисления / гипотезы / рекомендации / пробелы).
 - **F–H (done):** Независимая проверка (`semantic.mjs` 185/185, `composite.mjs mock` 12/12, Node BigInt Oracle 58/58, loopback LLM 0 утечек 16/16), типизированные `column_units` в `Grid`, компактные таблицы и дедупликация предупреждений.
-- **I–K (partial):** Сборка `v1.0.0-rc.8` EXE/ZIP/SHA-256 и `release-smoke.ps1` (3/3 WebView2) пройдены; **осталось выполнить на машине приёмки с Python, Ollama, `.private/uchebnye-dannye/company.sqlite` и git-репозиторием**:
-  1. `python scripts/rc8_acceptance.py --provider both` (с живой `Ollama qwen3:8b`);
-  2. `python scripts/oracle.py --synthetic-suite --real-db .private/uchebnye-dannye/company.sqlite --generative 1000 --seed 20261217` и `python scripts/mutation_test.py`;
-  3. `scripts/local-acceptance.ps1 -Provider mock` и `-Provider ollama` (`Argus 73/73` на реальной БД);
-  4. Перенести изменения в git-клон ветки `iteration-12`, проверить `git diff --staged` и выполнить `commit` + `push` в `iteration-12` (без merge в `main`).
+- **I–K:** На машине приёмки с `383e33d` выполнены Python Oracle, сравнение API с учебной БД, мутации, Argus Mock/Ollama (73/73 каждый), RC.8 Mock 18/18 и Ollama 26/26. Доработаны валидация, учёт запросов и проверка фактических тел. Проверены реальные обращения к Polza.AI на синтетике. Остались нестабильность транспорта и отказы синтеза, см. отчёт. Не удалять `.private/rc8-budget`, не возобновлять платные вызовы без нового согласования.
 
 ---
 

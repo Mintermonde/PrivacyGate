@@ -35,12 +35,33 @@ fn advice_is_scoped_to_message_analysis() {
 }
 
 #[test]
+fn rc8_budget_supports_synthesis() {
+    let dir = Scratch::new();
+    let mut body = json!({"model":"qwen/qwen4-35b-a3b","max_tokens":960,"store":false,"reasoning":{"effort":"none"},
+        "provider":{"allow_fallbacks":false,"only":["chutes/fp4"],"require_parameters":true,
+        "max_price":{"prompt":5,"completion":40,"request":0}}});
+    assert!(provider::reserve(&dir.0, &body.to_string(), false).is_err());
+    provider::reserve(&dir.0, &body.to_string(), true).unwrap();
+    body["max_tokens"] = json!(961);
+    assert!(provider::reserve(&dir.0, &body.to_string(), true).is_err());
+    assert!(provider::reserve_slot(&dir.0, true).is_err());
+    for _ in 1..40 {
+        provider::reserve_slot(&dir.0, false).unwrap();
+    }
+    assert!(provider::reserve_slot(&dir.0, false).is_err());
+    for _ in 0..20 {
+        provider::reserve_slot(&dir.0, true).unwrap();
+    }
+    assert!(provider::reserve_slot(&dir.0, true).is_err());
+}
+
+#[test]
 fn rc5_budget_persists_across_attempts_and_models() {
     let dir = Scratch::new();
     let mut body = json!({"model":"qwen/qwen4-35b-a3b","max_tokens":512,"store":false,"reasoning":{"effort":"none"},
         "provider":{"allow_fallbacks":false,"only":["chutes/fp4"],"require_parameters":true,
         "max_price":{"prompt":5,"completion":40,"request":0}}});
-    let reserve = |v: &Value| provider::reserve(&dir.0, &v.to_string());
+    let reserve = |v: &Value| provider::reserve(&dir.0, &v.to_string(), false);
     for (field, v) in [
         ("max_tokens", json!(513)),
         ("model", json!("unknown")),
@@ -617,6 +638,29 @@ async fn mock_has_no_audit_file() {
     assert_eq!(gateway.plan(id, &[Revenue]).await.unwrap(), [Revenue]);
     assert!(!dir.0.join("audit.jsonl").exists());
     assert_eq!(gateway.audit().await.unwrap(), "");
+}
+
+#[tokio::test]
+async fn rejected_completion_still_counts_reported_usage() {
+    let dir = Scratch::new();
+    let server = MockServer::start().await;
+    let gateway = Gateway::for_test(&server, &dir.0, 0);
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "usage":{"cost_rub":0.012,"prompt_tokens":12,"completion_tokens":512},
+            "choices":[{"finish_reason":"length","message":{"role":"assistant","content":"{"}}]
+        })))
+        .mount(&server)
+        .await;
+    let mut stats = GatewayCallStats::default();
+    assert!(
+        gateway
+            .plan_with_goals(Uuid::new_v4(), &[Debt], &[Goal::Result], &mut stats)
+            .await
+            .is_err()
+    );
+    assert_eq!(stats.costs_rub.len(), 1);
+    assert_eq!(stats.completion_tokens, 512);
 }
 
 #[tokio::test]

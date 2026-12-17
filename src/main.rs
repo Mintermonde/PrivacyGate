@@ -97,6 +97,7 @@ struct ApiDoc;
 struct Health {
     rc5_budget: bool,
     rc6_budget: bool,
+    rc8_budget: bool,
     revision: String,
     sources: std::collections::BTreeMap<String, String>,
     provider: String,
@@ -113,6 +114,7 @@ async fn health(State(app): State<Shared>) -> Json<Health> {
     Json(Health {
         rc5_budget: env::var_os("PRIVACYGATE_RC5_BUDGET").is_some(),
         rc6_budget: env::var_os("PRIVACYGATE_RC6_BUDGET").is_some(),
+        rc8_budget: env::var_os("PRIVACYGATE_RC8_BUDGET").is_some(),
         revision: gw.status().revision,
         provider: gw.provider().into(),
         model: gw.model().into(),
