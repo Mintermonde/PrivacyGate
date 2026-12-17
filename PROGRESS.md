@@ -1,3 +1,7 @@
+# Iteration 13 · RC.9
+
+База `17de48f`. [Аудит](docs/POST_RC8_ROOT_CAUSE_AUDIT.md) и [разбор тестов](docs/TEST_REPRESENTATIVENESS_AUDIT.md) сохранены в `8320bb0`. Согласованы [вариант B](docs/RC9_ARCHITECTURE_PROPOSAL.md) и [независимая приёмка](docs/RC9_ACCEPTANCE_STRATEGY.md). Переход к desktop зависит от проверки изоляции и сквозного прототипа. Закрытая выборка остаётся у владельца.
+
 # Iteration 12 · RC.8
 
 A. На ветке `iteration-12` (от RC.7 `f4f7508`) завершён Stage A архитектурный аудит: см. [docs/RC8_ARCHITECTURE_AUDIT.md](docs/RC8_ARCHITECTURE_AUDIT.md). Воспроизведены по исходникам все 11 дефектов ручной приёмки RC.7 (включая `%` в денежном столбце по эвристике `Workspace.tsx:261`, коллизию `"закуп"` с `Shortage` в `intake.rs:256`, сброс диалога на `Ok(None)` в `report.rs:269` и `main.rs:482`, статические шаблоны `analyze_safe`/`review`, блокировку рекомендаций вне `Reason` и отсутствие аудита `NULL`/`0` закупочных цен).
