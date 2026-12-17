@@ -417,6 +417,73 @@ async fn cancellation_after_delivery_still_records_the_result() {
 }
 
 #[tokio::test]
+async fn review_wire_excludes_canaries_and_has_a_paired_digest() {
+    let dir = Scratch::new();
+    let server = MockServer::start().await;
+    let gateway = Gateway::for_test(&server, &dir.0, 0);
+    Mock::given(method("POST")).and(path("/v1/chat/completions"))
+        .respond_with(|req:&wiremock::Request|{
+            let body:Value=serde_json::from_slice(&req.body).unwrap();
+            let choices=&body["response_format"]["json_schema"]["schema"]["properties"]["fact_0"]["enum"];
+            completion(json!({"order":[0],"fact_0":choices[1],"presentation":"Steps","relation":"Verification"}))
+        }).mount(&server).await;
+    for (name, threshold) in [("CANARY_FIRST", 981237), ("CANARY_SECOND", 971329)] {
+        let q = engine::parse(
+            format!(
+                "Топ-3 должников с долгом выше {threshold} рублей. Сделай вывод о концентрации. {name}"
+            ),
+            "2026-12-01".parse().unwrap(),
+        );
+        let mut stats = GatewayCallStats::default();
+        let review = gateway
+            .compose_with_goals(
+                Uuid::new_v4(),
+                &q.ops,
+                &[Goal::Review],
+                Focus::Evidence,
+                &mut stats,
+            )
+            .await
+            .unwrap();
+        assert_eq!(review.claims, [Claim::StressTest]);
+        assert_eq!((stats.network_calls, stats.responses), (1, 1));
+    }
+    let wire = server.received_requests().await.unwrap();
+    let audit = gateway.audit().await.unwrap();
+    let records: Vec<Value> = audit
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!((wire.len(), records.len()), (2, 4));
+    let mut previous = String::new();
+    for (req, pair) in wire.iter().zip(records.as_chunks::<2>().0) {
+        let raw = std::str::from_utf8(&req.body).unwrap();
+        assert!(raw.is_ascii());
+        for marker in [
+            "CANARY",
+            "981237",
+            "971329",
+            "2026",
+            "synthetic-test-key",
+            "Rank",
+            "Above",
+            "Below",
+        ] {
+            assert!(!raw.contains(marker) && !pair[0]["request_body"].to_string().contains(marker));
+        }
+        assert_eq!(
+            pair[0]["payload_sha256"],
+            format!("{:x}", Sha256::digest(&req.body))
+        );
+        assert_eq!(pair[0]["audit_id"], pair[1]["audit_id"]);
+        let body: Value = serde_json::from_str(raw).unwrap();
+        let user = body["messages"][1]["content"].as_str().unwrap();
+        assert_ne!(user, previous);
+        previous = user.to_owned();
+    }
+}
+
+#[tokio::test]
 async fn models_requires_a_paired_secret_free_audit() {
     let dir = Scratch::new();
     let server = MockServer::start().await;

@@ -305,12 +305,7 @@ pub(crate) fn bind(
             }
         }
     };
-    out.answer = if body.is_empty()
-        && out.trace.execution == "SKIPPED"
-        && !out.structured_data.rows.is_empty()
-    {
-        String::new()
-    } else if body.is_empty() {
+    out.answer = if body.is_empty() {
         if out.structured_data.rows.is_empty() {
             "Нет данных по указанным условиям.".into()
         } else {

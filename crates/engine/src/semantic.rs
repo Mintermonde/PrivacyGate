@@ -171,7 +171,7 @@ pub(crate) fn refine(q: &mut Request) {
             "прибыльнее",
             "выгодных",
         ]) && !has(&["валов", "маржинал", "рентабельн"]);
-        if ir.ambiguous_profit {
+        if ir.ambiguous_profit && q.clarify.is_none() {
             q.clarify=Some("По какому показателю ранжировать клиентов: по валовой прибыли в рублях или по маржинальности в процентах? Последний квартал трактуется как завершённый календарный квартал.".into());
         }
     } else if clients
@@ -280,7 +280,9 @@ pub(crate) fn refine(q: &mut Request) {
                 && (q.ops.contains(&Stock)
                     || q.ops.contains(&Margin)
                     || ir.aggregate == Aggregate::Count)
-            || (suffix.starts_with("единиц") || suffix == "шт") && q.ops.contains(&Debt)
+            || (suffix.starts_with("единиц") || suffix == "шт")
+                && !q.ops.contains(&Stock)
+                && ir.aggregate != Aggregate::Count
         {
             q.clarify = Some(
                 "Уточните единицу порога: рубли, количество или проценты согласно показателю."

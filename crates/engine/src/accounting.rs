@@ -15,7 +15,7 @@ const WAREHOUSES: &str = "Catalog_Склады";
 const STOCK: &str = "AccumulationRegister_ТоварыНаСкладах";
 const PAYROLL: &str = "Document_НачислениеЗарплаты";
 
-async fn active(db: &SqlitePool, table: &str, alias: &str) -> Result<String> {
+pub(crate) async fn active(db: &SqlitePool, table: &str, alias: &str) -> Result<String> {
     let columns = sqlx::query_scalar::<_, String>("SELECT lower(name) FROM pragma_table_info(?)")
         .bind(table)
         .fetch_all(db)

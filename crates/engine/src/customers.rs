@@ -68,7 +68,7 @@ fn count(fact: &mut LocalFact, op: Operation, q: &Request, label: &str, n: usize
     fact.answer = format!("{label}: {n}.");
     if let Some(period) = count_period(q, op) {
         fact.answer = format!("Период {period} · {}", fact.answer);
-        if !q.op_periods.is_empty() {
+        if !q.op_periods.is_empty() || q.semantic.group == crate::Group::Period {
             fact.columns.insert(0, "Период".into());
             fact.rows[0].insert(0, period);
         }
@@ -399,7 +399,8 @@ async fn ledger(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFact
     } else {
         q.range_for(op)
     };
-    let rows = sqlx::query("
+    let payments = crate::accounting::active(db, RECEIPTS, "p").await?;
+    let rows = sqlx::query(&format!("
         WITH docs AS (
             SELECT Контрагент_Key, Организация_Key, ЗаказКлиента_Key, Number, Date, 0 AS payment,
                    cast(СуммаДокумента AS TEXT) AS amount
@@ -409,8 +410,8 @@ async fn ledger(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFact
             UNION ALL
             SELECT Контрагент_Key, Организация_Key, ЗаказКлиента_Key, Number, Date, 1,
                    cast(СуммаДокумента AS TEXT)
-            FROM Document_ПоступлениеДенежныхСредств
-            WHERE lower(cast(Posted AS TEXT)) IN ('1','true')
+            FROM Document_ПоступлениеДенежныхСредств p
+            WHERE 1=1 {payments}
         )
         SELECT c.Ref_Key, c.Description, coalesce(c.Телефон,'') AS phone,
                substr(d.Date,1,10) AS day, d.Number, d.payment, d.amount, coalesce(o.Number,'') AS ord
@@ -422,7 +423,7 @@ async fn ledger(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFact
           AND substr(d.Date,1,10)<=?1 AND (?2 IS NULL OR d.Организация_Key=?2)
           AND (?3 IS NULL OR c.Ref_Key=?3) AND (?4 IS NULL OR o.Number=?4)
           AND c.ТипКонтрагента LIKE ?5
-        ORDER BY d.Date,d.payment,d.Number")
+        ORDER BY d.Date,d.payment,d.Number"))
         .bind(to).bind(&q.org).bind(&q.customer).bind(&q.order).bind(customer_kind(q))
         .fetch_all(db).await?;
     let act = op == Operation::Orders

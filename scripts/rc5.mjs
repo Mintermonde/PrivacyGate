@@ -4,6 +4,8 @@ import { join, resolve } from 'node:path'
 import { appendFileSync, copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
+import { verifyReport, reportCases } from './rc6-oracle.mjs'
+import { createSyntheticDb } from './composite.mjs'
 
 const questions = [
   'Выручка, количество заказов и средний чек за сентябрь 2026 года.',
@@ -125,13 +127,16 @@ async function run() {
     questions.splice(0,3,...local)
   }
   const stage=process.argv[2]
+  const v2=process.argv.includes('--rc6')
+  const synthetic=v2&&['--synthetic-smoke','--paid-smoke'].includes(stage)
+  const ollama=process.argv.includes('--ollama')
   const paid=['--paid-smoke','--paid-suite','--paid-secondary','--paid-empty'].includes(stage)
   const preflight=stage==='--catalog'||paid
   const secondary=stage==='--paid-secondary'
   const native=process.argv.includes('--native')
   const model=secondary?'deepseek/deepseek-v4.1-flash-1214':'qwen/qwen4-35b-a3b'
   const route=secondary?'modelrun/fp4':'chutes/fp4'
-  const budget=resolve('.private/rc5-budget')
+  const budget=resolve(v2?'.private/rc6-budget':'.private/rc5-budget')
   const slots=()=>readdirSync(budget).filter(x=>x.startsWith('slot-')).length
   const dir=mkdtempSync(resolve('.private/rc5-'))
   const home=native?join(dir,'PrivacyGate'):dir
@@ -140,24 +145,29 @@ async function run() {
     PRIVACYGATE_DESKTOP:'0',REFERENCE_DATE:'2026-12-01',CLOUD_PROVIDER:'mock',CLOUD_MODEL:'mock-v1'}
   delete env.CLOUD_API_KEY
   delete env.CLOUD_BASE_URL
+  if(synthetic){
+    env.PRIVACYGATE_DB=join(dir,'synthetic.sqlite')
+    createSyntheticDb(env.PRIVACYGATE_DB)
+  }
+  if(ollama) Object.assign(env,{CLOUD_PROVIDER:'ollama',CLOUD_MODEL:'qwen3:8b',CLOUD_BASE_URL:'http://127.0.0.1:11434/v1',CLOUD_TIMEOUT_SECONDS:'120',CLOUD_MAX_RETRIES:'0'})
   if(native) {
     env.LOCALAPPDATA=dir
     env.PATH=join(process.env.SystemRoot,'System32')
     delete env.WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS
-    for(const name of ['PrivacyGate.exe','WebView2Loader.dll']) copyFileSync(resolve('dist/v1.0.0-rc.5/desktop',name),join(dir,name))
+    for(const name of ['PrivacyGate.exe','WebView2Loader.dll']) copyFileSync(resolve(v2?'dist/v1.0.0-rc.6/desktop':'dist/v1.0.0-rc.5/desktop',name),join(dir,name))
   }
   if(preflight) {
     delete env.CLOUD_PROVIDER
     delete env.CLOUD_MODEL
     mkdirSync(budget,{recursive:true})
-    env.PRIVACYGATE_RC5_BUDGET=budget
+    env[v2?'PRIVACYGATE_RC6_BUDGET':'PRIVACYGATE_RC5_BUDGET']=budget
     mkdirSync(join(home,'.private'),{recursive:true})
     copyFileSync(join(profile,'providers.dpapi'),join(home,'.private/providers.dpapi'))
   }
   const proc=spawn(native?join(dir,'PrivacyGate.exe'):resolve('target/debug/privacygate.exe'),[],{cwd:dir,env,stdio:'ignore'})
   const headers={Authorization:`Bearer ${token}`,'Content-Type':'application/json'}
-  const api=async(path,data)=>{
-    const res=await fetch(`http://127.0.0.1:${port}/api/${path}`,{method:data?'POST':'GET',redirect:'error',
+  const api=async(path,data,method=data?'POST':'GET')=>{
+    const res=await fetch(`http://127.0.0.1:${port}/api/${path}`,{method,redirect:'error',
       headers,body:JSON.stringify(data)})
     if(!res.ok) throw Error('HTTP '+res.status)
     if(path==='audit/export') return (await res.text()).trim().split('\n').filter(Boolean).map(line=>JSON.parse(line))
@@ -178,7 +188,7 @@ async function run() {
       const current=saved.find(x=>x.model===model)
       const p=current?.routing
       const offer=catalog.find(x=>x.id===model)?.routes.find(x=>x.name===route)
-      const allowed=!!(h.rc5_budget && !state.restore_failed && current?.retries===0 && current.base_url==='https://polza.ai/api/v1' &&
+      const allowed=!!((v2?h.rc6_budget:h.rc5_budget) && !state.restore_failed && current?.retries===0 && current.base_url==='https://polza.ai/api/v1' &&
         !p.allow_fallbacks && (!p.only_providers.length||p.only_providers.includes(route)) &&
         (!p.price_limit_enabled || p.max_prompt_rub>=5 && p.max_completion_rub>=40) &&
         offer && !offer.is_unofficial && offer.json_schema==='supported' && offer.max_tokens && offer.reasoning_efforts.includes('none') &&
@@ -192,21 +202,50 @@ async function run() {
       if(!active.has_api_key||active.model!==model||active.retries||active.provider!=='polza'||!eq(active.active_routes,[route])) throw Error('route')
       headers['X-Provider-Revision']=active.revision
     }
-    if(!paid && h.provider!=='mock') throw Error('profile')
-    const cases=stage==='--variants'?variants:questions.map((q,i)=>[i+1,q])
+    if(!paid && h.provider!==(ollama?'ollama':'mock')) throw Error('profile')
+    if(v2){
+      const {id}=await api('chats',{})
+      const source=Object.keys(h.sources)[0]
+      await api(`chats/${id}`,{source},'PATCH')
+      headers['X-Chat-Id']=id
+      headers['X-Database-Id']=source
+    }
+    const cases=synthetic?[['smoke','Покажи топ-1 должников с долгом больше 2500 рублей, долю и вывод о концентрации']]:
+      stage==='--variants'?variants:questions.map((q,i)=>[i+1,q])
+    if(v2&&!synthetic&&stage!=='--variants')cases.push(...reportCases())
     for(const [id,question] of cases) {
-      if(stage==='--paid-smoke' && id!==2 || secondary && id!==10 || stage==='--paid-empty' && id!==9) continue
+      if(stage==='--paid-smoke' && !synthetic && id!==2 || secondary && id!==10 || stage==='--paid-empty' && id!==9) continue
       const before=paid?slots():0
-      const blocked=id===7||id===8
+      const blocked=id===7||id===8||id==='15'
       if(paid && !blocked && before+2>40) throw Error('budget')
       const r=await api('chat/query',{question})
-      let ok=oracle(id,r)
-      if(id===7 || id===8) {
+      let ok=synthetic?r.structured_data.rows.length===1&&close(r.structured_data.rows[0][4],4000)&&
+        close(r.sections?.[0].metrics.find(x=>x.kind==='share')?.value,100*4000/6000):
+        typeof id==='string'?verifyReport(id,r,sql):oracle(id,r)
+      if(v2&&id===2){
+        const [a,b]=r.structured_data.rows
+        ok &&= r.answer.includes(+b[1]>+a[1]?'рост':+b[1]<+a[1]?'снижение':'без изменений')
+      }
+      if(blocked) {
         const events=(await api('audit/security')).filter(e=>e.request_id===r.request_id)
         ok &&= events.length===1 && events[0].network_calls===0 && events[0].model_called===false &&
           !JSON.stringify(events).includes(question) && !r.llm.answer_valid && !(await api('audit')).some(e=>e.request_id===r.request_id)
       }
-      const coverage=r.trace.coverage===(id===9?'NO_DATA':[7,8].includes(id)?'BLOCKED':'COMPLETE')
+      const coverage=r.trace.coverage===(id===9?'NO_DATA':blocked?'BLOCKED':id==='14'?'NEEDS_CLARIFICATION':'COMPLETE')
+      if(v2){
+        const review=[5,10,'11','11b','smoke'].includes(id)
+        const calls=(ollama||paid)&&review?1:0
+        const m=r.llm
+        const missing=r.trace.obligations.filter(x=>!x.satisfied).map(x=>x.requirement)
+        const complete=r.trace.coverage==='COMPLETE'
+        const valid=!m.fallback&&m.network_calls===calls&&m.responses===calls&&m.validated===+review&&m.attempts===+review&&
+          m.source===(review?(calls?'model':'mock'):'local')&&r.trace.claims.length===+review&&
+          (!review||m.payload_verified&&r.trace.validation==='VALIDATED'&&r.trace.relation==='Verification')&&
+          m.answer_valid===review&&!m.plan_valid&&r.trace.audit_ids.length===calls&&
+          (!complete||!missing.length&&r.trace.obligations.length>0&&r.trace.execution==='OK')
+        console.log('v2',id,r.trace.coverage,'SQL',ok,'validation',valid,'missing',missing.join(','),'HTTP',m.network_calls,'ms',m.latency_ms,'tokens',m.total_tokens)
+        ok &&= valid
+      }
       if(paid) {
         const m=r.llm, calls=m.network_calls
         const records=(await api('audit/export')).filter(x=>x.request_id===r.request_id)
@@ -217,12 +256,13 @@ async function run() {
             ['received','failed'].includes(post?.delivery_status) && b?.model===model && raw.length<=4096 &&
             createHash('sha256').update(raw).digest('hex')===pre.payload_sha256 &&
             eq(b.provider.only,[route]) && b.provider.allow_fallbacks===false && b.max_tokens===512 &&
+            b.provider.require_parameters===true&&b.store===false&&b.reasoning.effort==='none'&&b.provider.max_price.request===0&&
             b.messages.length===2 && !/[^\x20-\x7e]|@|\d{4}/.test(JSON.stringify(b.messages)) &&
             !raw.includes(question) && !raw.includes(r.request_id) && !raw.includes(token) &&
-            r.structured_data.rows.flat().every(v=>v.length<5 || !raw.includes(v))
+            [...r.structured_data.rows.flat(),...(r.sections??[]).flatMap(s=>s.grid.rows.flat())].every(v=>v.length<5 || !raw.includes(v))
         })
         const charge=m.costs_rub.length===calls?m.costs_rub.reduce((a,b)=>a+b,0):null
-        const valid=blocked?calls===0:m.source==='model' && m.answer_valid && m.validated===2 && calls===2 && m.responses===2 && !m.fallback
+        const valid=v2?ok:blocked?calls===0:m.source==='model' && m.answer_valid && m.validated===2 && calls===2 && m.responses===2 && !m.fallback
         const summary={stage,id,model,route,ok,coverage,payload,valid,calls,responses:m.responses,fallback:m.fallback,
           ms:m.latency_ms,input:m.prompt_tokens,output:m.completion_tokens,charge,reserved:slots()/8,reason:r.trace.rejection_reason,http:r.trace.http_status}
         console.log(JSON.stringify(summary))
@@ -230,7 +270,7 @@ async function run() {
         if(!payload||slots()-before!==calls||calls>2||!Number.isFinite(charge)||charge<0||charge>calls/8||m.prompt_tokens>calls*16384||m.completion_tokens>calls*512) throw Error('accounting')
         if(!valid||!ok||!coverage) throw Error('validation')
       }
-      console.log(`T${String(id).padStart(2,'0')}`,ok?'PASS':'FAIL',r.status,r.trace.operations.join(','),'coverage',coverage)
+      console.log(`T${String(id).padStart(2,'0')}`,ok&&coverage?'PASS':'FAIL',r.status,r.trace.operations.join(','),'coverage',coverage)
       if(!ok||!coverage) process.exitCode=1
     }
   } finally {

@@ -168,6 +168,9 @@ async fn execute(
             .filter(|f| !f.rows.is_empty())
             .flat_map(|f| f.columns.iter().cloned())
             .collect();
+        if !section.summary.is_empty() && facts.iter().all(|f| f.answer.is_empty()) {
+            facts[0].answer = std::mem::take(&mut section.summary).trim().to_owned();
+        }
         pipeline::bind(out, facts, &response, &q.ops)?;
         if required
             .iter()
@@ -388,6 +391,12 @@ fn verify(
         record("matched", s.matched.to_string(), "шт.");
         if additive && s.matched > 0 {
             record("selected_sum", s.shown_sum.normalize().to_string(), unit);
+            if q.semantic.goals.selected_sum && step.op != Debt {
+                section.summary.push_str(&format!(
+                    "\nСумма по выбранным позициям: {:.2} {unit}.",
+                    s.shown_sum
+                ));
+            }
             if q.semantic.goals.total || q.semantic.goals.share {
                 record("population_sum", s.total.normalize().to_string(), unit);
                 if q.semantic.filtered() {
@@ -401,9 +410,13 @@ fn verify(
                 && let Some(p) = s.share()
             {
                 ratio = true;
-                record("share", format!("{p:.2}"), "%");
+                let rounded = p.round_dp_with_strategy(
+                    2,
+                    rust_decimal::RoundingStrategy::MidpointAwayFromZero,
+                );
+                record("share", format!("{rounded:.2}"), "%");
                 section.summary.push_str(&format!(
-                    "\nНа выбранные позиции приходится {p:.2}% общей суммы."
+                    "\nНа выбранные позиции приходится {rounded:.2}% общей суммы."
                 ));
                 if q.semantic.goals.conclusion {
                     let concentration = if p > Decimal::from(50) {
@@ -413,7 +426,16 @@ fn verify(
                     } else {
                         "меньше половины"
                     };
-                    section.summary.push_str(&format!(" Это {concentration} всей суммы при {} из {} участников. По одной доле нельзя судить о вероятности неплатежа.",s.keys.len(),s.population));
+                    section.summary.push_str(&format!(
+                        " Это {concentration} всей суммы при {} из {} участников.",
+                        s.keys.len(),
+                        s.population
+                    ));
+                    if step.op == Debt {
+                        section
+                            .summary
+                            .push_str(" По одной доле нельзя судить о вероятности неплатежа.");
+                    }
                     explained = true;
                 }
             }

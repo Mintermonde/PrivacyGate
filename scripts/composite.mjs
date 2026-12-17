@@ -7,7 +7,7 @@ function assert(cond, msg) {
   if (!cond) throw new Error(msg);
 }
 
-function createSyntheticDb(file) {
+export function createSyntheticDb(file) {
   const db = new DatabaseSync(file);
   for (const ddl of [
     'CREATE TABLE Catalog_Организации(Ref_Key TEXT,Description TEXT,ИНН TEXT)',
@@ -62,6 +62,7 @@ async function query(port, token, question) {
   return res.json();
 }
 
+if (import.meta.main) {
 const mode = process.argv[2] || 'mock';
 const dir = mkdtempSync(resolve('.private/pg-composite-'));
 const dbFile = join(dir, 'synthetic.sqlite');
@@ -175,4 +176,5 @@ try {
   try {
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
   } catch {}
+}
 }

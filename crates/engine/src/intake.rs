@@ -583,6 +583,14 @@ pub fn parse(raw: String, today: NaiveDate) -> Request {
 
     let unsupported = unsupported_clauses(&text, &ops);
     let limit = parse_limit(&text);
+    static BAD_LIMIT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b(?:топ|первые|первых|top)(?:[ -]?(?:0+|\d{4,})|[ -]-\d+)\b").unwrap()
+    });
+    let clarify = if BAD_LIMIT.is_match(&text) {
+        Some("Укажите положительный лимит от 1 до 999.".into())
+    } else {
+        clarify
+    };
     let count = !op_counts.is_empty();
     let mut request = Request {
         semantic: Default::default(),

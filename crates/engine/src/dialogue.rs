@@ -62,6 +62,16 @@ pub fn branches(root: Request) -> Vec<Request> {
             && part.contains("блок")
             && !part.contains(['.', ';'])
         {
+            if raw[stop..]
+                .split(['.', ';', '!', '?'])
+                .skip(1)
+                .any(|s| !s.trim().is_empty())
+            {
+                let mut request = root;
+                request.clarify =
+                    Some("Укажите содержание разделов перед инструкцией об оформлении.".into());
+                return vec![request];
+            }
             end = start;
             break;
         }
@@ -149,12 +159,32 @@ pub fn resolve_turn(input: Request, context: Option<&Context>) -> Result<Vec<Req
     if !follow || input.semantic.blocked {
         return Ok(branches(input));
     }
+    if let Some(message) = &input.clarify
+        && (input.semantic.filtered()
+            || message.contains("лимит")
+            || message.contains("порядок сортировки"))
+    {
+        return Err(message.clone());
+    }
     let ctx = context
         .ok_or("К какому результату относится уточнение? Сначала выполните запрос в этом чате.")?;
     if ctx.requests.len() != 1 {
         return Err("Уточните один раздел предыдущего отчёта и показатель.".into());
     }
     let mut q = ctx.requests[0].clone();
+    if (s.starts_with("убери ") || s.starts_with("исключи "))
+        && q.ops == [Orders]
+        && q.semantic.group == Group::Customer
+        && has(&["телефон", "почт", "контакт"])
+    {
+        if has(&["телефон", "контакт"]) {
+            q.semantic.phone = false;
+        }
+        if has(&["почт", "контакт"]) {
+            q.semantic.email = false;
+        }
+        return Ok(vec![q]);
+    }
     if has(&[
         "телефон",
         "почт",
@@ -167,7 +197,9 @@ pub fn resolve_turn(input: Request, context: Option<&Context>) -> Result<Vec<Req
         "⟦",
     ]) || !input.unsupported.is_empty()
     {
-        return Err("Для изменения списка полей сформулируйте новый самостоятельный запрос.".into());
+        return Err(
+            "Для изменения списка полей сформулируйте новый самостоятельный запрос.".into(),
+        );
     }
     if choose {
         let margin = has(&["маржинал", "процент"]);
@@ -256,13 +288,21 @@ pub fn resolve_turn(input: Request, context: Option<&Context>) -> Result<Vec<Req
             return Err("Не найден однозначный предыдущий список для отбора.".into());
         }
         if has(&["клиент", "контрагент", "долг", "задолж"]) && q.semantic.group != Group::Customer
-            || has(&["долг", "задолж"]) && !q.ops.contains(&Debt)
             || input.limit.is_some_and(|n| n > ctx.keys.len())
         {
             return Err(
                 "Нужная выборка выходит за пределы предыдущего результата. Задайте новый запрос."
                     .into(),
             );
+        }
+        if has(&["долг", "задолж"]) && !q.ops.contains(&Debt) {
+            if input.ops != [Debt] || input.semantic.filtered() || input.clarify.is_some() {
+                return Err("Уточните один показатель для выбранных клиентов.".into());
+            }
+            q = input.clone();
+            if q.periods.is_empty() {
+                q.periods.push(("0001-01-01".into(), q.today.to_string()));
+            }
         }
         q.semantic.selected = ctx.keys.clone();
         q.limit = input.limit.or(q.limit);
