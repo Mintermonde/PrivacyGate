@@ -1,12 +1,23 @@
 use crate::{Group, Operation::*, Request, Sort, parse};
 use chrono::{Datelike, Days, Months, NaiveDate};
 use regex::Regex;
+use rust_decimal::Decimal;
 use std::sync::LazyLock;
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BaselineSnapshot {
+    pub count: usize,
+    pub base_sum: Option<Decimal>,
+    pub expected_sum: Option<Decimal>,
+    pub label: String,
+}
+
+#[derive(Clone, Default)]
 pub struct Context {
     pub requests: Vec<Request>,
     pub keys: Vec<String>,
+    pub baseline: Option<BaselineSnapshot>,
+    pub current: Option<BaselineSnapshot>,
 }
 
 fn domain(s: &str) -> Option<Group> {
@@ -133,15 +144,39 @@ pub fn resolve_turn(input: Request, context: Option<&Context>) -> Result<Vec<Req
             "почт",
         ])
         && s.split_whitespace().count() <= 6;
-    let follow = choose
+    let scenario_rate_in_input = crate::semantic::parse_fraction_or_percent(s);
+    let has_anaphora_or_delta = (input.ops.is_empty()
+        && (has(&[
+            " их ",
+            "их общ",
+            " они ",
+            "оставь",
+            "убери",
+            "исключи",
+            "увелич",
+            "уменьш",
+            "удвой",
+            "то же сам",
+            "такую же",
+            "такой же",
+            "первоначальн",
+            "исходн",
+            "посчитай то же",
+            "а если",
+            "если они",
+            "теперь",
+        ]) || input.semantic.post_filter.is_some()
+            || scenario_rate_in_input.is_some()))
         || [
             "а теперь",
             "оставь",
-            "теперь только",
+            "теперь",
             "за предыдущ",
             "за прошл",
-            "а если порог",
-            "увеличь порог",
+            "а если",
+            "если они",
+            "увеличь",
+            "уменьш",
             "добавь",
             "убери",
             "исключи",
@@ -149,13 +184,17 @@ pub fn resolve_turn(input: Request, context: Option<&Context>) -> Result<Vec<Req
             "рассчитай их",
             "сравни с прошл",
             "сравни с предыдущ",
+            "сравни с первоначальн",
+            "сравни с исходн",
             "покажи это",
             "только для выбран",
             "их общ",
             "только перв",
+            "а за ",
         ]
         .iter()
         .any(|v| s.starts_with(v));
+    let follow = choose || has_anaphora_or_delta;
     if !follow || input.semantic.blocked {
         return Ok(branches(input));
     }
@@ -220,9 +259,12 @@ pub fn resolve_turn(input: Request, context: Option<&Context>) -> Result<Vec<Req
     if has(&[
         "предыдущий месяц",
         "прошлый месяц",
+        "предыдущий квартал",
+        "прошлый квартал",
         "прошлым период",
         "предыдущим период",
-    ]) {
+    ]) || (!input.periods.is_empty() && input.ops.is_empty() && !s.contains("сравни"))
+    {
         if !q.op_periods.is_empty() || q.periods.len() > 1 {
             return Err("Укажите один базовый период сравнения.".into());
         }
@@ -230,10 +272,15 @@ pub fn resolve_turn(input: Request, context: Option<&Context>) -> Result<Vec<Req
         if compare && q.semantic.group != Group::Period {
             return Err("Сравнение доступно для финансовых показателей по периодам.".into());
         }
-        let span = if let Some((a, b)) = q.periods.first() {
-            previous(a, b).ok_or("Уточните базовый период.")?
+        let span = if has(&["предыдущ", "прошл"])
+            && let Some((a, b)) = q.periods.first()
+            && a != "0001-01-01"
+        {
+            previous(a, b)
+                .or_else(|| input.periods.first().cloned())
+                .ok_or("Уточните базовый период.")?
         } else if !compare {
-            input.periods.first().cloned().ok_or("Уточните месяц.")?
+            input.periods.first().cloned().ok_or("Уточните период.")?
         } else {
             return Err("Какой период использовать как базовый?".into());
         };
@@ -242,6 +289,42 @@ pub fn resolve_turn(input: Request, context: Option<&Context>) -> Result<Vec<Req
             q.semantic.compare = true;
         } else {
             q.periods = vec![span];
+        }
+        changed = true;
+    }
+    if has(&["первоначальн", "исходн"]) && has(&["сравни", "разниц", "отличи", "измен"])
+    {
+        if ctx.baseline.is_none() {
+            return Err("Исходная выборка для сравнения не сохранена в текущем чате.".into());
+        }
+        q.semantic.compare_baseline = true;
+        if !ctx.keys.is_empty() && q.semantic.selected.is_empty() {
+            q.semantic.selected = ctx.keys.clone();
+        }
+        changed = true;
+    }
+    if let Some((rate, rate_label)) = scenario_rate_in_input
+        && (q.ops.contains(&Debt) || q.semantic.scenario.is_some())
+    {
+        q.semantic.scenario = Some(crate::ScenarioSpec {
+            kind: crate::ScenarioKind::DebtRepayment { rate, rate_label },
+        });
+        q.semantic.goals.selected_sum = true;
+        if !ctx.keys.is_empty() && q.semantic.selected.is_empty() {
+            q.semantic.selected = ctx.keys.clone();
+        }
+        changed = true;
+    }
+    if let Some(pred) = input.semantic.post_filter.clone() {
+        if !q.ops.contains(&Debt) {
+            return Err("Фильтрация по сумме платежа применима к расчётам по должникам.".into());
+        }
+        if q.semantic.scenario.is_none() {
+            return Err("Сначала задайте сценарий погашения задолженности.".into());
+        }
+        q.semantic.post_filter = Some(pred);
+        if !ctx.keys.is_empty() && q.semantic.selected.is_empty() {
+            q.semantic.selected = ctx.keys.clone();
         }
         changed = true;
     }
@@ -261,7 +344,9 @@ pub fn resolve_turn(input: Request, context: Option<&Context>) -> Result<Vec<Req
         }
         changed = true;
     }
-    if s.starts_with("убери ") || s.starts_with("исключи ") {
+    if input.semantic.post_filter.is_none()
+        && (s.starts_with("убери ") || s.starts_with("исключи "))
+    {
         if !q.ops.contains(&Stock) || q.warehouse.is_some() {
             return Err("Укажите исходную выборку складов.".into());
         }
@@ -348,6 +433,7 @@ mod tests {
         let ctx = Context {
             requests: vec![query("Топ-3 должников с долгом свыше 0,5 млн")],
             keys: vec!["a".into(), "b".into(), "c".into()],
+            ..Context::default()
         };
         let result = resolve_turn(follow(), Some(&ctx)).unwrap();
         assert_eq!(result[0].limit, Some(2));
@@ -358,5 +444,63 @@ mod tests {
             query("Прибыль за последний квартал").periods[0].0,
             "2025-10-01"
         );
+    }
+
+    #[test]
+    fn scenario_and_multiturn_modifications_preserve_constraints() {
+        let q1 = query(
+            "Какую сумму можно ожидать от топ-5 должников, если они погасят 40% задолженности, и сколько это процентов от всей задолженности?",
+        );
+        assert_eq!(q1.limit, Some(5));
+        assert!(q1.semantic.goals.share);
+        assert!(matches!(
+            q1.semantic.scenario.as_ref().map(|s| &s.kind),
+            Some(crate::ScenarioKind::DebtRepayment { rate, .. }) if *rate == Decimal::new(40, 2)
+        ));
+        let mut ctx = Context {
+            requests: vec![q1],
+            keys: vec![
+                "k1".into(),
+                "k2".into(),
+                "k3".into(),
+                "k4".into(),
+                "k5".into(),
+            ],
+            baseline: Some(BaselineSnapshot {
+                count: 5,
+                base_sum: Some(Decimal::from(5_000_000)),
+                expected_sum: Some(Decimal::from(2_000_000)),
+                label: "Топ-5 (40%)".into(),
+            }),
+            current: None,
+        };
+        let q2 = resolve_turn(query("Оставь только первых трёх"), Some(&ctx)).unwrap();
+        assert_eq!(q2[0].limit, Some(3));
+        assert!(q2[0].semantic.scenario.is_some());
+        ctx.requests = q2;
+        ctx.keys = vec!["k1".into(), "k2".into(), "k3".into()];
+
+        let q3 = resolve_turn(query("А если они вернут только четверть?"), Some(&ctx)).unwrap();
+        assert_eq!(q3[0].limit, Some(3));
+        assert!(matches!(
+            q3[0].semantic.scenario.as_ref().map(|s| &s.kind),
+            Some(crate::ScenarioKind::DebtRepayment { rate, .. }) if *rate == Decimal::new(25, 2)
+        ));
+        ctx.requests = q3;
+
+        let q4 = resolve_turn(
+            query("Исключи тех, кто перечислит меньше 250 тысяч"),
+            Some(&ctx),
+        )
+        .unwrap();
+        assert!(q4[0].semantic.post_filter.as_ref().is_some_and(|p| {
+            p.target == crate::expr::ValueTarget::ProjectedValue
+                && p.op == crate::expr::CmpOp::Ge
+                && p.value == Decimal::from(250_000)
+        }));
+        ctx.requests = q4;
+
+        let q5 = resolve_turn(query("Сравни с первоначальной выборкой"), Some(&ctx)).unwrap();
+        assert!(q5[0].semantic.compare_baseline);
     }
 }

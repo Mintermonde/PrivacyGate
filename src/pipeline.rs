@@ -336,6 +336,8 @@ pub(crate) fn validate_fact(
         return Some("Не все поля заполнены.");
     }
     if op == Stock
+        && !q.is_count(Stock)
+        && !ir.goals.count
         && (!has("Товар")
             || !has("Склад")
             || !has("Остаток")
@@ -434,6 +436,10 @@ pub(crate) fn validate_fact(
         && periods.len() <= 1
         && let Some(n) = f.matched
         && !(op == Orders && q.is_count(op) && ir.group != Group::Customer)
+        && !(op == Stock
+            && (q.is_count(Stock) || ir.goals.count)
+            && q.limit.is_none()
+            && has("Количество позиций"))
     {
         if f.rows.len() != n.min(q.limit.unwrap_or(n)) {
             return Some("Количество строк не соответствует отбору и лимиту.");

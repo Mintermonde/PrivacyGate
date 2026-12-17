@@ -1,7 +1,41 @@
-use crate::{Operation::*, Request};
+use crate::{
+    Operation::*,
+    Request,
+    expr::{CmpOp, Predicate, ValueTarget},
+};
 use regex::Regex;
 use rust_decimal::Decimal;
 use std::sync::LazyLock;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CounterfactualTarget {
+    ProfitAtRefMargin,
+    RevenueForRefProfit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScenarioKind {
+    DebtRepayment {
+        rate: Decimal,
+        rate_label: String,
+    },
+    MarginCounterfactual {
+        metric: CounterfactualTarget,
+        target_period: Option<(String, String)>,
+        ref_period: Option<(String, String)>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScenarioSpec {
+    pub kind: ScenarioKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitRatioSpec {
+    pub per: Decimal,
+    pub base_label: String,
+}
 
 #[derive(Default, PartialEq, Eq, Clone, Copy)]
 pub enum Group {
@@ -49,6 +83,11 @@ pub struct Semantics {
     pub cost: bool,
     pub compare: bool,
     pub blocked: bool,
+    pub scenario: Option<ScenarioSpec>,
+    pub unit_ratio: Option<UnitRatioSpec>,
+    pub post_filter: Option<Predicate>,
+    pub compare_baseline: bool,
+    pub uncaptured_formula: bool,
 }
 impl Semantics {
     pub fn accepts(&self, n: Decimal) -> bool {
@@ -72,10 +111,10 @@ impl Semantics {
 }
 
 pub(crate) fn refine(q: &mut Request) {
-    let s = &q.text;
+    let s = q.text.clone();
     let has = |words: &[&str]| words.iter().any(|w| s.contains(w));
     let ir = &mut q.semantic;
-    ir.blocked = crate::prohibited(s);
+    ir.blocked = crate::prohibited(&s);
     if ir.blocked {
         return;
     }
@@ -106,6 +145,10 @@ pub(crate) fn refine(q: &mut Request) {
         "доли",
         "какой процент",
         "какую часть",
+        "сколько это процент",
+        "сколько процент",
+        "процент от",
+        "процентов от",
         "концентрац",
     ]);
     ir.goals.conclusion = has(&["вывод", "концентрац", "интерпрет"]);
@@ -116,12 +159,19 @@ pub(crate) fn refine(q: &mut Request) {
         "их общ",
         "общий долг топ",
         "итог по",
+        "какую сумму",
+        "сколько можно ожидать",
+        "сколько они верн",
+        "сколько перечисл",
     ]);
     ir.goals.total = has(&[
         "общую дебитор",
         "общей задолж",
         "общей дебитор",
         "общая задолж",
+        "от всей задолж",
+        "от общего долг",
+        "всей задолженности",
         "всей компании",
     ]);
     if ir.cost && !q.ops.contains(&Profit) {
@@ -250,11 +300,18 @@ pub(crate) fn refine(q: &mut Request) {
     {
         ir.group = Group::Period;
     }
+    let (bound_source, parsed_post) = extract_post_filter(&s);
+    if let Some(pred) = parsed_post {
+        q.semantic.post_filter = Some(pred);
+    }
+    extract_scenarios_and_ratios(q);
+    let ir = &mut q.semantic;
+
     static BOUND: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
         r"(не\s+(?:менее|более|меньше|больше|ниже|выше)|менее|более|меньше|больше|ниже|выше|свыше|превыша\w+|<=|>=|<|>|≤|≥)\s*(?:чем\s+)?(-?\d+(?:\s\d{3}\b)*(?:[.,]\d+)?)\s*(тыс\w*|млн|миллион\w*|руб\w*|₽|%|единиц\w*|шт)?").unwrap()
     });
-    for cap in BOUND.captures_iter(s) {
+    for cap in BOUND.captures_iter(&bound_source) {
         let suffix = cap.get(3).map_or("", |v| v.as_str());
         let scale = if suffix.starts_with("тыс") {
             1000
@@ -331,10 +388,11 @@ pub(crate) fn refine(q: &mut Request) {
         q.unsupported
             .push("Рекомендации доступны для анализа обращений.".into());
     }
-    if ir.compare && q.periods.len() > 1 && q.op_periods.is_empty() {
+    if ir.compare && q.periods.len() > 1 && q.op_periods.is_empty() && ir.scenario.is_none() {
         q.periods.sort();
     }
     if has(&["сравни", "изменение", "изменения"])
+        && !ir.compare_baseline
         && ir.group == Group::Period
         && q.periods.len() < 2
         && !has(&[
@@ -362,5 +420,370 @@ pub(crate) fn refine(q: &mut Request) {
     {
         q.clarify =
             Some("Поддерживается сортировка по числовому показателю. Уточните порядок.".into());
+    }
+    for (kw, reason) in [
+        (
+            "медиан",
+            "Расчёт медианы не поддерживается текущим движком.",
+        ),
+        (
+            "дисперс",
+            "Расчёт дисперсии не поддерживается текущим движком.",
+        ),
+        (
+            "стандартн отклон",
+            "Стандартное отклонение не поддерживается текущим движком.",
+        ),
+        (
+            "корреляц",
+            "Корреляционный анализ не поддерживается текущим движком.",
+        ),
+        (
+            "регресси",
+            "Регрессионный анализ не поддерживается текущим движком.",
+        ),
+        (
+            "прогноз на ",
+            "Прогнозное моделирование не поддерживается: приведите только подтверждённые факты.",
+        ),
+        (
+            "вероятност",
+            "Вероятностное оценивание не поддерживается имеющимися данными.",
+        ),
+        (
+            "эластичн",
+            "Оценка эластичности не поддерживается текущим движком.",
+        ),
+        (
+            "курс доллар",
+            "Внешние валютные курсы недоступны в локальной базе.",
+        ),
+        (
+            "курс евро",
+            "Внешние валютные курсы недоступны в локальной базе.",
+        ),
+    ] {
+        if s.contains(kw) && !q.unsupported.iter().any(|u| u == reason) {
+            q.semantic.uncaptured_formula = true;
+            q.unsupported.push(reason.into());
+        }
+    }
+}
+
+pub(crate) fn parse_ru_number_phrase(raw: &str) -> Option<Decimal> {
+    let cleaned = raw.trim().replace('ё', "е");
+    if cleaned.is_empty() {
+        return None;
+    }
+    static DIGIT_NUM: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(-?\d+(?:\s\d{3}\b)*(?:[.,]\d+)?)").unwrap());
+    let has_tys = cleaned.contains("тыс");
+    let has_mln = cleaned.contains("млн") || cleaned.contains("миллион");
+    if cleaned.contains("полмиллион") {
+        return Some(Decimal::from(500_000));
+    }
+    if let Some(cap) = DIGIT_NUM.captures(&cleaned)
+        && let Ok(v) = cap[1].replace(' ', "").replace(',', ".").parse::<Decimal>()
+    {
+        let mult = if has_mln {
+            Decimal::from(1_000_000)
+        } else if has_tys {
+            Decimal::from(1_000)
+        } else {
+            Decimal::ONE
+        };
+        return v.checked_mul(mult);
+    }
+    let mut total: i64 = 0;
+    let mut matched = false;
+    for w in cleaned.split(|c: char| !c.is_alphabetic()) {
+        let val = match w {
+            "ноль" => Some(0),
+            "один" | "одна" | "одного" | "одной" => Some(1),
+            "два" | "две" | "двух" => Some(2),
+            "три" | "трех" => Some(3),
+            "четыре" | "четырех" => Some(4),
+            "пять" | "пяти" => Some(5),
+            "шесть" | "шести" => Some(6),
+            "семь" | "семи" => Some(7),
+            "восемь" | "восьми" => Some(8),
+            "девять" | "девяти" => Some(9),
+            "десять" | "десяти" => Some(10),
+            "одиннадцать" => Some(11),
+            "двенадцать" => Some(12),
+            "пятнадцать" => Some(15),
+            "двадцать" | "двадцати" => Some(20),
+            "тридцать" | "тридцати" => Some(30),
+            "сорок" | "сорока" => Some(40),
+            "пятьдесят" | "пятидесяти" => Some(50),
+            "шестьдесят" => Some(60),
+            "семьдесят" => Some(70),
+            "восемьдесят" => Some(80),
+            "девяносто" => Some(90),
+            "сто" | "ста" => Some(100),
+            "двести" | "двухсот" => Some(200),
+            "триста" | "трехсот" => Some(300),
+            "четыреста" => Some(400),
+            "пятьсот" | "пятисот" => Some(500),
+            "шестьсот" => Some(600),
+            "семьсот" => Some(700),
+            "восемьсот" => Some(800),
+            "девятьсот" => Some(900),
+            _ => None,
+        };
+        if let Some(n) = val {
+            total += n;
+            matched = true;
+        }
+    }
+    if !matched {
+        return None;
+    }
+    let scale = if has_mln {
+        1_000_000
+    } else if has_tys {
+        1_000
+    } else {
+        1
+    };
+    Decimal::from(total).checked_mul(Decimal::from(scale))
+}
+
+pub(crate) fn parse_fraction_or_percent(s: &str) -> Option<(Decimal, String)> {
+    static PCT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(\d+(?:[.,]\d+)?)\s*(?:%|процент\w*)").unwrap());
+    static FRAC: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b(\d{1,2})\s*/\s*(\d{1,2})\b").unwrap());
+    if let Some(cap) = PCT.captures(s)
+        && let Ok(pct) = cap[1].replace(',', ".").parse::<Decimal>()
+    {
+        return Some((pct / Decimal::from(100), format!("{}%", cap[1].trim())));
+    }
+    for (needle, rate, label) in [
+        ("три четверт", Decimal::new(75, 2), "три четверти (75%)"),
+        ("две трет", Decimal::from(2) / Decimal::from(3), "две трети"),
+        ("четверт", Decimal::new(25, 2), "четверть (25%)"),
+        ("половин", Decimal::new(50, 2), "половина (50%)"),
+        ("треть", Decimal::ONE / Decimal::from(3), "треть"),
+        ("пят", Decimal::new(20, 2), "пятая часть (20%)"),
+        ("десят", Decimal::new(10, 2), "десятая часть (10%)"),
+    ] {
+        if needle.len() >= 5 && s.contains(needle) {
+            if matches!(needle, "пят" | "десят") && !s.contains("част") {
+                continue;
+            }
+            return Some((rate, label.into()));
+        }
+    }
+    if s.contains("процент")
+        && let Some(idx) = s.find("процент")
+    {
+        let prefix = &s[..idx];
+        let tail: String = prefix
+            .split_whitespace()
+            .rev()
+            .take(2)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if let Some(v) = parse_ru_number_phrase(&tail)
+            && v > Decimal::ZERO
+            && v <= Decimal::from(100)
+        {
+            return Some((v / Decimal::from(100), format!("{v}%")));
+        }
+    }
+    if let Some(cap) = FRAC.captures(s)
+        && let (Ok(a), Ok(b)) = (cap[1].parse::<u32>(), cap[2].parse::<u32>())
+        && b > 1
+        && a > 0
+        && a <= b
+    {
+        return Some((Decimal::from(a) / Decimal::from(b), format!("{a}/{b}")));
+    }
+    None
+}
+
+pub(crate) fn extract_post_filter(s: &str) -> (String, Option<Predicate>) {
+    static POST_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?P<verb>(?:(?:исключ\w*|убер\w*|убрать|кроме|остав\w*)[^.;!?]*?)?(?:перечисл\w*|верн\w*|заплат\w*|погас\w*|внес\w*|отдаст\w*|ожида\w*))\s+(?P<op>не\s+(?:менее|более|меньше|больше)|менее|более|меньше|больше|свыше|от|до|<=|>=|<|>|≤|≥)\s*(?:чем\s+)?(?P<val>[^,.;?]+)"
+        )
+        .unwrap()
+    });
+    let Some(m) = POST_RE.captures(s) else {
+        return (s.to_owned(), None);
+    };
+    let val_raw = m.name("val").map_or("", |v| v.as_str());
+    let Some(value) = parse_ru_number_phrase(val_raw) else {
+        return (s.to_owned(), None);
+    };
+    let verb = m.name("verb").map_or("", |v| v.as_str());
+    let negated = verb.contains("исключ")
+        || verb.contains("убер")
+        || verb.contains("убрать")
+        || verb.contains("кроме");
+    let raw_op = m.name("op").map_or("", |v| v.as_str());
+    let op_neg = raw_op.starts_with("не ");
+    let base_token = raw_op.split_whitespace().last().unwrap_or("");
+    let mut cmp = match base_token {
+        "более" | "больше" | "свыше" | ">" => CmpOp::Gt,
+        "от" | ">=" | "≥" => CmpOp::Ge,
+        "менее" | "меньше" | "<" => CmpOp::Lt,
+        "до" | "<=" | "≤" => CmpOp::Le,
+        _ => CmpOp::Ge,
+    };
+    if op_neg {
+        cmp = cmp.invert();
+    }
+    if negated {
+        cmp = cmp.invert();
+    }
+    let full = m.get(0).unwrap();
+    let mut cleaned = String::with_capacity(s.len());
+    cleaned.push_str(&s[..full.start()]);
+    cleaned.push_str(&s[full.end()..]);
+    (
+        cleaned,
+        Some(Predicate {
+            target: ValueTarget::ProjectedValue,
+            op: cmp,
+            value,
+        }),
+    )
+}
+
+fn extract_scenarios_and_ratios(q: &mut Request) {
+    let s = &q.text;
+    let has = |words: &[&str]| words.iter().any(|w| s.contains(w));
+    static UNIT_RATIO_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"на\s+(?:каждые\s+)?(\d+(?:[.,]\d+)?)?\s*(?:руб\w*|₽)?\s*выруч\w*").unwrap()
+    });
+    if has(&["себестоим", "расход на выпуск"])
+        && let Some(cap) = UNIT_RATIO_RE.captures(s)
+    {
+        let per = cap
+            .get(1)
+            .and_then(|m| m.as_str().replace(',', ".").parse::<Decimal>().ok())
+            .unwrap_or(Decimal::ONE);
+        q.semantic.cost = true;
+        q.semantic.unit_ratio = Some(UnitRatioSpec {
+            per,
+            base_label: "выручки".into(),
+        });
+        if !q.ops.contains(&Profit) {
+            q.ops.push(Profit);
+        }
+    }
+
+    let counterfactual_hit = has(&[
+        "какой была бы прибыл",
+        "какая была бы прибыл",
+        "какой бы была прибыл",
+        "при марже",
+        "при рентабельност",
+        "если бы марж",
+        "если бы рентабельн",
+        "какая выручка понадоби",
+    ]);
+    if counterfactual_hit {
+        static REF_PERIOD_RE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
+                r"(?:при\s+(?:марж\w*|рентабельност\w*)|(?:марж\w*|рентабельност\w*)\s+(?:за\s+)?|уровн\w*\s+)([^,.;?]+)",
+            )
+            .unwrap()
+        });
+        let ref_period = REF_PERIOD_RE
+            .captures(s)
+            .and_then(|c| crate::dates::periods(&c[1], q.today))
+            .and_then(|v| v.into_iter().next())
+            .or_else(|| {
+                if q.periods.len() >= 2 {
+                    Some(q.periods[0].clone())
+                } else {
+                    None
+                }
+            });
+        let target_period = q
+            .periods
+            .iter()
+            .find(|p| ref_period.as_ref().is_none_or(|rp| *p != rp))
+            .cloned()
+            .or_else(|| q.periods.last().cloned());
+        let metric = if has(&["какая выручка", "сколько выручки понадоб", "нужна выручка"])
+        {
+            CounterfactualTarget::RevenueForRefProfit
+        } else {
+            CounterfactualTarget::ProfitAtRefMargin
+        };
+        q.semantic.scenario = Some(ScenarioSpec {
+            kind: ScenarioKind::MarginCounterfactual {
+                metric,
+                target_period,
+                ref_period,
+            },
+        });
+        if !q.ops.contains(&Profit) {
+            q.ops.push(Profit);
+        }
+    }
+
+    let is_debt_scenario = (q.ops.contains(&Debt)
+        || has(&["долг", "задолж", "должни", "перечисл", "погас", "верн"]))
+        && has(&[
+            "если",
+            "погас",
+            "верн",
+            "перечисл",
+            "четверт",
+            "половин",
+            "треть",
+            "ожида",
+            "допустим",
+            "предполож",
+        ]);
+    if is_debt_scenario
+        && q.semantic.scenario.is_none()
+        && let Some((rate, label)) = parse_fraction_or_percent(s)
+    {
+        q.semantic.scenario = Some(ScenarioSpec {
+            kind: ScenarioKind::DebtRepayment {
+                rate,
+                rate_label: label,
+            },
+        });
+        q.semantic.goals.selected_sum = true;
+    }
+
+    // Avoid duplicating redundant standalone Revenue/Margin blocks when they were only referenced as ratio/counterfactual bases.
+    if (q.semantic.unit_ratio.is_some()
+        || matches!(
+            q.semantic.scenario.as_ref().map(|x| &x.kind),
+            Some(ScenarioKind::MarginCounterfactual { .. })
+        ))
+        && q.ops.contains(&Profit)
+    {
+        q.op_periods
+            .retain(|(op, _)| !matches!(op, Revenue | Profit | Margin));
+        let explicit_rev = has(&[
+            "выручка за",
+            "общая выручка",
+            "сравни выручку",
+            "покажи выручку",
+        ]);
+        let explicit_margin = has(&[
+            "покажи марж",
+            "покажи рентабельн",
+            "сравни рентабельн",
+            "рентабельность продаж",
+        ]);
+        if !explicit_rev {
+            q.ops.retain(|op| *op != Revenue);
+        }
+        if !explicit_margin {
+            q.ops.retain(|op| *op != Margin);
+        }
     }
 }

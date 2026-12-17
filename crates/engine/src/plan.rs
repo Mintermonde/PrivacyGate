@@ -20,6 +20,7 @@ pub enum Unit {
     Percent,
 }
 
+#[derive(Clone)]
 pub struct Selection {
     pub unit: Unit,
     pub population: usize,
@@ -114,6 +115,11 @@ pub enum Obligation {
     Reference,
     Cost,
     Comparison,
+    DerivedRatio,
+    Scenario,
+    Counterfactual,
+    PostFilter,
+    BaselineComparison,
 }
 
 pub struct Step {
@@ -150,6 +156,36 @@ impl Step {
             (!ir.selected.is_empty(), Reference),
             (ir.cost && op == Operation::Profit, Cost),
             (q.periods_for(op).len() > 1, Comparison),
+            (
+                ir.unit_ratio.is_some()
+                    && matches!(
+                        op,
+                        Operation::Profit | Operation::Revenue | Operation::Margin
+                    ),
+                DerivedRatio,
+            ),
+            (
+                matches!(
+                    ir.scenario.as_ref().map(|s| &s.kind),
+                    Some(crate::ScenarioKind::DebtRepayment { .. })
+                ) && op == Operation::Debt,
+                Scenario,
+            ),
+            (
+                matches!(
+                    ir.scenario.as_ref().map(|s| &s.kind),
+                    Some(crate::ScenarioKind::MarginCounterfactual { .. })
+                ) && matches!(
+                    op,
+                    Operation::Profit | Operation::Margin | Operation::Revenue
+                ),
+                Counterfactual,
+            ),
+            (
+                ir.post_filter.is_some() && op == Operation::Debt,
+                PostFilter,
+            ),
+            (ir.compare_baseline, BaselineComparison),
         ] {
             if needed {
                 required.push(item)

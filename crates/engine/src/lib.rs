@@ -4,11 +4,15 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 mod dates;
 pub mod dialogue;
+pub mod expr;
 mod intake;
 pub mod plan;
 mod semantic;
 pub use intake::{parse, prohibited};
-pub use semantic::{Aggregate, Group, Semantics, Sort};
+pub use semantic::{
+    Aggregate, CounterfactualTarget, Group, ScenarioKind, ScenarioSpec, Semantics, Sort,
+    UnitRatioSpec,
+};
 mod accounting;
 mod customers;
 mod entities;
@@ -105,6 +109,8 @@ pub struct LocalFact {
     pub warnings: Vec<String>,
     pub clarify: bool,
     pub disclosure: DisclosureMeta,
+    pub item_rows: Vec<(String, String, rust_decimal::Decimal)>,
+    pub derived_values: std::collections::BTreeMap<String, String>,
 }
 
 impl fmt::Debug for LocalFact {

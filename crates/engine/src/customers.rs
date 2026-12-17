@@ -499,12 +499,90 @@ async fn ledger(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFact
         selected,
         Some(crate::Sort::Desc),
     )?;
-    let selected = ranked.values;
-    let matched = ranked.selection.matched;
-    let total = ranked.selection.matched_sum;
-    let shown = ranked.selection.shown_sum;
+    let mut selected = ranked.values;
+    let mut selection = ranked.selection;
+    let total = selection.matched_sum;
+    let mut matched = selection.matched;
+    let mut shown = selection.shown_sum;
     if !specific {
-        fact.selection = Some(ranked.selection);
+        fact.item_rows = selection
+            .keys
+            .iter()
+            .zip(&selected)
+            .map(|(k, b)| {
+                (
+                    k.clone(),
+                    b.name.clone(),
+                    if credit { b.net.abs() } else { b.net },
+                )
+            })
+            .collect();
+        fact.derived_values.insert(
+            "population_sum".into(),
+            format!("{:.2}", crate::expr::round2(selection.total)),
+        );
+        fact.derived_values
+            .insert("population_count".into(), selection.population.to_string());
+    }
+    let mut scenario_applied: Option<(String, Decimal, crate::expr::ScenarioSummary)> = None;
+    if !specific
+        && !act
+        && !q.is_count(op)
+        && let Some(crate::ScenarioSpec {
+            kind: crate::ScenarioKind::DebtRepayment { rate, rate_label },
+        }) = &q.semantic.scenario
+    {
+        let summary =
+            crate::expr::apply_scenario(&fact.item_rows, *rate, q.semantic.post_filter.as_ref())?;
+        let surviving_keys: std::collections::BTreeSet<&str> =
+            summary.rows.iter().map(|r| r.key.as_str()).collect();
+        let mut filtered_selected = Vec::new();
+        let mut filtered_keys = Vec::new();
+        for (k, b) in selection.keys.into_iter().zip(selected) {
+            if surviving_keys.contains(k.as_str()) {
+                filtered_keys.push(k);
+                filtered_selected.push(b);
+            }
+        }
+        selected = filtered_selected;
+        selection.keys = filtered_keys;
+        selection.shown_sum = summary.base_sum;
+        if q.semantic.post_filter.is_some() {
+            selection.matched = selected.len();
+            selection.matched_sum = summary.base_sum;
+        }
+        matched = selection.matched;
+        shown = selection.shown_sum;
+        fact.item_rows = summary
+            .rows
+            .iter()
+            .map(|r| (r.key.clone(), r.label.clone(), r.base))
+            .collect();
+        fact.derived_values
+            .insert("scenario_rate".into(), rate_label.clone());
+        fact.derived_values.insert(
+            "expected_payment_sum".into(),
+            format!("{:.2}", summary.projected_sum),
+        );
+        fact.derived_values.insert(
+            "remaining_debt_sum".into(),
+            format!("{:.2}", summary.remaining_sum),
+        );
+        fact.derived_values
+            .insert("scenario_count".into(), summary.rows.len().to_string());
+        if !selection.total.is_zero() {
+            let exp_share = crate::expr::round2(
+                (summary.projected_sum / selection.total) * Decimal::ONE_HUNDRED,
+            );
+            fact.derived_values.insert(
+                "expected_share_of_population_pct".into(),
+                format!("{exp_share:.2}"),
+            );
+        }
+        scenario_applied = Some((rate_label.clone(), *rate, summary));
+    }
+    if !specific {
+        fact.selection = Some(selection.clone());
     }
     if !specific && !q.is_count(op) {
         fact.matched = Some(matched);
@@ -531,6 +609,11 @@ async fn ledger(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFact
     if selected.is_empty() {
         fact.answer = if specific {
             "Проведённых документов не найдено.".into()
+        } else if scenario_applied.is_some() && q.semantic.post_filter.is_some() {
+            format!(
+                "После применения сценарного фильтра ни один контрагент не удовлетворяет условию (общая задолженность по базе: {:.2} ₽).",
+                crate::expr::round2(selection.total)
+            )
         } else {
             format!("{label} не обнаружена.")
         };
@@ -545,10 +628,15 @@ async fn ledger(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFact
         if credit_view {
             fact.columns[4] = "Переплата".into();
         }
+        if let Some((ref label, _, _)) = scenario_applied {
+            fact.columns
+                .push(format!("Ожидаемое погашение ({label}), ₽"));
+            fact.columns.push("Остаток после погашения, ₽".into());
+        }
         if phones {
             fact.columns.push("Телефон".into());
         }
-        for b in &selected {
+        for (idx, b) in selected.iter().enumerate() {
             let amount = if credit_view { b.net.abs() } else { b.net };
             let mut row = vec![
                 b.name.clone(),
@@ -557,6 +645,12 @@ async fn ledger(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFact
                 format!("{:.2}", b.paid),
                 format!("{:.2}", amount),
             ];
+            if let Some((_, _, ref scen)) = scenario_applied
+                && let Some(srow) = scen.rows.get(idx)
+            {
+                row.push(format!("{:.2}", srow.projected));
+                row.push(format!("{:.2}", srow.remaining));
+            }
             if phones {
                 row.push(b.phone.clone());
             }
@@ -564,13 +658,34 @@ async fn ledger(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFact
         }
     }
     if !specific {
-        fact.answer = format!("{label}: {total:.2} ₽. Контрагентов: {matched}.");
-        if q.limit.is_some() {
+        if let Some((ref label, _, ref scen)) = scenario_applied {
+            let share_note = fact
+                .derived_values
+                .get("expected_share_of_population_pct")
+                .map(|pct| {
+                    format!(
+                        " Это {pct}% от всей задолженности компании ({:.2} ₽ по {} контрагентам).",
+                        crate::expr::round2(selection.total),
+                        selection.population
+                    )
+                })
+                .unwrap_or_default();
             fact.answer = format!(
-                "Показано контрагентов: {}. Сумма по ним: {shown:.2} ₽. По всей выборке: {total:.2} ₽ ({} контрагентов).",
-                fact.rows.len(),
-                matched
+                "Выбрано контрагентов: {}. Базовый долг: {:.2} ₽. Ожидаемое погашение ({label}): {:.2} ₽; остаток после погашения: {:.2} ₽.{share_note}",
+                scen.rows.len(),
+                scen.base_sum,
+                scen.projected_sum,
+                scen.remaining_sum
             );
+        } else {
+            fact.answer = format!("{label}: {total:.2} ₽. Контрагентов: {matched}.");
+            if q.limit.is_some() {
+                fact.answer = format!(
+                    "Показано контрагентов: {}. Сумма по ним: {shown:.2} ₽. По всей выборке: {total:.2} ₽ ({} контрагентов).",
+                    fact.rows.len(),
+                    matched
+                );
+            }
         }
         return Ok(fact);
     }

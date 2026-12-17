@@ -208,8 +208,19 @@ fn intent(s: &str) -> Vec<Operation> {
     let reminder = has(&["напомин", "напомн"]);
     let reconciliation = has(&["сверк", "сверим", "взаиморасчет"]);
     let invoice = has(&["счет", "счета"]) && !has(&["расчет", "подсчет"]);
+    let debt_repay_context = has(&[
+        "долг",
+        "задолж",
+        "должн",
+        "погас",
+        "перечисл",
+        "оплат",
+        "сумм",
+        "четверт",
+        "половин",
+    ]);
     let messages = !invoice
-        && has(&[
+        && (has(&[
             "жалоб",
             "жалова",
             "задерж",
@@ -222,8 +233,6 @@ fn intent(s: &str) -> Vec<Operation> {
             "без подпис",
             "отправител",
             "звонил",
-            "вернуть",
-            "возврат",
             "поменя",
             "перенес",
             "сменить",
@@ -233,7 +242,7 @@ fn intent(s: &str) -> Vec<Operation> {
             "комментар",
             "заметк",
             "звонк",
-        ]);
+        ]) || (!debt_repay_context && has(&["вернуть", "возврат"])));
     let payroll = has(&[
         "зарплат",
         "заработн",
@@ -455,6 +464,11 @@ fn unsupported_clauses(s: &str, ops: &[Operation]) -> Vec<String> {
     for clause in clause_split(s) {
         let explicit_oos = OUT_OF_SCOPE.iter().any(|k| clause.contains(k));
         let clause_ops = intent(clause);
+        let share_or_ratio_followup = clause.starts_with("сколько это")
+            || clause.starts_with("сколько процент")
+            || clause.starts_with("какую долю")
+            || clause.starts_with("какой процент")
+            || clause.starts_with("какой была бы");
         let independent_question = clause.split_whitespace().count() >= 2
             && [
                 "какой",
@@ -469,6 +483,7 @@ fn unsupported_clauses(s: &str, ops: &[Operation]) -> Vec<String> {
             .iter()
             .any(|w| clause.starts_with(w))
             && !clause.starts_with("рассчитай изменени")
+            && !share_or_ratio_followup
             && clause_ops.is_empty()
             && !MODIFIER.is_match(clause);
         if (explicit_oos || independent_question) && found.is_empty() {

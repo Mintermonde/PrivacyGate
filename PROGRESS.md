@@ -4,6 +4,8 @@ A. Завершён архитектурный аудит RC.6 (`12ddf2f`), за
 
 B. Проведён read-only аудит структуры и целостности 15 таблиц БД ([docs/DATA_INTEGRITY_AUDIT.md](docs/DATA_INTEGRITY_AUDIT.md), 0 битых FK реализации→заказы, зафиксированы `168` авансов без реализации и `6` беззакупочных позиций номенклатуры). Определены формальные метрики и раздельные знаменатели ([docs/METRIC_DEFINITIONS.md](docs/METRIC_DEFINITIONS.md)). Написан независимый Python `Decimal` Oracle ([scripts/oracle.py](scripts/oracle.py)) без импорта кода PrivacyGate: `54/54` инвариантов реальной БД (read-only), `51/51` синтетической БД, `1000/1000` генеративных проверок ([docs/INDEPENDENT_ORACLE_REPORT.md](docs/INDEPENDENT_ORACLE_REPORT.md)).
 
+C. Реализован композиционный модуль типизированных выражений `crates/engine/src/expr.rs` (`Expr`, `ExprEnv`, `apply_scenario`, копеечная выверка остатка). Обобщён парсинг числительных, дробей (`четверть`/`половина`/`треть`/`a/b`), процентов, удельных отношений (`на каждые N ₽ выручки`), контрфактов маржи и пост-сценарных предикатов с инверсией отрицаний в `semantic.rs` / `intake.rs`. Расширены `dialogue::Context` (`BaselineSnapshot`) и `plan::Obligation` (`DerivedRatio`, `Scenario`, `Counterfactual`, `PostFilter`, `BaselineComparison`). В `accounting::inventory()` убрана избыточная выгрузка таблицы при чистом `Count`. Зафиксированы [docs/ANALYTICAL_ENGINE.md](docs/ANALYTICAL_ENGINE.md) и [docs/SEMANTIC_IR.md](docs/SEMANTIC_IR.md). Подтверждены `engine` (34/34), `gateway` (33/33), `privacygate` (`rc7_tests` R01–R03 + Stock count + non-COMPLETE PASS) и `semantic.mjs` (185/185).
+
 ---
 
 # Iteration 10 · RC.6
