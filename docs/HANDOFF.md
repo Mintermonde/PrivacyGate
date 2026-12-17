@@ -1,7 +1,11 @@
-# Передача работы (Handoff · RC.4 / iteration-10)
+# Передача работы · v1.0.0-rc.5
 
 - **Репозиторий:** `https://github.com/Mintermonde/PrivacyGate`
-- **Ветка:** `iteration-10` (создана от `iteration-09` `0ce65a3`)
+- **Ветка:** `iteration-09`. До начала работ выполнен fast-forward от `0ce65a3` к RC.4 `19957df` из `iteration-10`.
+- [Изменения](RELEASE_NOTES_RC5.md) · [Семантика](SEMANTIC_ENGINE.md) · [Приёмка и SHA-256](TEST_REPORT.md) · [Облако и бюджет](CLOUD_VALIDATION_REPORT.md) · [Безопасность](SECURITY_VALIDATION_RC5.md).
+- Для бесплатного повтора: `scripts/test.ps1`, `cargo build`, `node --no-warnings scripts/rc5.mjs`, затем `node --no-warnings scripts/rc5.mjs --variants`. Нужна локальная совместимая БД. По умолчанию T01–03 — аналоги; с `--local-questions` используются три формулировки, восстановленные на машине приёмки. В Git их нет. Для CI используются синтетические данные.
+- Не сбрасывать `.private/rc5-budget`, не запускать платные сценарии при передаче. Ограничитель тестового процесса не действует на обычный пользовательский профиль. Полный Cloud Strict в лимит не помещается.
+- Осталось проверить переносимость на чистом Windows x64, предупреждение GNU ld о манифестах и более широкий набор естественных формулировок.
 
 ## Что выполнено в RC.4 (iteration-10)
 
@@ -18,7 +22,3 @@
   - Исправлен перенос кнопки «Список» (`whitespace-nowrap`, `settings.css`), добавлены поиск в каталоге, отображение цен и совместимости, выбор маршрута и настройка `max_price`.
 - **Сборка и проверки RC.4:**
   - Rust `65/65` (1 opt-in ignored), Native `13/13`, `fmt` & `clippy` PASS, Vitest `5/5`, Playwright `12/12`, Argus Mock Strict `73/73`, Argus Ollama Strict `73/73` (`142/142` парный аудит, `0` утечек), Composite Mock & Ollama `10/10`, `release.ps1` + `release-smoke.ps1` PASS.
-
-## Что проверить после передачи
-
-1. После согласования с пользователем выполнить ручной live-тест подключения в UI RC.4 для `google/gemini-3.5-flash-lite` (или `google/gemini-3.1-flash-lite` с маршрутом `Авто`) и `z-ai/glm-5.3-flash` через Polza.AI (1 минимальный запрос без данных БД через кнопку «Проверить подключение»).

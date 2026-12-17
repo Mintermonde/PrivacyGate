@@ -2,7 +2,7 @@
 
 Интеллектуальный шлюз между корпоративной учётной базой SQLite и языковыми моделями (локальной Ollama и облачными OpenAI-compatible провайдерами/агрегаторами).
 
-**Windows x64 · Desktop v1.0.0-rc.2.** Распакуйте portable ZIP целиком: `PrivacyGate.exe` и `WebView2Loader.dll` должны лежать рядом. Нужен системный Microsoft Edge WebView2 Runtime. [Установка и сборка](docs/INSTALL_WINDOWS.md) · [Демонстрация за 4 минуты](docs/DEMO_SCRIPT.md) · [Polza.AI и бюджет](docs/GATEWAY.md). Для пробного запуска без оплаты выберите Mock. Данные и ключи в комплект не входят.
+**Windows x64 · Desktop v1.0.0-rc.5.** Распакуйте portable ZIP целиком: `PrivacyGate.exe` и `WebView2Loader.dll` должны лежать рядом. Нужен системный Microsoft Edge WebView2 Runtime. [Установка и сборка](docs/INSTALL_WINDOWS.md) · [Демонстрация за 4 минуты](docs/DEMO_SCRIPT.md) · [Облачные проверки и бюджет](docs/CLOUD_VALIDATION_REPORT.md). Для пробного запуска без оплаты выберите Mock. Данные и ключи в комплект не входят.
 
 ## Работа в чате
 
