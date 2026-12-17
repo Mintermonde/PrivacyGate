@@ -1,4 +1,4 @@
-param([switch]$ProbeOnly, [switch]$Polza)
+param([switch]$ProbeOnly, [switch]$Polza, [switch]$BuildLab)
 $ErrorActionPreference = 'Stop'
 Set-Location "$PSScriptRoot/../.."
 $headers = 'target/rc9-headers'
@@ -22,7 +22,7 @@ function CheckPublisher($path) {
 }
 $exe = (Get-Command ollama.exe).Path
 CheckPublisher $exe
-if (!$Polza -and !$ProbeOnly) {
+if (!$Polza -and !$ProbeOnly -and !$BuildLab) {
     $listener = @(Get-NetTCPConnection -LocalPort 11434 -State Listen)
     if ($listener.Count -ne 1 -or $listener[0].LocalAddress -ne '127.0.0.1' -or
         (Get-Process -Id $listener[0].OwningProcess).Path -ne $exe) { throw 'Unexpected listener' }
@@ -47,8 +47,14 @@ try {
     }
     if ((Get-FileHash "$box/libllama.dll").Hash -ne
         '8831BE8F308BFDD5971A56412814A7EEBCE2DFC4D504B7944E1A676799313C3E') { throw 'Runtime mismatch' }
-    g++ -std=c++17 -Wall -static "-I$headers" scripts/rc9/extract.cpp "$box/libllama.dll" "$box/ggml.dll" -lws2_32 -o "$box/extract.exe"
+    $flags = @()
+    if ($BuildLab) { $flags += '-DRC11' }
+    g++ -std=c++17 -Wall -static @flags "-I$headers" scripts/rc9/extract.cpp "$box/libllama.dll" "$box/ggml.dll" -lws2_32 -o "$box/extract.exe"
     if ($LASTEXITCODE) { throw 'Worker build failed' }
+    if ($BuildLab) {
+        Copy-Item "$box/extract.exe" target/rc11-worker.exe -Force
+        return
+    }
     Copy-Item "$models/blobs/sha256-$sha" "$box/model.gguf"
     if ((Get-FileHash "$box/model.gguf").Hash -ne $sha) { throw 'Weights mismatch' }
     if ($ProbeOnly) {

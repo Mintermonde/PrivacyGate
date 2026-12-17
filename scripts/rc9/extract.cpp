@@ -5,12 +5,14 @@
 #include <iostream>
 #include <string>
 
+#ifndef RC11
 // Require a slot for each masked literal. The model still binds its role, direction and measure.
 static const char *grammar = R"gbnf(root ::= "{\"changes\":[" slots "],\"goals\":[" (goal ("," goal){0,3})? "],\"period\":\"A\"}"
 change ::= "{\"measure\":" base ",\"direction\":" ("\"up\"" | "\"down\"") ",\"rate\":" ("\"X\"" | "\"Y\"") "}"
 base ::= "\"revenue\"" | "\"cost\""
 goal ::= base | "\"profit\"" | "\"margin\""
 )gbnf";
+#endif
 
 static bool denied(const wchar_t *path) {
     auto h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
@@ -46,7 +48,11 @@ int main(int argc, char **argv) {
     } else if (!denied(L"..\\all-packages")) return 202;
     if (!GetTokenInformation(token, TokenCapabilities, &caps, sizeof caps, &len) || caps.GroupCount) return 203;
     if (!denied(L"..\\probe.sqlite")) return 21;
+#ifdef RC11
+    if (!denied(L"..\\protected")) return 22;
+#else
     if (!denied(L"..\\..\\..\\Cargo.toml")) return 22;
+#endif
     if (!denied(L"..\\..") || !denied(L"..\\profile")) return 23;
     WSADATA data;
     int status = WSAStartup(MAKEWORD(2, 2), &data);
@@ -75,6 +81,16 @@ int main(int argc, char **argv) {
     std::cout << "READY" << std::endl;
     std::string question;
     while (std::getline(std::cin, question)) {
+#ifdef RC11
+        // The parent supplies an internal grammar and two separate, closed prompt fields.
+        std::string system, rules;
+        if (!std::getline(std::cin, system) || !std::getline(std::cin, rules) ||
+            question.size()>1024 || system.size()>2048 || rules.size()>4096 ||
+            question.find('<')!=std::string::npos || system.find('<')!=std::string::npos) return 28;
+        for (char &c : rules) if (c=='\t') c='\n';
+        auto prompt=std::string("<|im_start|>system\n")+system+"<|im_end|>\n<|im_start|>user\n"+
+            question+"<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+#else
         if (question.size() > 1024 || question.find('<') != std::string::npos) return 28;
         auto prompt = std::string(
             "<|im_start|>system\nИзвлеки смысл финансового вопроса без вычислений. "
@@ -85,16 +101,19 @@ int main(int argc, char **argv) {
             "В goals перечисли только запрошенные результаты (выручка revenue, себестоимость cost, "
             "прибыль profit, маржинальность margin). Исключи из целей входные условия.<|im_end|>\n"
             "<|im_start|>user\n") + question + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+#endif
         llama_token tokens[768];
         int n = llama_tokenize(vocab, prompt.data(), prompt.size(), tokens, 768, true, true);
         if (n <= 0) return 29;
         auto ctx = llama_init_from_model(model, params);
         if (!ctx || llama_decode(ctx, llama_batch_get_one(tokens, n))) return 30;
+#ifndef RC11
         std::string rules = grammar;
         rules += "slots ::= ";
         if (question.find("Y процентов") != std::string::npos) rules += "change \",\" change";
         else if (question.find("X процентов") != std::string::npos) rules += "change";
         else rules += "\"\"";
+#endif
         auto syntax = llama_sampler_init_grammar(vocab, rules.c_str(), "root");
         if (!syntax) return 33;
         auto sampler = llama_sampler_chain_init(llama_sampler_chain_default_params());

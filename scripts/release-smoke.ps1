@@ -1,6 +1,7 @@
+param([switch]$Lab)
 $ErrorActionPreference = 'Stop'
 Set-Location "$PSScriptRoot/.."
-$release = (Resolve-Path dist/v1.0.0-rc.8).Path
+$release = (Resolve-Path dist/v1.0.0-rc.11).Path
 $exe = Get-Item "$release/desktop/PrivacyGate.exe"
 if ((Get-FileHash $exe.FullName).Hash -cne ((Get-Content "$($exe.FullName).sha256") -split ' ')[0]) { throw 'Invalid checksum' }
 $checks = Get-Content "$release/SHA256SUMS.txt"
@@ -10,7 +11,7 @@ foreach ($line in $checks) {
     if ((Get-FileHash "$release/$name").Hash -cne $hash) { throw 'Checksum mismatch' }
 }
 $dir = New-Item -ItemType Directory -Force -Path "$env:TEMP/opencode/.private/rc-$([guid]::NewGuid())"
-Expand-Archive "$release/PrivacyGate-1.0.0-rc.8-x64.zip" -DestinationPath $dir.FullName
+Expand-Archive "$release/PrivacyGate-1.0.0-rc.11-x64.zip" -DestinationPath $dir.FullName
 if (@(Get-ChildItem $dir.FullName -Force -Recurse).Count -ne 2) { throw 'Unexpected ZIP contents' }
 foreach ($name in 'PrivacyGate.exe','WebView2Loader.dll') {
     if ((Get-FileHash "$release/desktop/$name").Hash -cne (Get-FileHash "$($dir.FullName)/$name").Hash) { throw 'Invalid ZIP member' }
@@ -27,6 +28,7 @@ foreach($name in @($start.EnvironmentVariables.Keys)){
     if ($name -match '^(CLOUD_|PRIVACYGATE_|POLZA_|WEBVIEW2_|REFERENCE_DATE$)') { $start.EnvironmentVariables.Remove($name) }
 }
 $start.EnvironmentVariables['LOCALAPPDATA'] = $dir.FullName
+if ($Lab) { $start.EnvironmentVariables['PRIVACYGATE_LAB_OLLAMA'] = "$env:LOCALAPPDATA/Programs/Ollama" }
 $start.EnvironmentVariables['PATH'] = "$env:SystemRoot\System32"
 $start.EnvironmentVariables['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS'] = '--remote-debugging-port=0'
 $start.EnvironmentVariables['CLOUD_PROVIDER'] = 'mock'
@@ -80,9 +82,29 @@ try {
                 $chat = Invoke-RestMethod "$url/api/chats" -Method Post -Headers $headers
                 Invoke-RestMethod "$url/api/chats/$($chat.id)" -Method Patch -Headers $headers -ContentType application/json -Body '{"title":"Synthetic RC"}' | Out-Null
             } elseif ($chats.Count -ne $pass -or $chats.title -notcontains 'Synthetic RC') { throw 'Chat did not survive restart' }
-            node --no-warnings frontend/tests/webview.mjs $pass $profile $url $busy.LocalEndpoint.Port
+            $mode = if ($Lab -and $pass -eq 1) { 'lab' } else { 'standard' }
+            if ($mode -eq 'lab') {
+                if (!$health.lab) { throw 'Lab unavailable' }
+                foreach ($conflict in 'none','X-Chat-Id','X-Database-Id','X-Provider-Revision') {
+                    $probe = $headers.Clone()
+                    if ($conflict -ne 'none') {
+                        $probe['X-PrivacyGate-Lab'] = 'synthetic'
+                        $probe[$conflict] = 'synthetic'
+                    }
+                    $reply = Invoke-RestMethod "$url/api/lab/query" -Headers $probe -Method Post -ContentType application/json -Body '{"question":"\u041f\u043e\u043a\u0430\u0436\u0438 \u043c\u0430\u0440\u0436\u0438\u043d\u0430\u043b\u044c\u043d\u043e\u0441\u0442\u044c \u0437\u0430 \u043c\u0430\u0439"}'
+                    if ($reply.status -ne 'blocked' -or $reply.rows.Count -or $reply.trace.Count) { throw 'Unexpected lab access' }
+                }
+            }
+            node --no-warnings frontend/tests/webview.mjs $pass $profile $url $busy.LocalEndpoint.Port $mode
             if ($busy.Pending()) { throw 'Connected to occupied port' }
             if ($LASTEXITCODE) { throw 'WebView2 checks failed' }
+            if ($mode -eq 'lab') {
+                if ((Invoke-RestMethod "$url/api/health" -Headers $headers).attempts) { throw 'Unexpected provider call' }
+                $result = ".private/rc11-$([guid]::NewGuid()).json"
+                Copy-Item "$profile/lab.json" $result
+                python -B scripts/rc11_oracle.py check $result
+                $failed = $LASTEXITCODE
+            }
             if ($pass -eq 2) {
                 Add-Type -AssemblyName UIAutomationClient
                 $window = [Windows.Automation.AutomationElement]::FromHandle($server.MainWindowHandle)
@@ -101,6 +123,7 @@ try {
     $root = Join-Path $dir.FullName 'PrivacyGate'
     if (!(Get-Acl $root).AreAccessRulesProtected -or (Test-Path "$root/.private/access-token")) { throw 'Unexpected profile protection' }
     'PASS: checksum, portable WebView2, busy port, loopback, embedded UI, authorization, offline Mock, persisted chat, ACL, shutdown'
+    if ($failed) { throw 'Open controls incomplete' }
 } finally {
     $busy.Stop()
     for ($i=0; $i -lt 20; $i++) {

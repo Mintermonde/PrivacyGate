@@ -6,7 +6,8 @@ import { invoke, isTauri } from "@tauri-apps/api/core"
 export type Credential = string | { tab: string }
 export type Chat = { archived?: boolean; id: string; title: string; source: string | null; pinned: boolean; created: string }
 export type Change = { archived: boolean } | { source: string | null } | { pinned: boolean } | { title: string }
-export type Health = { revision?: string; sources?: Record<string, string>; provider: string; model?: string; attempts?: number; connected: boolean; reference_date: string }
+export type Health = { lab?: boolean; revision?: string; sources?: Record<string, string>; provider: string; model?: string; attempts?: number; connected: boolean; reference_date: string }
+export type LabReport = { status: "ok" | "clarify" | "blocked" | "error"; answer: string; columns: string[]; rows: string[][]; trace: string[]; count: number | null; total: string | null }
 export type LlmMetrics = {
   provider: string
   model: string
@@ -238,7 +239,7 @@ export function createApi(token: Credential, expired: () => void) {
     let response: Response
     try {
       response = await fetch(`/api/${path}`, {
-        ...init, signal: session.signal, mode: "same-origin", redirect: "error", cache: "no-store",
+        ...init, signal: init?.signal ? AbortSignal.any([session.signal, init.signal]) : session.signal, mode: "same-origin", redirect: "error", cache: "no-store",
         headers: {
           ...(typeof token === "string" ? { Authorization: "Bearer " + token } : { "X-PrivacyGate-Tab": token.tab }),
           ...(init?.body && { "Content-Type": "application/json" }),
@@ -287,6 +288,9 @@ export function createApi(token: Credential, expired: () => void) {
       method: "POST", headers: { "X-Provider-Revision": active }, body: JSON.stringify({ revision }),
     }),
     health: () => json<Health>("health"),
+    lab: (question: string, signal: AbortSignal) => json<LabReport>("lab/query", {
+      method: "POST", headers: { "X-PrivacyGate-Lab": "synthetic" }, body: JSON.stringify({ question }), signal,
+    }),
     history: () => json<Result[]>("chat/history"),
     chats: () => json<Chat[]>("chats"),
     create: () => json<Chat>("chats", { method: "POST" }),

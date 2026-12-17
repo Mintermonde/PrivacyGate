@@ -6,6 +6,7 @@ mod dates;
 pub mod dialogue;
 pub mod expr;
 mod intake;
+pub mod lab;
 pub mod plan;
 mod semantic;
 pub use intake::{parse, prohibited};
