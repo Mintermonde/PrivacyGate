@@ -69,7 +69,46 @@ fn label(m: Measure) -> &'static str {
 
 enum Phase<'a> {
     Plan(&'a Fragments),
-    Analysis(&'a Evidence),
+    Analysis(&'a Evidence<'a>),
+}
+
+// Only the four public synthetic scopes may be released, once each, in this run.
+#[derive(Default)]
+struct Releases {
+    used: [bool; 4],
+    pending: Option<usize>,
+}
+
+impl Releases {
+    fn admit(&mut self, input: &Verified, phase: &Phase<'_>) -> Result<()> {
+        let scope = [FACT, SCENARIO, MIXED, IMPLICIT]
+            .iter()
+            .position(|q| {
+                inspect(q).is_ok_and(|local| {
+                    canonicalize(local.evidence, local.month, &local.rates) == *input
+                })
+            })
+            .context("unapproved synthetic scope")?;
+        match phase {
+            Phase::Plan(f) => {
+                ensure!(
+                    **f == input.task && !self.used[scope],
+                    "repeated or mismatched plan"
+                );
+                self.used[scope] = true;
+                self.pending = Some(scope);
+            }
+            Phase::Analysis(e) => {
+                ensure!(
+                    self.pending.take() == Some(scope)
+                        && e.input == input
+                        && e.projected != input.task.changes.is_empty(),
+                    "unbound or repeated analysis"
+                );
+            }
+        }
+        Ok(())
+    }
 }
 impl Phase<'_> {
     fn body(&self, opts: PayloadOptions<'_>) -> Result<ValidatedPayload> {
@@ -115,7 +154,13 @@ impl Phase<'_> {
         build_ascii_envelope(opts, system, &message, &(schema.to_string() + "}}}"))
     }
 
-    async fn call(&self, gw: &Gateway) -> Result<Option<String>> {
+    async fn call(
+        &self,
+        gw: &Gateway,
+        input: &Verified,
+        releases: &mut Releases,
+    ) -> Result<Option<String>> {
+        releases.admit(input, self)?;
         let id = Uuid::new_v4();
         let mut stats = GatewayCallStats::default();
         let mut sent = String::new();
@@ -200,7 +245,8 @@ impl Phase<'_> {
     }
 }
 
-struct Evidence {
+struct Evidence<'a> {
+    input: &'a Verified,
     sales: Decimal,
     cost: Decimal,
     actual: Decimal,
@@ -210,7 +256,7 @@ struct Evidence {
     projected: bool,
 }
 
-impl Evidence {
+impl Evidence<'_> {
     fn safe(&self) -> Result<String> {
         ensure!(
             self.sales > Decimal::ZERO && self.cost > Decimal::ZERO,
@@ -317,7 +363,10 @@ impl Evidence {
     }
 }
 
-fn compute(checked: &Checked<'_>, expected: &[(Measure, Decimal)]) -> Result<(Evidence, String)> {
+fn compute<'a>(
+    checked: &Checked<'a>,
+    expected: &[(Measure, Decimal)],
+) -> Result<(Evidence<'a>, String)> {
     let mut trace = vec![];
     let mut inputs = [Decimal::ZERO; 2];
     let mut values = vec![];
@@ -408,6 +457,7 @@ fn compute(checked: &Checked<'_>, expected: &[(Measure, Decimal)]) -> Result<(Ev
     }
     Ok((
         Evidence {
+            input: checked.input,
             sales: amounts[0],
             cost: amounts[1],
             actual,
@@ -420,9 +470,11 @@ fn compute(checked: &Checked<'_>, expected: &[(Measure, Decimal)]) -> Result<(Ev
     ))
 }
 
-#[test]
-fn closed_phases_and_bound_advice() -> Result<()> {
+#[cfg(test)]
+#[tokio::test]
+async fn closed_phases_and_bound_advice() -> Result<()> {
     use crate::{Goal, PolzaPayload, ReasoningParam, SafeSignals, TokenParam};
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
     let opts = PayloadOptions {
         model: "qwen/qwen4-35b-a3b",
         store_false: true,
@@ -461,12 +513,91 @@ fn closed_phases_and_bound_advice() -> Result<()> {
     let task = baseline(SCENARIO)?;
     let graph=task.validate(r#"{"nodes":[{"op":"revenue"},{"op":"cost"},{"op":"down","params":[0,"X"]},{"op":"down","params":[1,"Y"]},{"op":"sub","params":[2,3]},{"op":"percent","params":[4,2]}],"outputs":[["profit",4],["margin",5]]}"#)?;
     let (e, _) = compute(&graph, &reference(12500 * 92, 7400 * 88, &[Profit, Margin]))?;
+    let mut releases = Releases::default();
+    assert!(releases.admit(&task, &Phase::Analysis(&e)).is_err());
+    releases.admit(&task, &Phase::Plan(&task.task))?;
+    releases.admit(&task, &Phase::Analysis(&e))?;
+    assert!(releases.admit(&task, &Phase::Analysis(&e)).is_err());
+    for q in [SCENARIO, REORDER, SUBSTITUTE, SINGLE] {
+        let next = baseline(q)?;
+        assert!(releases.admit(&next, &Phase::Plan(&next.task)).is_err());
+    }
+    let other = baseline(MIXED)?;
+    releases.admit(&other, &Phase::Plan(&other.task))?;
+    assert!(releases.admit(&other, &Phase::Analysis(&e)).is_err());
+    for q in [FACT, IMPLICIT] {
+        let next = baseline(q)?;
+        releases.admit(&next, &Phase::Plan(&next.task))?;
+    }
+    for extra in [
+        "test@example.invalid",
+        "+70000000000",
+        "по заказу TEST-42",
+        "по одному клиенту",
+        "Иван Тестов",
+    ] {
+        assert!(inspect(&format!("{FACT} {extra}")).is_err());
+    }
     let msg = Phase::Analysis(&e).body(opts)?;
     let decoded: Value = serde_json::from_str(msg.text())?;
     ensure!(
         decoded["messages"][1]["content"] == "projected;gross_profit=down;gross_margin=up",
         "analysis disclosure"
     );
+    let server = MockServer::start().await;
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.private")
+        .join(Uuid::new_v4().to_string());
+    let log = dir.join("audit.jsonl");
+    let endpoint = format!("{}/chat/completions", server.uri());
+    let gw = Gateway::for_test_loopback("polza", opts.model, endpoint.clone(), &dir)?;
+    Mock::given(method("POST"))
+        .respond_with(move |req: &wiremock::Request| {
+            let raw = fs::read_to_string(&log).unwrap();
+            let pre: Value = serde_json::from_str(raw.lines().last().unwrap()).unwrap();
+            assert_eq!(pre["delivery_status"], "attempted");
+            assert_eq!(pre["destination"], endpoint);
+            assert_eq!(
+                pre["payload_sha256"],
+                format!("{:x}", Sha256::digest(&req.body))
+            );
+            ResponseTemplate::new(503)
+        })
+        .mount(&server)
+        .await;
+    for payload in [Phase::Plan(&task.task).body(opts)?, msg] {
+        let mut stats = GatewayCallStats::default();
+        assert!(
+            gw.provider
+                .complete_cloud_json(
+                    &gw.journal,
+                    Uuid::new_v4(),
+                    &payload,
+                    || unreachable!(),
+                    &mut stats
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(stats.network_calls, 1);
+    }
+    let wire = server.received_requests().await.unwrap();
+    assert_eq!(wire.len(), 2);
+    for (req, expected) in wire
+        .iter()
+        .zip([body, Phase::Analysis(&e).body(opts)?.text().to_owned()])
+    {
+        assert_eq!(req.headers["host"], server.address().to_string());
+        assert_eq!(req.url.path(), "/chat/completions");
+        assert!(req.url.query().is_none());
+        assert_eq!(req.body, expected.as_bytes());
+        assert!(req.headers.keys().all(|k| matches!(
+            k.as_str(),
+            "accept" | "authorization" | "host" | "content-length" | "content-type"
+        )));
+        assert!(req.headers.contains_key("authorization"));
+    }
+    fs::remove_dir_all(dir)?;
     let advice = r#"{"conclusion":"divergence","target":"actual_profit","action":{"lever":"cost_ceiling","formula":"subtract_target_from_sales","check":"purchase_prices"}}"#;
     ensure!(e.explain(advice)?.contains("6400.00"), "wrong ceiling");
     for s in [
@@ -501,7 +632,8 @@ pub async fn run_polza(mut gw: Gateway) -> Result<()> {
     let (mut helper, journal) = Extractor::start()?;
     gw.journal = journal;
     let budget = gw.journal.0.parent().context("run")?.join("rc9-budget");
-    fs::create_dir_all(&budget)?;
+    // An existing reservation directory also covers interrupted and concurrent runs.
+    fs::create_dir(&budget).context("previous authorization already used")?;
     ensure!(budget.canonicalize()? == budget, "budget path");
     let cases = [
         (
@@ -517,10 +649,14 @@ pub async fn run_polza(mut gw: Gateway) -> Result<()> {
     ];
     let mut report = String::from("# Синтетическая проверка · ноябрь · Polza.AI\n");
     let mut complete = 0;
+    let mut releases = Releases::default();
     for (i, (q, expected)) in cases.iter().enumerate() {
         eprintln!("case={i}");
         let task = helper.extract(q)?;
-        let Some(graph) = Phase::Plan(&task.task).call(&gw).await? else {
+        let Some(graph) = Phase::Plan(&task.task)
+            .call(&gw, &task, &mut releases)
+            .await?
+        else {
             continue;
         };
         let checked = match task.validate(&graph) {
@@ -531,7 +667,10 @@ pub async fn run_polza(mut gw: Gateway) -> Result<()> {
             }
         };
         let (evidence, description) = compute(&checked, expected)?;
-        let Some(analysis) = Phase::Analysis(&evidence).call(&gw).await? else {
+        let Some(analysis) = Phase::Analysis(&evidence)
+            .call(&gw, &task, &mut releases)
+            .await?
+        else {
             continue;
         };
         match evidence.explain(&analysis) {

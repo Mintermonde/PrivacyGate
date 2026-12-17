@@ -158,6 +158,7 @@ fn inspect(question: &str) -> Result<Local> {
     })
 }
 
+#[derive(PartialEq, Eq)]
 struct Verified {
     task: Fragments,
     month: usize,
@@ -188,18 +189,18 @@ impl Local {
         }
         ensure!(task.goals == self.evidence.goals, "goal mismatch");
         ensure!(task.period == self.evidence.period, "period mismatch");
-        // Canonicalize both the roles and their secret bindings, regardless of mention order.
-        let mut rates = vec![];
-        for change in &mut task.changes {
-            rates.push(self.rates[change.rate as usize]);
-            change.rate = if rates.len() == 1 { Rate::X } else { Rate::Y };
-        }
-        Ok(Verified {
-            task,
-            month: self.month,
-            rates,
-        })
+        Ok(canonicalize(task, self.month, &self.rates))
     }
+}
+
+// Canonicalize both the roles and their secret bindings, regardless of mention order.
+fn canonicalize(mut task: Fragments, month: usize, literals: &[Decimal]) -> Verified {
+    let mut rates = vec![];
+    for change in &mut task.changes {
+        rates.push(literals[change.rate as usize]);
+        change.rate = if rates.len() == 1 { Rate::X } else { Rate::Y };
+    }
+    Verified { task, month, rates }
 }
 
 const CATALOG: &str = "Design a minimal financial computation DAG. Derive intermediate quantities yourself. \
