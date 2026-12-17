@@ -2397,6 +2397,23 @@ mod rc7_tests {
             p2.structured_data.columns
         );
 
+        // D05: only the profit calculation reads purchase costs for this audit.
+        sqlx::query("UPDATE Catalog_Номенклатура SET ЦенаЗакупки='0' WHERE Ref_Key='i1'")
+            .execute(&pool)
+            .await?;
+        let (priced, _) = answer(
+            &app,
+            &pool,
+            &gw,
+            "Проверь закупочные цены, выручку и прибыль за август 2026 года",
+            None,
+        )
+        .await;
+        assert_eq!(priced.answer.matches("Аудит закупочных цен").count(), 1);
+        assert!(priced.answer.contains("По строкам реализаций: нулевых 6"));
+        sqlx::query("UPDATE Catalog_Номенклатура SET ЦенаЗакупки='600' WHERE Ref_Key='i1'")
+            .execute(&pool)
+            .await?;
         // 7 & 8: Purchase-price audit distinguishing NULL vs 0 (and not Shortage!)
         sqlx::query(
             "INSERT INTO Catalog_Номенклатура VALUES ('i_null','IN','ТоварNull','Г1','шт',NULL,'1000',0);

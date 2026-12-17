@@ -256,7 +256,7 @@ const PLAN_SYS: &str = concat!(
     "Minimal valid structure (emit standard double quotes): {'sources':[{'id':'s0','metric':'Revenue'}],'steps':[{'id':'n0','kind':'Select','inputs':['s0']}],'focus':'FinancialPerformance','table_preference':'Compact','extra_checks':[]}"
 );
 
-const SYNTH_SYS: &str = "Write Russian (Cyrillic). Output ONE JSON object with EXACT keys: headline (string), facts (array of 1 to 6 strings), analysis (string), hypotheses (array of 0 to 4 strings), recommendations (array of 0 to 4 strings), data_gaps (array of 0 to 4 strings). No extra keys, nulls or nested objects. In analysis explain business implications using supplied tokens verbatim. Cite EACH supplied BaselineProfit, ProjectedProfit and AltProjectedProfit token. Label alternatives in words only. If div=true explain how costs can outpace revenue. If risk=true explicitly discuss risk in analysis or hypotheses. If rec=true include a concrete recommendation. Tokens already include units. No digits outside tokens, formulas, currency or percent signs, dates, names or IDs. Do not invent causes or gaps. Use only supplied tokens in facts.";
+const SYNTH_SYS: &str = "ALL prose in every value MUST be Russian in Cyrillic. Latin letters only in JSON keys and supplied tokens. For each token:role:trend entry copy ONLY the token through its closing braces, e.g. {{F0}}. Never echo role, trend or colon suffixes. Output ONE JSON object with EXACT keys: headline (string), facts (array of 1 to 6 strings), analysis (string), hypotheses (array of 0 to 4 strings), recommendations (array of 0 to 4 strings), data_gaps (array of 0 to 4 strings). No extra keys, nulls or nested objects. In analysis explain business implications using supplied tokens verbatim. Cite EACH supplied BaselineProfit, ProjectedProfit and AltProjectedProfit token. Label alternatives in words only. If div=true explain how costs can outpace revenue. If risk=true explicitly discuss risk in analysis or hypotheses. If rec=true include a concrete recommendation. Tokens already include units. No digits outside tokens, formulas, currency or percent signs, dates, names or IDs. Do not invent causes or gaps. Use only supplied tokens in facts.";
 
 pub fn op_dag_name(op: Operation) -> Option<&'static str> {
     Some(match op {
@@ -847,6 +847,15 @@ pub fn validate_and_bind_synthesis(
             local_used.insert(token.to_owned());
             stripped.push(' ');
             cursor = abs_open + close + 2;
+            ensure!(
+                !text[cursor..]
+                    .trim_start()
+                    .strip_prefix(':')
+                    .is_some_and(|tail| tail
+                        .trim_start()
+                        .starts_with(|c: char| c.is_ascii_alphabetic())),
+                "SYNTH_PLACEHOLDER: metadata after token"
+            );
         }
         stripped.push_str(&text[cursor..]);
         ensure!(
@@ -855,6 +864,13 @@ pub fn validate_and_bind_synthesis(
         );
 
         // Block hallucinated numbers, currencies or percentages outside placeholders.
+        ensure!(
+            stripped
+                .chars()
+                .filter(|c| c.is_alphabetic())
+                .all(|c| matches!(c, 'А'..='я' | 'Ё' | 'ё')),
+            "SYNTH_SEMANTIC: non-Russian prose"
+        );
         if stripped.contains(['₽', '$', '€', '%']) {
             bail!("SYNTH_SEMANTIC: unverified currency or percent");
         }
@@ -1102,7 +1118,7 @@ pub(crate) fn mock_synthesis_response(bundle: &SafeEvidenceBundle) -> String {
         .placeholders
         .iter()
         .take(5)
-        .map(|p| format!("Подтверждён показатель ({:?}): {}.", p.role, p.token))
+        .map(|p| format!("Подтверждён показатель: {}.", p.token))
         .collect();
     let analysis = if only_audit_counts {
         format!(
@@ -1137,7 +1153,7 @@ pub(crate) fn mock_synthesis_response(bundle: &SafeEvidenceBundle) -> String {
         .data_gaps
         .iter()
         .map(|g| match g {
-            DataGapKind::MissingPurchasePrices => "Обнаружены строки без заполненной закупочной цены (NULL).".into(),
+            DataGapKind::MissingPurchasePrices => "Обнаружены строки без заполненной закупочной цены.".into(),
             DataGapKind::ZeroPurchasePrices => "Обнаружены номенклатурные позиции с нулевой закупочной ценой.".into(),
             DataGapKind::IndirectExpensesExcluded => "Косвенные и внереализационные расходы в расчёт валовой прибыли не включены.".into(),
             DataGapKind::CancelledOrdersPresent => "В выборке присутствуют отменённые заказы; учитывайте отличие заказов от реализаций.".into(),
@@ -1340,6 +1356,18 @@ mod tests {
         values.0.insert("{{F0}}".into(), "350 000,00 ₽".into());
         values.0.insert("{{F1}}".into(), "28,40 %".into());
         let ok_json = mock_synthesis_response(&bundle);
+        for invalid in [
+            "Revenue increased {{F0}}",
+            "Рост {{F0}}:Revenue:Growth",
+            "Итог {{F0}}:Neutral",
+        ] {
+            let mut reply: serde_json::Value = serde_json::from_str(&ok_json).unwrap();
+            reply["headline"] = invalid.into();
+            assert!(
+                validate_and_bind_synthesis(&reply.to_string(), &bundle, &values).is_err(),
+                "D01"
+            );
+        }
         for (field, value, code) in [
             ("extra", serde_json::json!(true), "SYNTH_STRUCTURE"),
             ("facts", serde_json::json!("text"), "SYNTH_TYPE"),

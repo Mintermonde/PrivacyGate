@@ -606,7 +606,8 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFac
         fact.warnings.push(fact.answer.clone());
     } else {
         summary(&mut fact, definition);
-        if q.semantic.cost_price_audit {
+        // Header-only metrics do not inspect purchase prices and would report false zeroes.
+        if q.semantic.cost_price_audit && op == Profit {
             let cat_rows = sqlx::query(&format!(
                 "SELECT NULLIF(TRIM(COALESCE(CAST(ЦенаЗакупки AS TEXT), '')), '') cost FROM {ITEMS} i WHERE 1=1 {}",
                 active(db, ITEMS, "i").await?
