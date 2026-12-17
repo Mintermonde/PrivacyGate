@@ -331,7 +331,7 @@ pub(super) fn build_synthesis_payload(
     build_ascii_envelope(opts, SYNTH_SYS, &ctx, &bundle.schema_end())
 }
 
-fn build_ascii_envelope(
+pub(super) fn build_ascii_envelope(
     opts: PayloadOptions<'_>,
     sys: &str,
     user_content: &str,

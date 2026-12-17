@@ -1,0 +1,531 @@
+//! Opt-in synthetic acceptance only. No user text, database or profile path as input.
+use super::*;
+use crate::{Gateway, GatewayCallStats, cloud::build_ascii_envelope, privacy::PayloadOptions};
+use std::{fmt::Write as _, fs};
+
+const DEST: &str = "https://polza.ai/api/v1/chat/completions";
+const ANALYST: &str = "Analyze the supplied financial evidence. observed means actual, projected compares with actual. \
+Select the conclusion justified by the direction of gross profit and margin. Divergence means opposing signs. \
+Choose a quantitative action: for observed results stress test the break-even boundary; for projected results \
+restore actual gross profit. Pick which lever to solve for and the correct arithmetic relative to the other \
+fixed lever: sales floor equals fixed cost plus target profit; cost ceiling equals fixed sales minus target profit. \
+Select a relevant initial diagnostic to test, never assert a cause. Discounts or volume inform sales; \
+purchase prices or product mix inform cost. Use positive_margin or negative_margin only for observed. \
+For sales_floor select discounts or volume. For cost_ceiling select purchase_prices or product_mix. \
+Output only the required fields.";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Advice {
+    conclusion: String,
+    target: String,
+    lever: String,
+    formula: String,
+    check: String,
+}
+
+fn advice_schema() -> Value {
+    let choices = |options: &[&str]| json!({"type":"string","enum":options});
+    json!({"type":"object","additionalProperties":false,
+        "required":["conclusion","target","lever","formula","check"],"properties":{
+        "conclusion":choices(&["positive_margin","negative_margin","divergence","both_down","both_up"]),
+        "target":choices(&["break_even","actual_profit"]),
+        "lever":choices(&["sales_floor","cost_ceiling"]),
+        "formula":choices(&["add_target_to_cost","subtract_target_from_sales"]),
+        "check":choices(&["discounts","volume","purchase_prices","product_mix"])
+    }})
+}
+
+fn label(m: Measure) -> &'static str {
+    match m {
+        Revenue => "revenue",
+        Cost => "cost",
+        Profit => "profit",
+        Margin => "margin",
+    }
+}
+
+enum Phase<'a> {
+    Plan(&'a Fragments),
+    Analysis(&'a Evidence),
+}
+impl Phase<'_> {
+    fn body(&self, opts: PayloadOptions<'_>) -> Result<ValidatedPayload> {
+        ensure!(opts.use_json_schema, "structured output required");
+        let (system, message, schema) = match self {
+            Self::Plan(f) => {
+                let mut s = String::from("period=A;goals=");
+                s.push_str(
+                    &f.goals
+                        .iter()
+                        .copied()
+                        .map(label)
+                        .collect::<Vec<_>>()
+                        .join(","),
+                );
+                s.push_str(";changes=");
+                if f.changes.is_empty() {
+                    s.push_str("none");
+                }
+                for c in &f.changes {
+                    write!(
+                        s,
+                        "{}:{}:{:?};",
+                        label(c.measure),
+                        if c.direction == Direction::Up {
+                            "up"
+                        } else {
+                            "down"
+                        },
+                        c.rate
+                    )?;
+                }
+                (CATALOG, s, graph_schema())
+            }
+            Self::Analysis(e) => (ANALYST, e.safe()?, advice_schema()),
+        };
+        ensure!(
+            message
+                .bytes()
+                .all(|b| b.is_ascii_alphabetic() || b";=:,_".contains(&b)),
+            "invalid roles"
+        );
+        build_ascii_envelope(opts, system, &message, &(schema.to_string() + "}}}"))
+    }
+
+    async fn call(&self, gw: &Gateway) -> Result<Option<String>> {
+        let id = Uuid::new_v4();
+        let mut stats = GatewayCallStats::default();
+        let mut sent = String::new();
+        let budget = gw
+            .journal
+            .0
+            .parent()
+            .context("missing parent")?
+            .join("rc9-budget");
+        let result = gw
+            .send_cloud_phase(
+                id,
+                Some(960),
+                |opts| {
+                    let body = self.body(opts)?;
+                    sent = self.body(opts)?.text().to_owned();
+                    ensure!(sent == body.text(), "payload changed");
+                    crate::provider::reserve(&budget, &sent, true)?;
+                    Ok(body)
+                },
+                || unreachable!(),
+                &mut stats,
+            )
+            .await;
+        if stats.network_calls == 0 {
+            bail!("blocked before dispatch");
+        }
+        ensure!(
+            stats.network_calls == 1 && stats.audit_ids.len() == 1,
+            "unexpected attempt count"
+        );
+        let log = gw.audit().await?;
+        let entries = log
+            .lines()
+            .rev()
+            .take(2)
+            .map(serde_json::from_str::<Value>)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let [end, start] = entries.as_slice() else {
+            bail!("missing pair")
+        };
+        ensure!(
+            entries.iter().all(|e| e["request_id"] == id.to_string()
+                && e["audit_id"] == stats.audit_ids[0]
+                && e["provider"] == "polza"
+                && e["destination"] == DEST)
+                && start["method"] == "POST"
+                && start["privacy_decision"] == "allowed"
+                && start["delivery_status"] == "attempted"
+                && start["payload_sha256"] == format!("{:x}", Sha256::digest(sent.as_bytes()))
+                && start["request_body"] == serde_json::from_str::<Value>(&sent)?
+                && end["request_body"].is_null()
+                && ((end["delivery_status"] == "received" && end["http_status"] == 200)
+                    || (end["delivery_status"] == "failed" && result.is_err())),
+            "Polza audit failed"
+        );
+        let cost = stats
+            .costs_rub
+            .first()
+            .map(|n| n.to_string().parse::<Decimal>())
+            .transpose()?;
+        ensure!(
+            cost.is_none_or(|v| v >= Decimal::ZERO && v <= Decimal::new(125, 3)),
+            "cost limit"
+        );
+        eprintln!(
+            "phase={} paired=1 ms={} cost={} outcome={}",
+            if matches!(self, Self::Plan(_)) {
+                "plan"
+            } else {
+                "analysis"
+            },
+            stats.latency_ms,
+            cost.map_or("unknown".to_owned(), |v| v.to_string()),
+            result
+                .as_ref()
+                .err()
+                .map_or("received", crate::classify_error)
+        );
+        ensure!(result.is_err() || cost.is_some(), "unconfirmed charge");
+        Ok(result.ok().map(|m| m.content))
+    }
+}
+
+struct Evidence {
+    sales: Decimal,
+    cost: Decimal,
+    actual: Decimal,
+    actual_margin: Decimal,
+    profit: Decimal,
+    margin: Decimal,
+    projected: bool,
+}
+
+impl Evidence {
+    fn safe(&self) -> Result<String> {
+        ensure!(
+            self.sales > Decimal::ZERO && self.cost > Decimal::ZERO,
+            "undefined base"
+        );
+        if !self.projected {
+            ensure!(!self.margin.is_zero(), "zero margin");
+            return Ok(if self.margin > Decimal::ZERO {
+                "observed;gross_margin=positive"
+            } else {
+                "observed;gross_margin=negative"
+            }
+            .into());
+        }
+        let trend = |a: Decimal, b: Decimal| if a > b { "up" } else { "down" };
+        ensure!(
+            self.profit != self.actual && self.margin != self.actual_margin,
+            "unclassified change"
+        );
+        Ok(format!(
+            "projected;gross_profit={};gross_margin={}",
+            trend(self.profit, self.actual),
+            trend(self.margin, self.actual_margin)
+        ))
+    }
+
+    fn explain(&self, raw: &str) -> Result<String> {
+        let a: Advice =
+            serde_json::from_str(raw).map_err(|_| anyhow::anyhow!("analysis schema"))?;
+        let delta = self.profit - self.actual;
+        let pp = self.margin - self.actual_margin;
+        let target = if self.projected {
+            self.actual
+        } else {
+            Decimal::ZERO
+        };
+        ensure!(
+            a.target
+                == if self.projected {
+                    "actual_profit"
+                } else {
+                    "break_even"
+                },
+            "wrong target"
+        );
+        let conclusion=match a.conclusion.as_str(){
+            "positive_margin" if !self.projected && self.margin>Decimal::ZERO =>
+                format!("Из каждых 100 ₽ выручки после вычета себестоимости остаётся {:.2} ₽ валовой прибыли.",self.margin),
+            "negative_margin" if !self.projected && self.margin<Decimal::ZERO =>"Выручка не покрывает себестоимость.".into(),
+            "divergence" if self.projected && delta.is_sign_negative()!=pp.is_sign_negative() =>
+                if delta<Decimal::ZERO {"Маржинальность растёт, но снижение выручки перевешивает выигрыш в доле прибыли. В рублях валовая прибыль уменьшается."}
+                else {"Валовая прибыль растёт, хотя на каждый рубль продаж приходится меньше прибыли."}.into(),
+            "both_down" if self.projected && delta<Decimal::ZERO && pp<Decimal::ZERO =>
+                "Снижаются и валовая прибыль, и её доля в выручке. На каждый рубль продаж теперь приходится больше себестоимости.".into(),
+            "both_up" if self.projected && delta>Decimal::ZERO && pp>Decimal::ZERO =>
+                "Растут и валовая прибыль, и её доля в выручке.".into(),
+            _=>bail!("unsupported conclusion"),
+        };
+        let purpose = if self.projected {
+            "сохранить фактическую валовую прибыль"
+        } else {
+            "покрыть себестоимость"
+        };
+        let (action, check) = match (a.lever.as_str(), a.formula.as_str(), a.check.as_str()) {
+            ("sales_floor", "add_target_to_cost", check @ ("discounts" | "volume")) => (
+                format!(
+                    "При себестоимости {:.2} ₽ нужна выручка не ниже {:.2} ₽, чтобы {purpose}.",
+                    self.cost,
+                    self.cost + target
+                ),
+                if check == "discounts" {
+                    "Проверьте, не опустится ли выручка ниже этого порога после скидок при том же объёме продаж."
+                } else {
+                    "Сопоставьте порог с выручкой по подтверждённым объёмам и действующим ценам."
+                },
+            ),
+            (
+                "cost_ceiling",
+                "subtract_target_from_sales",
+                check @ ("purchase_prices" | "product_mix"),
+            ) => (
+                format!(
+                    "При выручке {:.2} ₽ себестоимость не должна превышать {:.2} ₽, чтобы {purpose}.",
+                    self.sales,
+                    self.sales - target
+                ),
+                if check == "purchase_prices" {
+                    "Пересчитайте закупки по текущим ценам для того же объёма и сравните с этим пределом."
+                } else {
+                    "Проверьте, укладывается ли себестоимость в этот предел при изменении долей товарных групп и той же выручке."
+                },
+            ),
+            _ => bail!("unverified action"),
+        };
+        let gap = self.profit - target;
+        let distance = match (a.lever.as_str(), gap < Decimal::ZERO) {
+            ("sales_floor", true) => format!("До порога не хватает {:.2} ₽ выручки.", -gap),
+            ("sales_floor", false) => format!("Запас по выручке составляет {gap:.2} ₽."),
+            (_, true) => format!("Себестоимость выше предела на {:.2} ₽.", -gap),
+            (_, false) => format!("До предела остаётся {gap:.2} ₽."),
+        };
+        Ok(format!("{conclusion}\n\n{action} {distance} {check}"))
+    }
+}
+
+fn compute(checked: &Checked<'_>, expected: &[(Measure, Decimal)]) -> Result<(Evidence, String)> {
+    let mut trace = vec![];
+    let mut inputs = [Decimal::ZERO; 2];
+    let mut values = vec![];
+    let rows = checked.evaluate(
+        |month, m| {
+            let value = source(month, m)?;
+            inputs[if m == Revenue { 0 } else { 1 }] = value;
+            Ok(value)
+        },
+        &mut trace,
+        &mut values,
+    )?;
+    ensure!(rows == expected, "numeric mismatch");
+    eprintln!("verified operations={trace:?}");
+    let [base, cost] = inputs;
+    ensure!(base > Decimal::ZERO && cost > Decimal::ZERO, "missing base");
+    let actual = base - cost;
+    let actual_margin = round2(actual * Decimal::from(100) / base);
+    let mut amounts = inputs;
+    for (node, value) in checked.graph.nodes.iter().zip(values) {
+        if let Node::Up(i, _) | Node::Down(i, _) = node {
+            amounts[if checked.graph.nodes[*i] == Node::Revenue {
+                0
+            } else {
+                1
+            }] = value;
+        }
+    }
+    let mut assumptions = vec![];
+    for c in &checked.input.task.changes {
+        let sign = if c.direction == Direction::Up {
+            Decimal::ONE
+        } else {
+            -Decimal::ONE
+        };
+        let rate = sign * checked.input.rates[c.rate as usize];
+        assumptions.push(format!(
+            "{} {:+}%",
+            if c.measure == Revenue {
+                "выручка"
+            } else {
+                "себестоимость"
+            },
+            rate * Decimal::from(100)
+        ));
+    }
+    let projected = !assumptions.is_empty();
+    if projected {
+        ensure!(
+            rows.iter().any(|r| r.0 == Profit) && rows.iter().any(|r| r.0 == Margin),
+            "incomplete comparison"
+        );
+    }
+    let mut text = if projected {
+        format!("Сценарий: {}.\n\n", assumptions.join(", "))
+    } else {
+        String::from("Фактические показатели.\n\n")
+    };
+    let mut profit = actual;
+    let mut margin = actual_margin;
+    for (m, v) in rows {
+        let (name, unit) = match m {
+            Revenue => ("Выручка", "₽"),
+            Cost => ("Себестоимость", "₽"),
+            Profit => {
+                profit = v;
+                ("Валовая прибыль", "₽")
+            }
+            Margin => {
+                margin = v;
+                ("Маржинальность", "%")
+            }
+        };
+        writeln!(text, "- {name}: {v:.2} {unit}")?;
+    }
+    if projected {
+        writeln!(
+            text,
+            "\nРасчёт: {:.2} ₽ выручки − {:.2} ₽ себестоимости = {profit:.2} ₽ валовой прибыли.",
+            amounts[0], amounts[1]
+        )?;
+        writeln!(
+            text,
+            "\nФакт: прибыль {actual:.2} ₽, маржинальность {actual_margin:.2} %. Изменение: {:+.2} ₽ и {:+.2} п.п.",
+            profit - actual,
+            margin - actual_margin
+        )?;
+    }
+    Ok((
+        Evidence {
+            sales: amounts[0],
+            cost: amounts[1],
+            actual,
+            actual_margin,
+            profit,
+            margin,
+            projected,
+        },
+        text,
+    ))
+}
+
+#[test]
+fn closed_phases_and_bound_advice() -> Result<()> {
+    use crate::{Goal, PolzaPayload, ReasoningParam, SafeSignals, TokenParam};
+    let opts = PayloadOptions {
+        model: "qwen/qwen4-35b-a3b",
+        store_false: true,
+        temperature_zero: true,
+        token_param: TokenParam::MaxTokens(960),
+        reasoning_param: ReasoningParam::PolzaEffort("none"),
+        polza: Some(PolzaPayload {
+            only: &["chutes/fp4".into()],
+            allow_fallbacks: false,
+            require_parameters: true,
+            max_prompt_rub: Some(5),
+            max_completion_rub: Some(40),
+            max_request_rub: Some(0),
+            data_residency_ru: false,
+        }),
+        use_json_schema: true,
+        goals: &[Goal::Analyze],
+        signals: SafeSignals::default(),
+    };
+    let plan = |q| {
+        Ok::<_, anyhow::Error>(
+            Phase::Plan(&baseline(q)?.task)
+                .body(opts)?
+                .text()
+                .to_owned(),
+        )
+    };
+    let body = plan(SCENARIO)?;
+    ensure!(
+        body.len() <= 4096
+            && body == plan(SUBSTITUTE)?
+            && body == plan(REORDER)?
+            && body != plan(FACT)?,
+        "plan disclosure"
+    );
+    let task = baseline(SCENARIO)?;
+    let graph=task.validate(r#"{"nodes":[{"op":"revenue"},{"op":"cost"},{"op":"down","params":[0,"X"]},{"op":"down","params":[1,"Y"]},{"op":"sub","params":[2,3]},{"op":"percent","params":[4,2]}],"outputs":[["profit",4],["margin",5]]}"#)?;
+    let (e, _) = compute(&graph, &reference(12500 * 92, 7400 * 88, &[Profit, Margin]))?;
+    let msg = Phase::Analysis(&e).body(opts)?;
+    let decoded: Value = serde_json::from_str(msg.text())?;
+    ensure!(
+        decoded["messages"][1]["content"] == "projected;gross_profit=down;gross_margin=up",
+        "analysis disclosure"
+    );
+    let advice = r#"{"conclusion":"divergence","target":"actual_profit","lever":"cost_ceiling","formula":"subtract_target_from_sales","check":"purchase_prices"}"#;
+    ensure!(e.explain(advice)?.contains("6400.00"), "wrong ceiling");
+    for s in [
+        advice.replace("divergence", "both_down"),
+        advice.replace("actual_profit", "break_even"),
+        advice.replace("purchase_prices", "discounts"),
+    ] {
+        ensure!(e.explain(&s).is_err(), "unverified synthesis");
+    }
+    Ok(())
+}
+
+pub async fn run_polza(mut gw: Gateway) -> Result<()> {
+    ensure!(
+        std::env::var("RC9_POLZA").as_deref() == Ok("approved-5-rub")
+            && [
+                "PRIVACYGATE_RC8_EXTENSION",
+                "PRIVACYGATE_RC8_BUDGET",
+                "PRIVACYGATE_RC6_BUDGET",
+                "PRIVACYGATE_RC5_BUDGET"
+            ]
+            .iter()
+            .all(|k| std::env::var_os(k).is_none())
+            && gw.provider() == "polza"
+            && gw.model() == "qwen/qwen4-35b-a3b"
+            && gw.retries == 0
+            && gw.status().active_routes == ["chutes/fp4"]
+            && gw.status().base_url == "https://polza.ai/api/v1",
+        "unapproved run"
+    );
+    let (mut helper, journal) = Extractor::start()?;
+    gw.journal = journal;
+    let budget = gw.journal.0.parent().context("run")?.join("rc9-budget");
+    fs::create_dir_all(&budget)?;
+    ensure!(budget.canonicalize()? == budget, "budget path");
+    let cases = [
+        (
+            FACT,
+            reference(1250000, 740000, &[Revenue, Cost, Profit, Margin]),
+        ),
+        (
+            SCENARIO,
+            reference(12500 * 92, 7400 * 88, &[Profit, Margin]),
+        ),
+        (MIXED, reference(12500 * 90, 7400 * 105, &[Profit, Margin])),
+        (IMPLICIT, reference(1250000, 740000, &[Margin])),
+    ];
+    let mut report = String::from("# Синтетическая проверка · ноябрь · Polza.AI\n");
+    let mut complete = 0;
+    for (i, (q, expected)) in cases.iter().enumerate() {
+        eprintln!("case={i}");
+        let task = helper.extract(q)?;
+        let Some(graph) = Phase::Plan(&task.task).call(&gw).await? else {
+            continue;
+        };
+        let checked = match task.validate(&graph) {
+            Ok(checked) => checked,
+            Err(error) => {
+                eprintln!("plan rejected: {error}");
+                continue;
+            }
+        };
+        let (evidence, description) = compute(&checked, expected)?;
+        let Some(analysis) = Phase::Analysis(&evidence).call(&gw).await? else {
+            continue;
+        };
+        match evidence.explain(&analysis) {
+            Ok(answer) => {
+                writeln!(report, "\n## {q}\n\n{description}\n{answer}\n")?;
+                fs::write(gw.journal.0.join("answers.md"), &report)?;
+                complete += 1;
+                eprintln!("verified plan, calculation and analysis");
+            }
+            Err(error) => eprintln!("analysis rejected: {error}"),
+        }
+    }
+    helper.finish()?;
+    eprintln!(
+        "complete={complete}/{} reserved_slots={}",
+        cases.len(),
+        fs::read_dir(budget)?.count()
+    );
+    ensure!(complete == cases.len(), "partial cloud run");
+    Ok(())
+}

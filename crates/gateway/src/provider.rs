@@ -483,6 +483,18 @@ impl OpenAiCompatible {
                     .header("HTTP-Referer", "http://127.0.0.1:8787")
                     .header("X-Title", "PrivacyGate");
             }
+            let request = request
+                .build()
+                .map_err(|_| anyhow::anyhow!("invalid request"))?;
+            if let Some(payload) = body {
+                ensure!(
+                    request.url().as_str() == destination
+                        && request.method() == reqwest::Method::POST
+                        && request.body().and_then(|b| b.as_bytes())
+                            == Some(payload.text().as_bytes()),
+                    "final request mismatch"
+                );
+            }
             let rc8_budget = std::env::var_os("PRIVACYGATE_RC8_BUDGET");
             let rc8 = rc8_budget.is_some();
             if let Some(dir) = rc8_budget
@@ -513,8 +525,9 @@ impl OpenAiCompatible {
             } else {
                 MODELS_LIMIT
             };
+            let client = self.client.clone();
             let (retry, outcome) = tokio::spawn(async move {
-                let result = request.send().await;
+                let result = client.execute(request).await;
                 let status = result.as_ref().ok().map(|r| r.status().as_u16());
                 let retry = match &result {
                     Ok(r) => {

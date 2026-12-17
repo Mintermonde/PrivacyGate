@@ -188,6 +188,85 @@ mod windows {
     }
 
     #[cfg(test)]
+    #[tokio::test]
+    #[ignore = "RC9 operator approval required; only synthetic tasks"]
+    async fn rc9_polza() -> Result<()> {
+        let mode = std::env::var("RC9_POLZA")?;
+        anyhow::ensure!(
+            matches!(mode.as_str(), "preflight" | "approved-5-rub"),
+            "missing authorization"
+        );
+        let store = Store(
+            PathBuf::from(
+                std::env::var_os("LOCALAPPDATA").ok_or_else(|| anyhow::anyhow!("no profile"))?,
+            )
+            .join("PrivacyGate/.private/providers.dpapi"),
+        );
+        let mut vault = store
+            .read()
+            .map_err(|_| anyhow::anyhow!("profile unavailable"))?;
+        let profile = vault
+            .profiles
+            .iter_mut()
+            .find(|p| {
+                p.id.provider == "polza"
+                    && p.id.url == "https://polza.ai/api/v1"
+                    && p.id.model == "qwen/qwen4-35b-a3b"
+                    && p.key.is_some()
+            })
+            .ok_or_else(|| anyhow::anyhow!("configured Polza model unavailable"))?;
+        let route = "chutes/fp4";
+        let limits = &profile.routing;
+        anyhow::ensure!(
+            profile.retries == 0
+                && !limits.allow_fallbacks
+                && (limits.only_providers.is_empty()
+                    || limits.only_providers.iter().any(|r| r == route))
+                && (!limits.price_limit_enabled
+                    || (limits.max_prompt_rub >= 5 && limits.max_completion_rub >= 40)),
+            "profile restricts test route"
+        );
+        let key = profile.key.take().map(SecretString::from);
+        let mut config = profile.config(5);
+        config.api_key = key;
+        config.temperature_zero = true;
+        config.timeout_secs = 60;
+        config.routing.only_providers = vec![route.to_owned()];
+        config.routing.price_limit_enabled = true;
+        config.routing.max_prompt_rub = 5;
+        config.routing.max_completion_rub = 40;
+        config.routing.max_request_rub = 0;
+        let gw = Gateway::restore(config).await?;
+        let catalog = gw.list_catalog().await?;
+        let offer = catalog
+            .iter()
+            .find(|m| m.id == gw.model())
+            .and_then(|m| m.routes.iter().find(|r| r.name == route))
+            .ok_or_else(|| anyhow::anyhow!("catalog route unavailable"))?;
+        let within = |price: &Option<String>, ceiling: i64| {
+            price
+                .as_deref()
+                .and_then(|s| s.parse::<rust_decimal::Decimal>().ok())
+                .is_some_and(|p| p > rust_decimal::Decimal::ZERO && p <= ceiling.into())
+        };
+        anyhow::ensure!(
+            !offer.is_unofficial.unwrap_or(true)
+                && offer.json_schema == gateway::registry::SupportLevel::Supported
+                && offer.max_tokens
+                && offer.reasoning_efforts.iter().any(|s| s == "none")
+                && within(&offer.prompt_per_million, 5)
+                && within(&offer.completion_per_million, 40)
+                && (!limits.data_residency_ru || offer.stores_data_in_russia == Some(true)),
+            "route capabilities, residency or price rejected"
+        );
+        eprintln!("Polza preflight OK");
+        if mode == "approved-5-rub" {
+            return gateway::rc9::run_polza(gw).await;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     mod tests {
         use super::*;
 

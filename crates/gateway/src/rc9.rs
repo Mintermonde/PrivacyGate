@@ -1,7 +1,11 @@
 //! Synthetic stage-one experiment. No production entry point.
 use crate::{Journal, ValidatedPayload};
+#[cfg(feature = "test-utils")]
+mod polza;
 use anyhow::{Context, Result, bail, ensure};
 use engine::expr::{Expr, ExprEnv, eval, round2};
+#[cfg(feature = "test-utils")]
+pub use polza::run_polza;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -9,7 +13,7 @@ use sha2::{Digest, Sha256};
 use std::{
     io::{BufRead, BufReader, Write},
     process::{Command, Stdio},
-    time::{Duration, Instant},
+    time::Instant,
 };
 use uuid::Uuid;
 
@@ -211,6 +215,7 @@ Margin is gross profitability relative to sales, expressed as a percentage. \
 Return exactly requested goals. Check units, operands and output positions before submitting. \
 No extra keys, constants, duplicate or unused nodes.";
 
+#[cfg(test)]
 const ENDPOINT: &str = "http://127.0.0.1:11434/api/chat";
 
 fn graph_schema() -> Value {
@@ -235,6 +240,7 @@ fn graph_schema() -> Value {
     }})
 }
 
+#[cfg(test)]
 fn payload(task: &Fragments) -> Result<String> {
     let message = serde_json::to_string(task)?;
     ensure!(
@@ -249,12 +255,14 @@ fn payload(task: &Fragments) -> Result<String> {
     .to_string())
 }
 
+#[cfg(test)]
 fn checked_body(input: &Verified, bytes: &[u8]) -> Result<ValidatedPayload> {
     let canonical = payload(&input.task)?;
     ensure!(bytes == canonical.as_bytes(), "altered planner bytes");
     Ok(ValidatedPayload::from_checked(canonical))
 }
 
+#[cfg(test)]
 async fn plan(
     input: &Verified,
     journal: &Journal,
@@ -268,7 +276,7 @@ async fn plan(
         .http1_only()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
-        .timeout(Duration::from_secs(120))
+        .timeout(std::time::Duration::from_secs(120))
         .build()?;
     let req = client
         .post(&endpoint)
@@ -328,6 +336,7 @@ async fn plan(
         .to_owned())
 }
 
+#[cfg(test)]
 fn pairs(log: &str, sent: &[Vec<u8>], endpoint: &str) -> Result<usize> {
     let events: Vec<Value> = log
         .lines()
@@ -517,12 +526,22 @@ impl Verified {
 }
 
 impl Checked<'_> {
+    #[cfg(test)]
     fn execute(
+        &self,
+        read: impl FnMut(usize, Measure) -> Result<Decimal>,
+        trace: &mut Vec<&'static str>,
+    ) -> Result<Vec<(Measure, Decimal)>> {
+        self.evaluate(read, trace, &mut vec![])
+    }
+
+    fn evaluate(
         &self,
         mut read: impl FnMut(usize, Measure) -> Result<Decimal>,
         trace: &mut Vec<&'static str>,
+        values: &mut Vec<Decimal>,
     ) -> Result<Vec<(Measure, Decimal)>> {
-        let mut values = vec![];
+        ensure!(values.is_empty(), "stale graph values");
         for node in &self.graph.nodes {
             let arg = |i: usize| Box::new(Expr::Const(values[i]));
             let (op, expr) = match *node {
@@ -568,13 +587,17 @@ impl Checked<'_> {
 const FACT: &str = "Покажи выручку, себестоимость, прибыль и маржинальность за ноябрь";
 const SCENARIO: &str =
     "В ноябре выручка ниже на 8%, себестоимость ниже на 12%. Пересчитай прибыль и маржинальность";
+#[cfg(test)]
 const SUBSTITUTE: &str =
     "В марте выручка ниже на 17%, себестоимость ниже на 4%. Пересчитай прибыль и маржинальность";
+#[cfg(test)]
 const REORDER: &str = "Рассчитай маржинальность и прибыль за ноябрь. Себестоимость снизится на 12%, а выручка уменьшится на 8%";
+#[cfg(test)]
 const SINGLE: &str = "В марте выручка вырастет на 15%. Вычисли маржинальность";
 const MIXED: &str = "В ноябре себестоимость увеличится на 5%, выручка снизится на 10%. Покажи прибыль и маржинальность";
 const IMPLICIT: &str = "Покажи маржинальность за ноябрь";
 
+#[cfg(test)]
 fn baseline(q: &str) -> Result<Verified> {
     let local = inspect(q)?;
     let fragments = serde_json::to_string(&local.evidence)?;
@@ -697,34 +720,61 @@ fn reference(r: i64, c: i64, goals: &[Measure]) -> Vec<(Measure, Decimal)> {
         .collect()
 }
 
+struct Extractor {
+    child: std::process::Child,
+    pipe: std::process::ChildStdin,
+    lines: std::io::Lines<BufReader<std::process::ChildStdout>>,
+}
+
+impl Extractor {
+    fn start() -> Result<(Self, Journal)> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()?;
+        let run = std::path::PathBuf::from(std::env::var("RC9_RUN")?).canonicalize()?;
+        ensure!(
+            run.parent() == Some(root.join(".private").as_path())
+                && !run.join("audit.jsonl").exists(),
+            "fresh run required"
+        );
+        let journal = Journal(run.clone());
+        let cold = Instant::now();
+        let mut child = Command::new(root.join("target/rc9-launch.exe"))
+            .arg(run)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let pipe = child.stdin.take().context("stdin")?;
+        let mut lines = BufReader::new(child.stdout.take().context("stdout")?).lines();
+        for expected in ["ISOLATED", "READY"] {
+            if lines.next().transpose()?.as_deref() != Some(expected) {
+                drop(pipe);
+                bail!("worker refused: {}", child.wait()?);
+            }
+        }
+        eprintln!("isolation and load ms={}", cold.elapsed().as_millis());
+        Ok((Self { child, pipe, lines }, journal))
+    }
+    fn extract(&mut self, q: &str) -> Result<Verified> {
+        let local = inspect(q)?;
+        writeln!(self.pipe, "{}", local.masked)?;
+        self.pipe.flush()?;
+        let answer = self.lines.next().context("extractor stopped")??;
+        local.verify(&answer)
+    }
+    fn finish(mut self) -> Result<()> {
+        drop(self.pipe);
+        ensure!(self.child.wait()?.success(), "worker exit");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 #[tokio::test]
 #[ignore = "scripts/rc9/prototype.ps1 only: isolated extractor + local Ollama planner"]
 async fn experiment() -> Result<()> {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()?;
-    let run = std::path::PathBuf::from(std::env::var("RC9_RUN")?).canonicalize()?;
-    ensure!(
-        run.parent() == Some(root.join(".private").as_path()) && !run.join("audit.jsonl").exists(),
-        "fresh run required"
-    );
-    let journal = Journal(run.clone());
-    let cold = Instant::now();
-    let mut child = Command::new(root.join("target/rc9-launch.exe"))
-        .arg(run)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let mut pipe = child.stdin.take().context("stdin")?;
-    let mut lines = BufReader::new(child.stdout.take().context("stdout")?).lines();
-    for expected in ["ISOLATED", "READY"] {
-        if lines.next().transpose()?.as_deref() != Some(expected) {
-            drop(pipe);
-            bail!("worker refused: {}", child.wait()?);
-        }
-    }
-    eprintln!("isolation and load ms={}", cold.elapsed().as_millis());
+    let (mut extractor, journal) = Extractor::start()?;
     let pm = &[Profit, Margin];
     let cases = [
         (
@@ -742,13 +792,10 @@ async fn experiment() -> Result<()> {
     let mut complete = 0;
     let mut by_case = vec![None; cases.len()];
     for (i, (q, expected)) in cases.iter().enumerate() {
-        let local = inspect(q)?;
         let start = Instant::now();
-        writeln!(pipe, "{}", local.masked)?;
-        pipe.flush()?;
-        let answer = lines.next().context("extractor stopped")??;
+        let extracted = extractor.extract(q);
         let ms = start.elapsed().as_millis();
-        let task = match local.verify(&answer) {
+        let task = match extracted {
             Ok(task) => task,
             Err(reason) => {
                 eprintln!("case={i} extract_ms={ms} REJECT {reason}");
@@ -762,8 +809,7 @@ async fn experiment() -> Result<()> {
         let response = match response {
             Ok(response) => response,
             Err(error) => {
-                drop(pipe);
-                let _ = child.wait();
+                extractor.finish()?;
                 let failures = pairs(&journal.read().await?, &sent, ENDPOINT)?;
                 eprintln!(
                     "case={i} extract_ms={ms} plan_ms={elapsed} paired={} failed={failures}",
@@ -788,8 +834,7 @@ async fn experiment() -> Result<()> {
             Err(reason) => eprintln!("case={i} extract_ms={ms} plan_ms={elapsed} REJECT {reason}"),
         }
     }
-    drop(pipe);
-    ensure!(child.wait()?.success(), "worker exit");
+    extractor.finish()?;
     ensure!(
         pairs(&journal.read().await?, &sent, ENDPOINT)? == 0,
         "failed calls"
@@ -805,6 +850,7 @@ async fn experiment() -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn receiver_checks_bytes_and_audit_before_post() -> Result<()> {
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};

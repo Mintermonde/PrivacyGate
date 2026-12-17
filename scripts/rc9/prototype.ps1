@@ -1,4 +1,4 @@
-param([switch]$ProbeOnly)
+param([switch]$ProbeOnly, [switch]$Polza)
 $ErrorActionPreference = 'Stop'
 Set-Location "$PSScriptRoot/../.."
 $headers = 'target/rc9-headers'
@@ -22,9 +22,11 @@ function CheckPublisher($path) {
 }
 $exe = (Get-Command ollama.exe).Path
 CheckPublisher $exe
-$listener = @(Get-NetTCPConnection -LocalPort 11434 -State Listen)
-if ($listener.Count -ne 1 -or $listener[0].LocalAddress -ne '127.0.0.1' -or
-    (Get-Process -Id $listener[0].OwningProcess).Path -ne $exe) { throw 'Unexpected listener' }
+if (!$Polza -and !$ProbeOnly) {
+    $listener = @(Get-NetTCPConnection -LocalPort 11434 -State Listen)
+    if ($listener.Count -ne 1 -or $listener[0].LocalAddress -ne '127.0.0.1' -or
+        (Get-Process -Id $listener[0].OwningProcess).Path -ne $exe) { throw 'Unexpected listener' }
+}
 if (Get-NetFirewallProfile | Where-Object Enabled -ne True) { throw 'Firewall inactive' }
 $models = "$env:USERPROFILE/.ollama/models"
 if ((Get-FileHash "$models/manifests/registry.ollama.ai/library/qwen3/8b").Hash -ne
@@ -53,7 +55,12 @@ try {
         python -c "import subprocess,sys; p=subprocess.run(['target/rc9-launch.exe',sys.argv[1]],input=b'',capture_output=True,timeout=90); print('exit',p.returncode,'isolated',b'ISOLATED' in p.stdout,'ready',b'READY' in p.stdout); sys.exit(int(p.returncode!=0 or p.stdout.splitlines()!=[b'ISOLATED',b'READY']))" $run
     } else {
         $env:RC9_RUN = $run
-        cargo test --locked -p gateway rc9::experiment -- --ignored --exact --nocapture
+        if ($Polza) {
+            if ($env:RC9_POLZA -ne 'approved-5-rub') { throw 'Paid series disabled' }
+            cargo test --locked -p privacygate profiles::windows::rc9_polza -- --ignored --exact --nocapture
+        } else {
+            cargo test --locked -p gateway rc9::experiment -- --ignored --exact --nocapture
+        }
     }
     if ($LASTEXITCODE) { throw 'RC9 gate failed' }
 } finally {
