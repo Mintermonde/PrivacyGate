@@ -2,6 +2,10 @@
 
 A. На ветке `iteration-12` (от RC.7 `f4f7508`) завершён Stage A архитектурный аудит: см. [docs/RC8_ARCHITECTURE_AUDIT.md](docs/RC8_ARCHITECTURE_AUDIT.md). Воспроизведены по исходникам все 11 дефектов ручной приёмки RC.7 (включая `%` в денежном столбце по эвристике `Workspace.tsx:261`, коллизию `"закуп"` с `Shortage` в `intake.rs:256`, сброс диалога на `Ok(None)` в `report.rs:269` и `main.rs:482`, статические шаблоны `analyze_safe`/`review`, блокировку рекомендаций вне `Reason` и отсутствие аудита `NULL`/`0` закупочных цен).
 
+B–E. Реализованы Cloud-first pipeline (`SafeSemanticRequest`, `SafeEvidenceBundle`, `validate_and_bind_synthesis` в `crates/gateway/src/cloud.rs` и `src/report.rs`), композиционный `Orders JOIN Debt`, аудит `NULL`/`0` закупочных цен, наследование контекста на `PARTIAL` и типизированные единицы `Grid.column_units`. Исправлены коллизия `ORDER_FILTER` (`"по заказу СС-0001"` в `crates/engine/src/intake.rs`) и выбор основного плейсхолдера в `mock_synthesis_response` (`crates/gateway/src/cloud.rs`).
+
+F–K (PARTIAL). После финальной правки кода и версии (`1.0.0-rc.8`) подтверждены: `scripts/test.ps1` (`fmt`, `clippy -D warnings`, Rust Workspace `86/86` [+1 opt-in ignored], `vitest` `7/7`), `native` `17/17`, `semantic.mjs` `185/185`, `composite.mjs mock` `12/12`, `Playwright E2E` `12/12`, независимый Node BigInt Oracle `58/58`, проверка 11 регрессий RC.7 + 5 holdout + 2-phase loopback LLM без утечек `16/16`. Собрана portable `PrivacyGate Desktop v1.0.0-rc.8` (`dist/v1.0.0-rc.8/desktop/PrivacyGate.exe`, `PrivacyGate-1.0.0-rc.8-x64.zip`, `SHA256SUMS.txt`), `release-smoke.ps1` пройден (`3/3` WebView2). Обновлены [docs/PRIVACY_EXPLANATION.md](docs/PRIVACY_EXPLANATION.md), [docs/RC8_ACCEPTANCE_REPORT.md](docs/RC8_ACCEPTANCE_REPORT.md), [RELEASE_NOTES.md](RELEASE_NOTES.md). Заблокированы средой: `python scripts/rc8_acceptance.py --provider both` (нет Python и Ollama), `scripts/argus.mjs` (нет `.private/uchebnye-dannye/company.sqlite`), платные облачные вызовы (`0 ₽`), `git commit`/`push` (каталог без `.git`).
+
 ---
 
 # Iteration 11 · RC.7
