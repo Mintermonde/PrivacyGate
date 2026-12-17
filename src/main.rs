@@ -4,6 +4,8 @@ mod benchmark;
 mod chats;
 mod data;
 mod desktop;
+#[cfg(any(feature = "lab", test))]
+mod lab;
 mod model;
 #[cfg(feature = "native")]
 mod native;
@@ -95,6 +97,7 @@ struct ApiDoc;
 
 #[derive(Serialize, ToSchema)]
 struct Health {
+    lab: bool,
     rc5_budget: bool,
     rc6_budget: bool,
     rc8_budget: bool,
@@ -112,6 +115,7 @@ async fn health(State(app): State<Shared>) -> Json<Health> {
     let gw = app.gateway.read().await;
     let databases = app.databases.read().await;
     Json(Health {
+        lab: cfg!(all(feature = "lab", windows)),
         rc5_budget: env::var_os("PRIVACYGATE_RC5_BUDGET").is_some(),
         rc6_budget: env::var_os("PRIVACYGATE_RC6_BUDGET").is_some(),
         rc8_budget: env::var_os("PRIVACYGATE_RC8_BUDGET").is_some(),
@@ -657,7 +661,10 @@ fn routes(app: Shared, token: SecretString, desktop: Arc<desktop::Session>) -> R
         .route("/audit/security", get(security_events))
         .route("/benchmark/run", post(run))
         .route("/benchmark/results", get(results))
-        .route("/openapi.json", get(|| async { Json(ApiDoc::openapi()) }))
+        .route("/openapi.json", get(|| async { Json(ApiDoc::openapi()) }));
+    #[cfg(any(feature = "lab", test))]
+    let api = api.route("/lab/query", post(lab::query));
+    let api = api
         .layer(DefaultBodyLimit::max(32 * 1024))
         .layer(middleware::from_fn_with_state(Arc::new(token), authorize))
         .with_state(app);

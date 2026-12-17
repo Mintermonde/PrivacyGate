@@ -41,11 +41,44 @@ pub struct SafeSemanticRequest {
     pub has_unit_ratio: bool,
     pub has_cost_price_audit: bool,
     pub has_dialogue_context: bool,
+    pub asks_cost: bool,
+    pub asks_efficiency: bool,
+    pub asks_financial_result: bool,
+    pub asks_divergence: bool,
     pub wants_explanation: bool,
     pub wants_recommendation: bool,
     pub wants_risks: bool,
     pub wants_compact: bool,
     pub wants_no_table: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DagSource {
+    pub id: String,
+    pub metric: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub enum DagStepKind {
+    Select,
+    ComparePeriods,
+    ComputeCostBreakdown,
+    ComputeMarginEfficiency,
+    DetectDivergence,
+    JoinOrdersDebt,
+    AuditPurchasePrices,
+    CounterfactualScenario,
+    EvaluateRisks,
+    FormulateRecommendations,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DagStep {
+    pub id: String,
+    pub kind: DagStepKind,
+    pub inputs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -78,19 +111,28 @@ pub enum RecommendedCheck {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedCloudPlan {
+    pub sources: Vec<DagSource>,
+    pub steps: Vec<DagStep>,
     pub ordered_ops: Vec<Operation>,
     pub focus: AnalyticalFocus,
     pub table_preference: TablePreference,
     pub extra_checks: Vec<RecommendedCheck>,
     pub join_customer_orders_debt: bool,
+    pub include_cost_breakdown: bool,
     pub include_cost_audit: bool,
     pub include_counterfactual: bool,
+    pub requests_efficiency_analysis: bool,
+    pub requests_divergence: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EvidenceRole {
     PeriodTarget,
     PeriodReference,
+    ReferenceRevenue,
+    ReferenceCost,
+    ReferenceProfit,
+    ReferenceMarginPct,
     Revenue,
     Cost,
     Profit,
@@ -164,6 +206,8 @@ pub struct SafeEvidenceBundle {
     pub wants_recommendation: bool,
     pub wants_risks: bool,
     pub wants_no_table: bool,
+    pub wants_efficiency: bool,
+    pub wants_divergence: bool,
     pub is_partial: bool,
     pub allowed_literals: Vec<String>,
 }
@@ -184,16 +228,108 @@ pub struct ValidatedSynthesis {
     pub referenced_tokens: Vec<String>,
 }
 
-const PLAN_SYS: &str = "You are the PrivacyGate analytical planner. Given an anonymized typed intent profile without personal data, return JSON matching the schema: select ordered_indices (permutation or valid subset indices into candidates), focus, table_preference, join_customer_orders_debt (only if both Orders and Debt are requested for customers), include_cost_audit, include_counterfactual, and up to 4 extra_checks. Never output free text or SQL.";
+const PLAN_SYS: &str = "You are the PrivacyGate analytical DAG planner. Build a valid JSON DAG with NO free text, SQL, dates, or numbers. Output EXACT JSON object keys: sources, steps, focus, table_preference, extra_checks. sources is non-empty array of {id,metric}; cover every requested candidate and add permitted companion metrics when eff, fin, div, or cost require profit, margin, or revenue comparisons. steps is acyclic topological array of {id,kind,inputs} where inputs reference only defined prior source or step ids. Valid kind: Select, ComparePeriods, ComputeCostBreakdown, ComputeMarginEfficiency, DetectDivergence, JoinOrdersDebt (only if Orders and Debt both in sources), AuditPurchasePrices, CounterfactualScenario, EvaluateRisks, FormulateRecommendations. Valid focus: FinancialPerformance, CreditRisk, CostStructure, InventoryRisk, ComparativeDynamics, DialogueDrilldown. Valid table_preference: Compact, Detailed, SummaryOnly, TransposedComparison. Valid extra_checks (max 4): CheckZeroCostPrices, CheckMissingCostPrices, CheckCancelledOrders, CheckPopulationDenominator, CheckPaymentAdvances, CheckStockCoverage.";
 
-const SYNTH_SYS: &str = "Write all JSON values in Russian (Cyrillic). You are a financial analyst. Each field one short sentence; arrays zero or one sentence. In analysis cite a supplied {{F...}} token verbatim and explain its business implication. Prefer ExpectedRepayment or ProjectedProfit if supplied. These are scenarios, not actuals. Tokens already include units: never append a percent or currency sign. No digits outside tokens, formulas, dates, names or IDs. Neutral gives no direction. Do not invent comparisons, causes or data gaps. For risk=true or rec=true give a testable hypothesis and a concrete action specific to the domain. Use only supplied tokens in facts.";
+const SYNTH_SYS: &str = "Write all JSON values in Russian (Cyrillic). Output EXACT JSON keys: headline (string), facts (array of 1 to 6 strings), analysis (string), hypotheses (array of 0 to 4 strings), recommendations (array of 0 to 4 strings), data_gaps (array of 0 to 4 strings). No extra keys. In analysis cite supplied {{F...}} tokens verbatim and explain their business implication, including efficiency, cost vs profit divergence, or period dynamics if Reference and Target tokens exist. Prefer ExpectedRepayment or ProjectedProfit if supplied. Tokens already include units: never append percent or currency signs. No digits outside tokens, formulas, dates, names or IDs. Neutral gives no direction. Do not invent comparisons, causes or gaps. Use only supplied tokens in facts.";
+
+pub fn op_dag_name(op: Operation) -> Option<&'static str> {
+    Some(match op {
+        Operation::Revenue => "Revenue",
+        Operation::Profit => "Profit",
+        Operation::Margin => "Margin",
+        Operation::Average => "Average",
+        Operation::Trend => "Trend",
+        Operation::Markup => "Markup",
+        Operation::Sales => "Sales",
+        Operation::Orders => "Orders",
+        Operation::Debt => "Debt",
+        Operation::Stock => "Stock",
+        Operation::Shortage => "Shortage",
+        Operation::Largest => "Largest",
+        Operation::Messages => "Messages",
+        Operation::Invoice => "Invoice",
+        _ => return None,
+    })
+}
+
+fn dag_name_to_op(name: &str) -> Option<Operation> {
+    Some(match name {
+        "Revenue" => Operation::Revenue,
+        "Profit" => Operation::Profit,
+        "Margin" => Operation::Margin,
+        "Average" => Operation::Average,
+        "Trend" => Operation::Trend,
+        "Markup" => Operation::Markup,
+        "Sales" => Operation::Sales,
+        "Orders" => Operation::Orders,
+        "Debt" => Operation::Debt,
+        "Stock" => Operation::Stock,
+        "Shortage" => Operation::Shortage,
+        "Largest" => Operation::Largest,
+        "Messages" => Operation::Messages,
+        "Invoice" => Operation::Invoice,
+        _ => return None,
+    })
+}
+
+fn valid_dag_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 16 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn strip_json_fences(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let Some(rest) = trimmed.strip_prefix("```") else {
+        return trimmed;
+    };
+    let Some(nl) = rest.find('\n') else {
+        return trimmed;
+    };
+    let inner = rest[nl + 1..].trim();
+    inner.strip_suffix("```").map(str::trim).unwrap_or(trimmed)
+}
 
 impl SafeSemanticRequest {
+    pub fn permitted_ops(&self) -> Vec<Operation> {
+        let mut out = Vec::new();
+        for &op in &self.candidates {
+            if op_dag_name(op).is_some() && !out.contains(&op) {
+                out.push(op);
+            }
+        }
+        let pure_commercial = !out.is_empty()
+            && out.iter().all(|op| {
+                matches!(
+                    op,
+                    Operation::Revenue
+                        | Operation::Profit
+                        | Operation::Margin
+                        | Operation::Average
+                        | Operation::Markup
+                        | Operation::Sales
+                        | Operation::Trend
+                )
+            });
+        if pure_commercial {
+            for companion in [
+                Operation::Revenue,
+                Operation::Profit,
+                Operation::Margin,
+                Operation::Average,
+                Operation::Markup,
+            ] {
+                if !out.contains(&companion) {
+                    out.push(companion);
+                }
+            }
+        }
+        out
+    }
+
     pub(crate) fn context_ascii(&self) -> String {
-        let mut s = String::with_capacity(512);
+        let mut s = String::with_capacity(640);
         let _ = write!(
             s,
-            "period={:?};group={:?};filters={};limit={};scen={};cf={};ratio={};audit={};ctx={};explain={};rec={};risk={};compact={};notable={};candidates=",
+            "period={:?};group={:?};filters={};limit={};scen={};cf={};ratio={};audit={};cost={};eff={};fin={};div={};ctx={};explain={};rec={};risk={};compact={};notable={};candidates=",
             self.period_relation,
             self.grouping,
             self.independent_filters,
@@ -202,6 +338,10 @@ impl SafeSemanticRequest {
             self.has_cost_counterfactual,
             self.has_unit_ratio,
             self.has_cost_price_audit,
+            self.asks_cost,
+            self.asks_efficiency,
+            self.asks_financial_result,
+            self.asks_divergence,
             self.has_dialogue_context,
             self.wants_explanation,
             self.wants_recommendation,
@@ -213,35 +353,89 @@ impl SafeSemanticRequest {
             if i > 0 {
                 s.push(',');
             }
-            let _ = write!(s, "{i}:{}", tool_label(op));
+            let _ = write!(
+                s,
+                "{}:{}",
+                op_dag_name(op).unwrap_or("Unknown"),
+                tool_label(op)
+            );
+        }
+        s.push_str(";permitted=");
+        for (i, op) in self.permitted_ops().into_iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            if let Some(name) = op_dag_name(op) {
+                s.push_str(name);
+            }
         }
         s.push(';');
         s
     }
 
     fn schema_end(&self) -> String {
-        let max_idx = self.candidates.len().saturating_sub(1);
+        let permitted_names: Vec<&str> = self
+            .permitted_ops()
+            .into_iter()
+            .filter_map(op_dag_name)
+            .collect();
         serde_json::json!({
             "type": "object",
             "properties": {
-                "ordered_indices": {
+                "sources": {
                     "type": "array",
-                    "items": {"type": "integer", "minimum": 0, "maximum": max_idx},
                     "minItems": 1,
-                    "maxItems": self.candidates.len().max(1)
+                    "maxItems": permitted_names.len().clamp(1, 8),
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "metric": {"type": "string", "enum": permitted_names}
+                        },
+                        "required": ["id", "metric"],
+                        "additionalProperties": false
+                    }
+                },
+                "steps": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 10,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "kind": {"type": "string", "enum": [
+                                "Select",
+                                "ComparePeriods",
+                                "ComputeCostBreakdown",
+                                "ComputeMarginEfficiency",
+                                "DetectDivergence",
+                                "JoinOrdersDebt",
+                                "AuditPurchasePrices",
+                                "CounterfactualScenario",
+                                "EvaluateRisks",
+                                "FormulateRecommendations"
+                            ]},
+                            "inputs": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "minItems": 1,
+                                "maxItems": 6
+                            }
+                        },
+                        "required": ["id", "kind", "inputs"],
+                        "additionalProperties": false
+                    }
                 },
                 "focus": {"type": "string", "enum": ["FinancialPerformance", "CreditRisk", "CostStructure", "InventoryRisk", "ComparativeDynamics", "DialogueDrilldown"]},
                 "table_preference": {"type": "string", "enum": ["Compact", "Detailed", "SummaryOnly", "TransposedComparison"]},
-                "join_customer_orders_debt": {"type": "boolean"},
-                "include_cost_audit": {"type": "boolean"},
-                "include_counterfactual": {"type": "boolean"},
                 "extra_checks": {
                     "type": "array",
                     "items": {"type": "string", "enum": ["CheckZeroCostPrices", "CheckMissingCostPrices", "CheckCancelledOrders", "CheckPopulationDenominator", "CheckPaymentAdvances", "CheckStockCoverage"]},
                     "maxItems": 4
                 }
             },
-            "required": ["ordered_indices", "focus", "table_preference", "join_customer_orders_debt", "include_cost_audit", "include_counterfactual", "extra_checks"],
+            "required": ["sources", "steps", "focus", "table_preference", "extra_checks"],
             "additionalProperties": false
         })
         .to_string()
@@ -259,12 +453,14 @@ impl SafeEvidenceBundle {
         let mut s = String::with_capacity(768);
         let _ = write!(
             s,
-            "domain={};partial={};explain={};rec={};risk={};notable={};gaps=",
+            "domain={};partial={};explain={};rec={};risk={};eff={};div={};notable={};gaps=",
             domain.split_ascii_whitespace().next().unwrap(),
             self.is_partial,
             self.wants_explanation,
             self.wants_recommendation,
             self.wants_risks,
+            self.wants_efficiency,
+            self.wants_divergence,
             self.wants_no_table,
         );
         if self.data_gaps.is_empty() {
@@ -331,7 +527,7 @@ pub(super) fn build_synthesis_payload(
     build_ascii_envelope(opts, SYNTH_SYS, &ctx, &bundle.schema_end())
 }
 
-fn build_ascii_envelope(
+pub(super) fn build_ascii_envelope(
     opts: PayloadOptions<'_>,
     sys: &str,
     user_content: &str,
@@ -371,47 +567,148 @@ pub fn validate_cloud_plan(
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct WirePlan {
-        ordered_indices: Vec<usize>,
+        sources: Vec<DagSource>,
+        steps: Vec<DagStep>,
         focus: AnalyticalFocus,
         table_preference: TablePreference,
-        join_customer_orders_debt: bool,
-        include_cost_audit: bool,
-        include_counterfactual: bool,
         extra_checks: Vec<RecommendedCheck>,
     }
-    let trimmed = raw_json.trim();
+    let trimmed = strip_json_fences(raw_json);
     ensure!(trimmed.starts_with('{'), "invalid provider object");
     let wire: WirePlan = serde_json::from_str(trimmed)
         .map_err(|_| anyhow!("schema_mismatch: invalid cloud plan"))?;
     ensure!(
-        !wire.ordered_indices.is_empty(),
-        "schema_mismatch: empty plan"
+        !wire.sources.is_empty() && wire.sources.len() <= 8,
+        "schema_mismatch: invalid DAG sources count"
     );
-    let mut seen = BTreeSet::new();
-    let mut ordered_ops = Vec::with_capacity(wire.ordered_indices.len());
-    for idx in wire.ordered_indices {
-        let op = *req
-            .candidates
-            .get(idx)
-            .ok_or_else(|| anyhow!("invalid reference: index out of bounds"))?;
-        ensure!(seen.insert(idx), "invalid reference: duplicate op index");
-        ordered_ops.push(op);
-    }
     ensure!(
-        wire.extra_checks.len() <= 6,
+        !wire.steps.is_empty() && wire.steps.len() <= 10,
+        "schema_mismatch: invalid DAG steps count"
+    );
+    ensure!(
+        wire.extra_checks.len() <= 4,
         "schema_mismatch: too many checks"
     );
-    let join_ok = wire.join_customer_orders_debt
-        && req.candidates.contains(&Operation::Orders)
-        && req.candidates.contains(&Operation::Debt);
+
+    let permitted = req.permitted_ops();
+    let mut defined_ids = BTreeSet::new();
+    let mut ordered_ops = Vec::with_capacity(wire.sources.len());
+    for src in &wire.sources {
+        ensure!(
+            valid_dag_id(&src.id),
+            "schema_mismatch: invalid DAG source id"
+        );
+        ensure!(
+            defined_ids.insert(src.id.clone()),
+            "invalid reference: duplicate DAG node id"
+        );
+        let op = dag_name_to_op(&src.metric)
+            .ok_or_else(|| anyhow!("unknown_predicate: unsupported DAG metric"))?;
+        ensure!(
+            permitted.contains(&op),
+            "invalid scope: DAG metric outside permitted domain"
+        );
+        ensure!(
+            !ordered_ops.contains(&op),
+            "invalid reference: duplicate DAG metric source"
+        );
+        ordered_ops.push(op);
+    }
+    for cand in &req.candidates {
+        ensure!(
+            ordered_ops.contains(cand),
+            "schema_mismatch: DAG omitted requested metric"
+        );
+    }
+
+    let has_orders_and_debt =
+        ordered_ops.contains(&Operation::Orders) && ordered_ops.contains(&Operation::Debt);
+    let has_commercial_base = ordered_ops.iter().any(|op| {
+        matches!(
+            op,
+            Operation::Revenue | Operation::Profit | Operation::Margin
+        )
+    });
+    let mut join_customer_orders_debt = false;
+    let mut include_cost_breakdown = false;
+    let mut include_cost_audit = false;
+    let mut include_counterfactual = false;
+    let mut requests_efficiency_analysis = false;
+    let mut requests_divergence = false;
+
+    for step in &wire.steps {
+        ensure!(
+            valid_dag_id(&step.id),
+            "schema_mismatch: invalid DAG step id"
+        );
+        ensure!(
+            !defined_ids.contains(&step.id),
+            "invalid reference: duplicate or cyclic DAG node id"
+        );
+        ensure!(
+            !step.inputs.is_empty() && step.inputs.len() <= 6,
+            "schema_mismatch: invalid DAG step inputs"
+        );
+        for inp in &step.inputs {
+            ensure!(
+                defined_ids.contains(inp),
+                "invalid reference: DAG step input not previously defined"
+            );
+        }
+        match step.kind {
+            DagStepKind::JoinOrdersDebt => {
+                ensure!(
+                    has_orders_and_debt,
+                    "invalid scope: JoinOrdersDebt requires Orders and Debt"
+                );
+                join_customer_orders_debt = true;
+            }
+            DagStepKind::ComparePeriods => {
+                ensure!(
+                    !matches!(
+                        req.period_relation,
+                        PeriodRelation::Unspecified | PeriodRelation::OpenBalanceAsOf
+                    ),
+                    "invalid scope: ComparePeriods requires period scope"
+                );
+            }
+            DagStepKind::CounterfactualScenario => {
+                ensure!(
+                    has_commercial_base
+                        && matches!(
+                            req.period_relation,
+                            PeriodRelation::TwoPeriodsCompare
+                                | PeriodRelation::CounterfactualTwoPeriod
+                                | PeriodRelation::SequentialShift
+                        ),
+                    "invalid scope: CounterfactualScenario requires comparable period base"
+                );
+                include_counterfactual = true;
+            }
+            DagStepKind::ComputeCostBreakdown => include_cost_breakdown = true,
+            DagStepKind::AuditPurchasePrices => include_cost_audit = true,
+            DagStepKind::ComputeMarginEfficiency => requests_efficiency_analysis = true,
+            DagStepKind::DetectDivergence => requests_divergence = true,
+            DagStepKind::Select
+            | DagStepKind::EvaluateRisks
+            | DagStepKind::FormulateRecommendations => {}
+        }
+        defined_ids.insert(step.id.clone());
+    }
+
     Ok(ValidatedCloudPlan {
+        sources: wire.sources,
+        steps: wire.steps,
         ordered_ops,
         focus: wire.focus,
         table_preference: wire.table_preference,
         extra_checks: wire.extra_checks,
-        join_customer_orders_debt: join_ok,
-        include_cost_audit: wire.include_cost_audit || req.has_cost_price_audit,
-        include_counterfactual: wire.include_counterfactual || req.has_cost_counterfactual,
+        join_customer_orders_debt,
+        include_cost_breakdown: include_cost_breakdown || req.asks_cost || req.asks_divergence,
+        include_cost_audit: include_cost_audit || req.has_cost_price_audit,
+        include_counterfactual: include_counterfactual || req.has_cost_counterfactual,
+        requests_efficiency_analysis: requests_efficiency_analysis || req.asks_efficiency,
+        requests_divergence: requests_divergence || req.asks_divergence,
     })
 }
 
@@ -430,7 +727,7 @@ pub fn validate_and_bind_synthesis(
         recommendations: Vec<String>,
         data_gaps: Vec<String>,
     }
-    let trimmed = raw_json.trim();
+    let trimmed = strip_json_fences(raw_json);
     ensure!(trimmed.starts_with('{'), "invalid provider object");
     let wire: WireSynth =
         serde_json::from_str(trimmed).map_err(|_| anyhow!("schema_mismatch: invalid synthesis"))?;
@@ -564,14 +861,76 @@ pub fn validate_and_bind_synthesis(
 }
 
 pub(crate) fn mock_plan_response(req: &SafeSemanticRequest) -> String {
-    let order: Vec<usize> = (0..req.candidates.len()).collect();
-    let focus = if req.candidates.contains(&Operation::Debt) {
+    let mut ops = req.candidates.clone();
+    if (req.asks_efficiency || req.asks_financial_result || req.asks_divergence)
+        && req.permitted_ops().contains(&Operation::Profit)
+    {
+        for companion in [Operation::Revenue, Operation::Profit, Operation::Margin] {
+            if req.permitted_ops().contains(&companion) && !ops.contains(&companion) {
+                ops.push(companion);
+            }
+        }
+    }
+    let sources: Vec<DagSource> = ops
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &op)| {
+            op_dag_name(op).map(|m| DagSource {
+                id: format!("s{i}"),
+                metric: m.to_owned(),
+            })
+        })
+        .collect();
+    let source_ids: Vec<String> = sources.iter().map(|s| s.id.clone()).collect();
+    let mut steps = vec![DagStep {
+        id: "n0".into(),
+        kind: DagStepKind::Select,
+        inputs: source_ids.clone(),
+    }];
+    let mut last_id = "n0".to_owned();
+    let mut push_step = |kind: DagStepKind, custom_inputs: Option<Vec<String>>| {
+        let id = format!("n{}", steps.len());
+        let inputs = custom_inputs.unwrap_or_else(|| vec![last_id.clone()]);
+        last_id = id.clone();
+        steps.push(DagStep { id, kind, inputs });
+    };
+    if matches!(
+        req.period_relation,
+        PeriodRelation::TwoPeriodsCompare
+            | PeriodRelation::SequentialShift
+            | PeriodRelation::CounterfactualTwoPeriod
+    ) {
+        push_step(DagStepKind::ComparePeriods, None);
+    }
+    if req.asks_cost || req.asks_divergence || req.has_cost_price_audit || req.has_unit_ratio {
+        push_step(DagStepKind::ComputeCostBreakdown, None);
+    }
+    if req.asks_efficiency || ops.contains(&Operation::Margin) {
+        push_step(DagStepKind::ComputeMarginEfficiency, None);
+    }
+    if req.asks_divergence {
+        push_step(DagStepKind::DetectDivergence, None);
+    }
+    if ops.contains(&Operation::Orders) && ops.contains(&Operation::Debt) {
+        push_step(DagStepKind::JoinOrdersDebt, Some(source_ids));
+    }
+    if req.has_cost_price_audit {
+        push_step(DagStepKind::AuditPurchasePrices, None);
+    }
+    if req.has_cost_counterfactual {
+        push_step(DagStepKind::CounterfactualScenario, None);
+    }
+    if req.wants_risks {
+        push_step(DagStepKind::EvaluateRisks, None);
+    }
+    if req.wants_recommendation {
+        push_step(DagStepKind::FormulateRecommendations, None);
+    }
+    let focus = if ops.contains(&Operation::Debt) {
         "CreditRisk"
     } else if req.has_cost_counterfactual || req.has_unit_ratio || req.has_cost_price_audit {
         "CostStructure"
-    } else if req.candidates.contains(&Operation::Stock)
-        || req.candidates.contains(&Operation::Shortage)
-    {
+    } else if ops.contains(&Operation::Stock) || ops.contains(&Operation::Shortage) {
         "InventoryRisk"
     } else if matches!(
         req.period_relation,
@@ -585,22 +944,18 @@ pub(crate) fn mock_plan_response(req: &SafeSemanticRequest) -> String {
     };
     let table_preference = if req.wants_no_table {
         "SummaryOnly"
-    } else if matches!(req.period_relation, PeriodRelation::TwoPeriodsCompare)
-        && req.candidates.len() > 1
-    {
+    } else if matches!(req.period_relation, PeriodRelation::TwoPeriodsCompare) && ops.len() > 1 {
         "TransposedComparison"
-    } else if req.wants_compact || req.candidates.contains(&Operation::Debt) {
+    } else if req.wants_compact || ops.contains(&Operation::Debt) {
         "Compact"
     } else {
         "Detailed"
     };
     serde_json::json!({
-        "ordered_indices": order,
+        "sources": sources,
+        "steps": steps,
         "focus": focus,
         "table_preference": table_preference,
-        "join_customer_orders_debt": req.candidates.contains(&Operation::Orders) && req.candidates.contains(&Operation::Debt),
-        "include_cost_audit": req.has_cost_price_audit || req.candidates.contains(&Operation::Profit),
-        "include_counterfactual": req.has_cost_counterfactual,
         "extra_checks": []
     })
     .to_string()
@@ -706,6 +1061,10 @@ mod tests {
             has_unit_ratio: false,
             has_cost_price_audit: false,
             has_dialogue_context: false,
+            asks_cost: false,
+            asks_efficiency: false,
+            asks_financial_result: false,
+            asks_divergence: false,
             wants_explanation: true,
             wants_recommendation: true,
             wants_risks: true,
@@ -726,8 +1085,42 @@ mod tests {
         let payload = build_plan_payload(opts, &req).unwrap();
         let text = payload.text();
         assert!(text.is_ascii());
+        assert!(text.contains("sources"));
+        assert!(text.contains("steps"));
         assert!(!text.contains("2026"));
         assert!(!text.contains("Ромашка"));
+
+        // Verify JSON-object mode (without json_schema) carries explicit DAG keys & enums
+        let mut json_obj_opts = opts;
+        json_obj_opts.use_json_schema = false;
+        let obj_payload = build_plan_payload(json_obj_opts, &req).unwrap();
+        assert!(obj_payload.text().contains("ComputeMarginEfficiency"));
+        assert!(obj_payload.text().contains("ComparePeriods"));
+
+        // Verify markdown-fenced valid JSON DAG passes, while cyclic/invalid metric/unknown field fails
+        let fenced_dag = format!("```json\n{}\n```", mock_plan_response(&req));
+        let validated_dag = validate_cloud_plan(&fenced_dag, &req).unwrap();
+        assert!(validated_dag.join_customer_orders_debt);
+
+        let cyclic_dag = serde_json::json!({
+            "sources": [{"id": "s0", "metric": "Orders"}, {"id": "s1", "metric": "Debt"}],
+            "steps": [{"id": "n0", "kind": "Select", "inputs": ["n0"]}],
+            "focus": "CreditRisk",
+            "table_preference": "Compact",
+            "extra_checks": []
+        })
+        .to_string();
+        assert!(validate_cloud_plan(&cyclic_dag, &req).is_err());
+
+        let scope_escape = serde_json::json!({
+            "sources": [{"id": "s0", "metric": "Orders"}, {"id": "s1", "metric": "Debt"}, {"id": "s2", "metric": "Contacts"}],
+            "steps": [{"id": "n0", "kind": "Select", "inputs": ["s0", "s1", "s2"]}],
+            "focus": "CreditRisk",
+            "table_preference": "Compact",
+            "extra_checks": []
+        })
+        .to_string();
+        assert!(validate_cloud_plan(&scope_escape, &req).is_err());
 
         let bundle = SafeEvidenceBundle {
             domain: Some(Operation::Debt),
@@ -748,6 +1141,8 @@ mod tests {
             wants_recommendation: true,
             wants_risks: true,
             wants_no_table: false,
+            wants_efficiency: false,
+            wants_divergence: false,
             is_partial: false,
             allowed_literals: vec!["100".into()],
         };
@@ -757,6 +1152,9 @@ mod tests {
                 .text()
                 .contains("{{F0}}:ExpectedRepayment:Positive")
         );
+        let obj_synth_payload = build_synthesis_payload(json_obj_opts, &bundle).unwrap();
+        assert!(obj_synth_payload.text().contains("headline"));
+        assert!(obj_synth_payload.text().contains("recommendations"));
 
         let mut values = LocalPlaceholderValues::default();
         values.0.insert("{{F0}}".into(), "350 000,00 ₽".into());

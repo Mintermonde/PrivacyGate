@@ -10,6 +10,7 @@ import { Button, Card, Loading } from "./components/ui"
 import { SystemMessage, type Notice } from "./SystemMessage"
 import { Brand } from "./Identity"
 import { Workspace } from "./Workspace"
+import { Lab } from "./Lab"
 import { dragWindow, WindowControls } from "./WindowControls"
 import { AuditLog, Inspector } from "./Security"
 import { Benchmark, Sources } from "./Reports"
@@ -20,6 +21,7 @@ import { Appearance, ThemeToggle, useAppearance } from "./Appearance"
 import "./settings.css"
 
 const tools = {
+  lab: ["Лаборатория RC.11", FlaskConical, "Экспериментальный режим · только синтетические данные", "лаборатория граф синтетика"],
   appearance: ["Оформление", Palette, "Тема, текст и фон нового чата", "цвет шрифт чёрная светлая размер анимация звёзды движение ширина"],
   providers: ["LLM-провайдеры", Cpu, "Подключение нейросети для всех чатов", "модель ключ api соединение таймаут повторы ollama"],
   sources: ["Источники данных", Database, "Подключение и проверка локальных баз SQLite", "база данных sqlite источник схема"],
@@ -30,7 +32,7 @@ const tools = {
 const sections = [
   ["Приложение", ["appearance", "providers"]],
   ["Данные и безопасность", ["sources", "inspect", "audit"]],
-  ["Диагностика", ["benchmark"]],
+  ["Диагностика", ["benchmark", "lab"]],
 ] as const
 type Page = "chat" | "info" | keyof typeof tools
 const blank: Chat = { id: "", title: "", created: "", pinned: false, source: null }
@@ -269,7 +271,7 @@ export function Shell({ health, logout }: { health: Health; logout: () => void }
   </div>
   const query = search.trim().toLowerCase().replaceAll("ё", "е")
   const matches = sections.map(([title, keys]) => ({
-    title, keys: keys.filter(id => [title, tools[id][0], tools[id][2], tools[id][3]]
+    title, keys: keys.filter(id => (id !== "lab" || health.lab) && [title, tools[id][0], tools[id][2], tools[id][3]]
       .join(" ").toLowerCase().replaceAll("ё", "е").includes(query))
   })).filter(group => group.keys.length)
   const settingsNav = <nav className="settings-nav" aria-label="Настройки">
@@ -359,6 +361,7 @@ export function Shell({ health, logout }: { health: Health; logout: () => void }
               {page === "inspect" && <Inspector id={traceId} setId={setTraceId} audit={id => open("audit", chat, id)} />}
               {page === "audit" && <AuditLog key={traceId} request={traceId} inspect={inspect} />}
               {page === "benchmark" && <Benchmark revision={health.revision} />}
+              {page === "lab" && health.lab && <Lab />}
             </>}
           </div>
         </div>}

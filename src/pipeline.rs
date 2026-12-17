@@ -887,15 +887,117 @@ async fn run(
 }
 
 pub fn audit_entries(raw: &str) -> Result<Vec<AuditEntry>> {
-    Ok(raw
-        .lines()
-        .map(serde_json::from_str)
-        .collect::<serde_json::Result<_>>()?)
+    use sha2::{Digest, Sha256};
+    #[derive(serde::Deserialize)]
+    struct WireBody<'a> {
+        #[serde(borrow)]
+        request_body: &'a serde_json::value::RawValue,
+    }
+
+    ensure!(raw.is_empty() || raw.ends_with('\n'), "truncated journal");
+    let mut entries: Vec<AuditEntry> = Vec::new();
+    let mut attempts = std::collections::HashMap::new();
+    for line in raw.lines() {
+        let mut event: AuditEntry = serde_json::from_str(line)?;
+        ensure!(
+            !event.extra.contains_key("delivery_outcome"),
+            "derived field in journal"
+        );
+        match event.delivery_status.as_str() {
+            "attempted" => {
+                let body = match event.extra.get("method").and_then(|v| v.as_str()) {
+                    Some("GET") if event.request_body.is_null() => "",
+                    Some("POST") if event.request_body.is_object() => {
+                        serde_json::from_str::<WireBody<'_>>(line)?
+                            .request_body
+                            .get()
+                    }
+                    _ => anyhow::bail!("invalid audit method or payload"),
+                };
+                ensure!(
+                    event.payload_sha256 == format!("{:x}", Sha256::digest(body)),
+                    "audit hash mismatch"
+                );
+                ensure!(
+                    attempts
+                        .insert(event.audit_id.clone(), entries.len())
+                        .is_none(),
+                    "duplicate attempt"
+                );
+                event
+                    .extra
+                    .insert("delivery_outcome".into(), "UNKNOWN".into());
+            }
+            "received" | "failed" => {
+                let Some(&index) = attempts.get(&event.audit_id) else {
+                    anyhow::bail!("completion without attempt");
+                };
+                let start = &mut entries[index];
+                ensure!(
+                    start.request_id == event.request_id
+                        && start.provider == event.provider
+                        && start.destination == event.destination
+                        && start.extra["delivery_outcome"] == "UNKNOWN"
+                        && event.request_body.is_null()
+                        && (event.delivery_status == "failed"
+                            || event.extra.get("http_status").and_then(|v| v.as_u64())
+                                == Some(200)),
+                    "invalid completion"
+                );
+                start.extra.insert(
+                    "delivery_outcome".into(),
+                    event.delivery_status.clone().into(),
+                );
+            }
+            _ => anyhow::bail!("invalid audit status"),
+        }
+        entries.push(event);
+    }
+    Ok(entries)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn interrupted_audit_is_unknown_until_matching_completion() {
+        let start = serde_json::json!({"audit_id":"a","request_id":"r","provider":"polza",
+            "destination":"https://polza.ai/api/v1/chat/completions","timestamp":"t",
+            "delivery_status":"attempted","method":"POST",
+            "payload_sha256":"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a","request_body":{}});
+        let mut end = start.clone();
+        end["delivery_status"] = "received".into();
+        end["request_body"] = serde_json::Value::Null;
+        end["http_status"] = 200.into();
+        let first = format!("{start}\n");
+        assert!(audit_entries(first.trim_end()).is_err());
+        assert!(audit_entries(&first.replace("{}", "{ }")).is_err());
+        let view = audit_entries(&first).unwrap();
+        assert_eq!(view[0].delivery_status, "attempted");
+        assert_eq!(
+            view[0]
+                .extra
+                .get("delivery_outcome")
+                .and_then(|v| v.as_str()),
+            Some("UNKNOWN")
+        );
+        let full = format!("{first}{end}\n");
+        assert_eq!(
+            audit_entries(&full).unwrap()[0].extra["delivery_outcome"],
+            "received"
+        );
+        assert!(audit_entries(&format!("{full}{end}\n")).is_err());
+        assert!(audit_entries(&format!("{first}{first}")).is_err());
+        assert!(audit_entries(&format!("{end}\n")).is_err());
+        end["delivery_status"] = "failed".into();
+        end["http_status"] = serde_json::Value::Null;
+        assert_eq!(
+            audit_entries(&format!("{first}{end}\n")).unwrap()[0].extra["delivery_outcome"],
+            "failed"
+        );
+        end["request_id"] = "other".into();
+        assert!(audit_entries(&format!("{first}{end}\n")).is_err());
+    }
     #[test]
     fn coverage_rejects_correct_fact_about_wrong_entity_or_subset() {
         let today = "2026-12-01".parse().unwrap();

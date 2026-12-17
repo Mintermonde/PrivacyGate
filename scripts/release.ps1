@@ -7,13 +7,17 @@ npm.cmd --prefix frontend ci --no-audit --no-fund
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 npm.cmd --prefix frontend run build
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
-$feature = if ($Browser) { 'standalone' } else { 'native' }
+python -B scripts/rc11_oracle.py build
+if ($LASTEXITCODE) { throw 'Synthetic fixture failed' }
+powershell -NoProfile -File scripts/rc9/prototype.ps1 -BuildLab
+if ($LASTEXITCODE) { throw 'Isolated worker build failed' }
+$feature = if ($Browser) { 'standalone,lab' } else { 'native,lab' }
 cargo build --locked --profile distribution --features $feature --bin privacygate
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
 $src = Get-Item target/distribution/privacygate.exe
 $version = $src.VersionInfo.ProductVersion
-if ($version -ne '1.0.0-rc.8') { throw 'Missing or stale Windows version resource' }
+if ($version -ne '1.0.0-rc.11') { throw 'Missing or stale Windows version resource' }
 $imports = objdump.exe -p $src.FullName | Select-String 'DLL Name:\s*(\S+)' | ForEach-Object { $_.Matches[0].Groups[1].Value }
 if ($LASTEXITCODE -or !$imports -or ($imports | Where-Object { $_ -notmatch '^(api-ms-win-|ext-ms-win-)' -and $_ -ne 'WebView2Loader.dll' -and !(Test-Path "$env:SystemRoot\System32\$_") })) {
     throw 'Check non-system runtime dependencies'

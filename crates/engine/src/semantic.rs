@@ -103,6 +103,10 @@ pub struct Semantics {
     pub wants_compact: bool,
     pub wants_no_table: bool,
     pub cost: bool,
+    pub asks_cost: bool,
+    pub asks_efficiency: bool,
+    pub asks_financial_result: bool,
+    pub asks_divergence: bool,
     pub cost_price_audit: bool,
     pub counterfactual_cost_structure: bool,
     pub customer_orders_debt_join: bool,
@@ -168,7 +172,21 @@ pub(crate) fn refine(q: &mut Request) {
         "что сделать",
         "какие действия",
     ]);
-    ir.explain = has(&["объясни", "почему", "эффективн", "обосну", "в чем причин"]);
+    ir.explain = has(&[
+        "объясни",
+        "почему",
+        "эффективн",
+        "обосну",
+        "в чем причин",
+        "может ли",
+        "могут ли",
+        "стала ли",
+        "стал ли",
+        "ухудш",
+        "улучш",
+        "взаимосвяз",
+        "за счет чего",
+    ]);
     ir.wants_risks = has(&["риск", "уязвим", "опасн", "слаб мест", "узкие мест"]);
     ir.wants_compact = has(&["кратко", "коротко", "компакт", "основн"]);
     ir.wants_no_table = has(&["без таблиц", "только текст", "словами без таблиц"]);
@@ -185,6 +203,34 @@ pub(crate) fn refine(q: &mut Request) {
         || ir.cost_price_audit
         || has(&["структур затрат", "структуры затрат"]))
         && !q.ops.contains(&Markup);
+    ir.asks_efficiency = has(&[
+        "эффективн",
+        "зарабатыв",
+        "окупаем",
+        "отдач",
+        "рентабельн",
+        "маржинал",
+        "доходност",
+        "прибыльност",
+    ]);
+    ir.asks_financial_result = (s.contains("финансов") && s.contains("результат"))
+        || has(&["прибыл", "результативност", "итог работ"]);
+    ir.asks_divergence = has(&[
+        "при росте",
+        "сопровожда",
+        "несмотря на рост",
+        "хотя выруч",
+        "при падении",
+        "при снижении",
+        "взаимосвяз",
+        "корреляц",
+    ]) || ((ir.asks_efficiency || ir.asks_financial_result)
+        && has(&["выруч", "оборот"])
+        && has(&["ухудш", "сниж", "паден", "рост", "увелич"]));
+    if ir.asks_divergence && q.ops.contains(&Profit) {
+        ir.cost = true;
+    }
+    ir.asks_cost = ir.cost;
     ir.goals.share = has(&[
         "долю",
         "доля",

@@ -1201,6 +1201,7 @@ dependencies = [
  "engine",
  "proptest",
  "reqwest 0.12.28",
+ "rust_decimal",
  "secrecy",
  "serde",
  "serde_json",
@@ -2849,7 +2850,7 @@ checksum = "925383efa346730478fb4838dbe9137d2a47675ad789c546d150a6e1dd4ab31c"
 
 [[package]]
 name = "privacygate"
-version = "1.0.0-rc.8"
+version = "1.0.0-rc.11"
 dependencies = [
  "anyhow",
  "axum",

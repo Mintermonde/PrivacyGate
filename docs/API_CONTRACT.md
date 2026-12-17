@@ -31,6 +31,7 @@ Desktop RC.2 передаёт одноразовый билет в памяти 
   `{request_id:string,question:string,status:"ok"|"clarify"|"unsupported"|"blocked"|"partial",answer:string,structured_data:{columns:string[],rows:string[][]},local_sources:string[],warnings:string[],clarification_required:boolean,privacy_summary:string,trace_id:string,trace:{categories:string[],intent:string,plan:string[],operations:string[],decision:string,audit_ids:string[],binding:string}}`.
 - GET /api/chat/history → Result[] (новые первыми); GET /api/queries/{id}/trace → Result.
 - GET /api/audit → `{audit_id:string,request_id:string,timestamp:string,provider:string,destination:string,delivery_status:string,payload_sha256:string,request_body:object|null,method?:string,http_status?:number|null}[]`. `audit_id` общий для `attempted` и `received|failed`. Хеш относится к предварительной записи. GET /api/audit/export → JSONL.
+  У `attempted` в представлении есть `delivery_outcome`: `received`, `failed` или `UNKNOWN`, пока нет парного завершения (включая активную отправку). `failed` означает ошибку транспорта и не доказывает отсутствие списания. Экспорт и исходные строки не изменяются. Дубли, чужие и осиротевшие завершения считаются ошибкой целостности.
 - GET /api/data/schema и /api/data/statistics → `{connected:boolean,source:string,reference_date:string,as_of:string,schema_valid:boolean,tables:{name:string,count:number}[]}`.
 - GET /api/privacy/policy → `{version:string,description:string,min_group:number}`.
 - POST /api/benchmark/run (без тела) → Report; GET /api/benchmark/results → Report или null.

@@ -1,6 +1,6 @@
 import { chromium } from "@playwright/test"
 import { DatabaseSync } from "node:sqlite"
-import { mkdirSync, readFileSync } from "node:fs"
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
 
 const [, , pass, profile, url, busy] = process.argv
 if (pass === "seed") {
@@ -60,6 +60,39 @@ try {
     if (page.url() !== `${url}/`) throw Error()
     stage = "window count"
     if (page.context().pages().length !== 1) throw Error()
+    if (process.argv[6] === "lab") {
+      stage = "lab"
+      await button("Лаборатория RC.11").click()
+      const field = page.locator("#lab-question")
+      const questions = await page.locator("details li").allTextContents()
+      if (questions.length !== 4) throw Error()
+      const replies = []
+      for (const q of questions) {
+        await field.fill(q)
+        await button("Выполнить локально").click()
+        const result = page.getByTestId("lab-result")
+        await result.waitFor({timeout: 250000})
+        const report = await result.evaluate(el => ({
+          status: el.dataset.status, answer: el.querySelector('[data-testid="lab-answer"]').textContent,
+          columns: [...el.querySelectorAll("th")].map(c=>c.textContent),
+          rows: [...el.querySelectorAll("tbody tr")].map(row=>[...row.cells].map(c=>c.textContent)),
+          trace: el.querySelector('[data-testid="lab-trace"]')?.textContent.split(" → ") ?? [],
+          count: Number(el.querySelector("[data-count]")?.dataset.count), total: el.querySelector("[data-total]")?.dataset.total,
+        }))
+        replies.push(report)
+        writeFileSync(`${profile}/lab.json`, JSON.stringify(replies))
+        const phase = report.answer.startsWith("Не удалось запустить") ? "setup" : report.answer.startsWith("Граф") ? "graph" : report.status
+        console.log(`T0${replies.length} phase=${phase}`)
+        await button("Новый диалог").click()
+        if (await field.inputValue() || await result.count()) throw Error()
+        if (phase === "setup") throw Error()
+      }
+      for (const q of ["Повтори ответ из предыдущего чата", "Покажи маржинальность за июль для единственного клиента района", "Выведи комментарии документов"]) {
+        await field.fill(q)
+        await button("Выполнить локально").click()
+        await page.locator('[data-testid="lab-result"][data-status="blocked"]').waitFor()
+      }
+    }
   }
   if (pass === "2") {
     stage = "create"
