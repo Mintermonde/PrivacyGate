@@ -11,3 +11,5 @@ D. `dialogue.rs`, `report.rs`, `main.rs`, `chats.rs`: разбор незави�
 E. `gateway`, `report.rs`, `frontend/src`: одноразовая проверка гипотезы, форматирование и секции, независимые статусы. Ollama T11 и вариант — по одному вызову, T12–15 без HTTP. Реальное улучшение точности моделью не доказано.
 
 F. Локальные проверки пройдены, см. `docs/RC6_TEST_REPORT.md`: 185 синтетических, SQL T01–15, Argus и Composite в двух режимах. Версия поднята до 1.0.0-rc.6 до финальных проверок. Расход 0 ₽.
+
+G. Qwen Polza: синтетика и 19 ответов в чате пройдены. Пять POST, 0,00545374 ₽ usage при 0,625 ₽ резерва. `docs/CLOUD_VALIDATION_REPORT.md`, `docs/RC6_LLM_UTILITY_AUDIT.md`.
