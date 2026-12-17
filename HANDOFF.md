@@ -1,13 +1,13 @@
 # RC.7 · iteration-11
 
-**Текущий этап:** Stage A завершён, переход к Stage B (аудит целостности БД и независимый Python Oracle).  
+**Текущий этап:** Stage B завершён, переход к Stage C (универсальный композиционный аналитический движок и контекст диалога).  
 **Базовый коммит:** `12ddf2f` (от `iteration-10`).  
-**Ключевые документы этапа A:** [docs/RC7_ARCHITECTURE_AUDIT.md](docs/RC7_ARCHITECTURE_AUDIT.md).
+**Ключевые документы этапов A–B:** [docs/RC7_ARCHITECTURE_AUDIT.md](docs/RC7_ARCHITECTURE_AUDIT.md), [docs/DATA_INTEGRITY_AUDIT.md](docs/DATA_INTEGRITY_AUDIT.md), [docs/METRIC_DEFINITIONS.md](docs/METRIC_DEFINITIONS.md), [docs/INDEPENDENT_ORACLE_REPORT.md](docs/INDEPENDENT_ORACLE_REPORT.md).
 
 ## План этапов RC.7
 - **A (done):** Архитектурный аудит RC.6 и фиксация первопричин R01–R06.
-- **B (next):** Read-only аудит структуры и целостности БД + независимый Python `Decimal` Oracle (`docs/DATA_INTEGRITY_AUDIT.md`, `docs/METRIC_DEFINITIONS.md`, `docs/INDEPENDENT_ORACLE_REPORT.md`).
-- **C:** Универсальный композиционный движок выражений (`Expr`), раздельные знаменатели, структурный контекст диалога.
+- **B (done):** Read-only аудит структуры и целостности БД + независимый Python `Decimal` Oracle (`54/54`, `51/51`, `1000/1000`).
+- **C (next):** Универсальный композиционный движок выражений (`Expr`), раздельные знаменатели, структурный контекст диалога.
 - **D:** Содержательная безопасная проекция и композиция LLM + контур локального IR-ассистирования с валидацией.
 - **E:** Исключение ложных `COMPLETE`, подавление лишних таблиц при `Count`, статусы `Inspector`.
 - **F:** Независимая приёмка (≥50 реальная БД локально, ≥50 синтетика, ≥1000 генеративных, ≥20 мутационных, Argus, Playwright, Rust/Vitest).

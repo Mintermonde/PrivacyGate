@@ -2,6 +2,8 @@
 
 A. Завершён архитектурный аудит RC.6 (`12ddf2f`), зафиксирован в [docs/RC7_ARCHITECTURE_AUDIT.md](docs/RC7_ARCHITECTURE_AUDIT.md). Подтверждены: отсутствие композиционного AST выражений (`Semantics` — только `lower`/`upper`), хрупкость префиксного `dialogue::resolve_turn`, ложные `COMPLETE` из-за неполных `Obligation`, ограниченность `Claim` / `Goal::Review` шестью фиксированными шаблонами, избыточная таблица в `accounting::inventory` при чистом `Count` и пробелы в независимом генеративном/мутационном покрытии. Production-код на этапе A не изменялся.
 
+B. Проведён read-only аудит структуры и целостности 15 таблиц БД ([docs/DATA_INTEGRITY_AUDIT.md](docs/DATA_INTEGRITY_AUDIT.md), 0 битых FK реализации→заказы, зафиксированы `168` авансов без реализации и `6` беззакупочных позиций номенклатуры). Определены формальные метрики и раздельные знаменатели ([docs/METRIC_DEFINITIONS.md](docs/METRIC_DEFINITIONS.md)). Написан независимый Python `Decimal` Oracle ([scripts/oracle.py](scripts/oracle.py)) без импорта кода PrivacyGate: `54/54` инвариантов реальной БД (read-only), `51/51` синтетической БД, `1000/1000` генеративных проверок ([docs/INDEPENDENT_ORACLE_REPORT.md](docs/INDEPENDENT_ORACLE_REPORT.md)).
+
 ---
 
 # Iteration 10 · RC.6
