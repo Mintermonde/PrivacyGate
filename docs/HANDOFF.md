@@ -1,17 +1,16 @@
-# Передача работы (Handoff · RC.2 / iteration-08)
+# Передача работы (Handoff · RC.3 / iteration-09)
 
 - **Репозиторий:** `https://github.com/Mintermonde/PrivacyGate`
-- **Ветка:** `iteration-08`
+- **Ветка:** `iteration-09` (создана от `iteration-08` `78e0162`)
 
-## Что выполнено в RC.2 (iteration-08)
+## Что выполнено в RC.3 (iteration-09)
 
-- Восстановлен и доведён динамический каталог БД (`Arc`/`RwLock<Catalog>`), Tauri-команда `pick_database` (`rfd::AsyncFileDialog`), разрешение `allow-pick-database` и сохранение путей/имён источников под Windows DPAPI (`selected_databases`, `source_names`).
-- Реализован раздел настроек «Источники данных» ([frontend/src/DataSources.tsx](file:///d:/PrivacyGate/frontend/src/DataSources.tsx)) и подключение/выбор/создание источника прямо из модального окна «База данных» в чате ([frontend/src/Shell.tsx](file:///d:/PrivacyGate/frontend/src/Shell.tsx)) без перезапуска backend.
-- Добавлены эндпоинты `/api/sources`, `/api/sources/{id}/check`, `/api/sources/{id}` (`PATCH`/`DELETE`), проверка read-only и совместимости схемы до регистрации, изоляция привязки по чатам и сохранение привязки при удалении/перемещении источника без автопереключения.
-- Пересобраны `PrivacyGate.exe`, `PrivacyGate-1.0.0-rc.2-x64.zip` и `WebView2Loader.dll`; пройдены `release-smoke.ps1`, Rust `59/59`, Native `12/12`, Vitest `4/4`, Playwright `12/12`, Argus Mock `73/73`.
+- **Semantic Privacy Compiler (`crates/engine`):** устранена потеря операций из-за ранних выходов и блокировок в `intake::intent()` (например, запрос «выручка + количество заказов + средний чек» теперь стабильно планирует все 3 операции), добавлены пооперационные периоды (`op_periods`) и счётчики (`op_counts` с поддержкой реализаций и уникальных клиентов), дедупликация периодов в `dates::periods()`, а также выделение неподдерживаемых фрагментов (`unsupported`) со статусом `partial`.
+- **Структурированный контракт LLM (`crates/gateway`, `src/pipeline.rs`):** воспроизведён и устранён сбой `qwen3:8b` в фазе `Compose` (общий массив `claims` позволял модели выбрать `fact0` дважды и пропустить `fact1`). Массив `claims` заменён обязательными полями `fact_0..fact_{n-1}` с персональными enum-допустимыми предикатами на каждый факт, добавлено типизированное поле `relation` (`Relation`), сохранена обратная совместимость `goal=` для одиночных целей и `goals=` для составных.
+- **Качество ответов и диагностика (`src/pipeline.rs`, `frontend/src/Security.tsx`):** объединение совместимых однострочных/серийных метрик в `structured_data` без дублирования строк, явный период в счётчике заказов, примечание о различии заказов и реализаций, классификация ошибок модели (`classify_error`) и вывод `goals`, `unsupported`, `failure_stage`, `rejection_reason`, `fallback_used` в Inspector без редизайна.
+- **Тесты и сборка `v1.0.0-rc.3`:** Rust workspace `62/62` (1 opt-in ignored), Native `13/13`, `rustfmt` & `clippy` PASS, Vitest `4/4`, Playwright `12/12`, Argus Mock Strict `73/73`, Argus Ollama Strict `73/73` (парный аудит `142/142`, `0` fallback, `0` утечек), Composite Mock & Ollama `10/10` + негативные контрактные тесты `10–11`, `release.ps1` + `release-smoke.ps1` PASS.
 
-## Что проверить вручную перед финальным релизом
+## Что остаётся на следующие шаги
 
-1. Интерактивно кликнуть «Добавить источник» в запущенном `PrivacyGate.exe` и выбрать реальную локальную SQLite через системный диалог Windows.
-2. При необходимости прогнать `Argus` с локальной `Ollama (qwen3:8b)` после финального слияния в `main`.
-3. Для будущей итерации: реализовать драйверы PostgreSQL, MS SQL Server и MySQL (сейчас в UI честно отмечены как «В разработке»).
+1. При необходимости — ручная проверка интерактивного файлового диалога Windows (`pick_database`) в запущенном `PrivacyGate.exe` и живая платная проверка одного облачного профиля (после согласования бюджета).
+2. Реализация сетевых драйверов PostgreSQL, MS SQL Server и MySQL (в UI отмечены как «В разработке»).

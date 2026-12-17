@@ -57,8 +57,27 @@ fn customer_kind(q: &Request) -> &'static str {
     }
 }
 
+fn count_period(q: &Request, op: Operation) -> Option<String> {
+    let (from, to) = q.periods_for(op).first()?;
+    if let (Ok(a), Ok(b)) = (
+        NaiveDate::parse_from_str(from, "%Y-%m-%d"),
+        NaiveDate::parse_from_str(to, "%Y-%m-%d"),
+    ) && a.day() == 1
+        && a.year() == b.year()
+        && a.month() == b.month()
+        && b.succ_opt().is_some_and(|next| next.month() != a.month())
+    {
+        Some(format!("{:04}-{:02}", a.year(), a.month()))
+    } else {
+        Some(format!("{from} — {to}"))
+    }
+}
+
 fn count(fact: &mut LocalFact, op: Operation, q: &Request, label: &str, n: usize) {
-    fact.answer = format!("{label}: {n}.");
+    fact.answer = match count_period(q, op) {
+        Some(period) => format!("Период {period} · {label}: {n}."),
+        None => format!("{label}: {n}."),
+    };
     fact.columns = vec![label.into()];
     fact.rows = vec![vec![n.to_string()]];
     fact.disclosure = crate::DisclosureMeta {
@@ -80,7 +99,12 @@ fn add(sum: &mut Decimal, amount: Decimal) -> Result<()> {
 }
 
 async fn orders(db: &SqlitePool, q: &Request, largest: bool) -> Result<LocalFact> {
-    let (from, to) = q.range();
+    let op = if largest {
+        Operation::Largest
+    } else {
+        Operation::Orders
+    };
+    let (from, to) = q.range_for(op);
     let rows = sqlx::query(
         "
         SELECT o.Number, substr(o.Date,1,10) AS day, c.Description, coalesce(o.Статус,'') AS status,
@@ -108,7 +132,7 @@ async fn orders(db: &SqlitePool, q: &Request, largest: bool) -> Result<LocalFact
         &[ORDERS, CUSTOMERS],
     );
     fact.disclosure.has_pii_scope = true;
-    if q.count && !largest {
+    if q.is_count(Operation::Orders) && !largest {
         count(
             &mut fact,
             Operation::Orders,
@@ -249,7 +273,7 @@ async fn ledger(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFact
     let (from, to) = if op == Operation::Orders {
         ("0001-01-01", "9999-12-31")
     } else {
-        q.range()
+        q.range_for(op)
     };
     let rows = sqlx::query("
         WITH docs AS (
@@ -350,7 +374,7 @@ async fn ledger(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFact
     } else {
         "Задолженность"
     };
-    if !specific && q.count {
+    if !specific && q.is_count(op) {
         count(
             &mut fact,
             op,
@@ -457,8 +481,8 @@ fn birthday_range(q: &Request) -> Result<(NaiveDate, NaiveDate)> {
             .context("Некорректный диапазон дат")?;
         return Ok((q.today, end));
     }
-    if !q.periods.is_empty() {
-        let (a, b) = q.range();
+    if !q.periods_for(Operation::Birthdays).is_empty() {
+        let (a, b) = q.range_for(Operation::Birthdays);
         return Ok((a.parse()?, b.parse()?));
     }
     let days = if contains(q, &["ближай", "скоро"]) {
@@ -475,6 +499,41 @@ fn birthday_range(q: &Request) -> Result<(NaiveDate, NaiveDate)> {
 }
 
 async fn directory(db: &SqlitePool, q: &Request, birthdays: bool) -> Result<LocalFact> {
+    if !birthdays
+        && q.is_count(Operation::Contacts)
+        && (q.text.contains("уникальн")
+            || !q.periods_for(Operation::Contacts).is_empty()
+            || q.ops.contains(&Operation::Orders))
+    {
+        let (from, to) = q.range_for(Operation::Contacts);
+        let n: i64 = sqlx::query_scalar(
+            "
+            SELECT COUNT(DISTINCT o.Контрагент_Key)
+            FROM Document_ЗаказКлиента o
+            JOIN Catalog_Контрагенты c ON c.Ref_Key=o.Контрагент_Key
+            WHERE lower(cast(o.Posted AS TEXT)) IN ('1','true')
+              AND lower(cast(o.DeletionMark AS TEXT)) IN ('0','false')
+              AND lower(cast(c.DeletionMark AS TEXT)) IN ('0','false')
+              AND substr(o.Date,1,10) BETWEEN ?1 AND ?2
+              AND (?3 IS NULL OR o.Организация_Key=?3)
+              AND c.ТипКонтрагента LIKE ?4",
+        )
+        .bind(from)
+        .bind(to)
+        .bind(&q.org)
+        .bind(customer_kind(q))
+        .fetch_one(db)
+        .await?;
+        let mut fact = LocalFact::table(&["Уникальных клиентов"], &[ORDERS, CUSTOMERS]);
+        count(
+            &mut fact,
+            Operation::Contacts,
+            q,
+            "Уникальных клиентов",
+            n.max(0) as usize,
+        );
+        return Ok(fact);
+    }
     let address =
         !birthdays && q.text.contains("адрес") && !contains(q, &["почт", "email", "e-mail"]);
     if address && q.customer.is_none() {
@@ -609,7 +668,11 @@ async fn directory(db: &SqlitePool, q: &Request, birthdays: bool) -> Result<Loca
         }
         fact.answer = format!("Найдено контактов: {}.", fact.rows.len());
     }
-    if q.count {
+    if q.is_count(if birthdays {
+        Operation::Birthdays
+    } else {
+        Operation::Contacts
+    }) {
         let n = fact.rows.len();
         count(
             &mut fact,
@@ -759,6 +822,9 @@ mod tests {
             categories: vec![],
             today: "2030-12-30".parse().unwrap(),
             periods: vec![],
+            op_periods: vec![],
+            op_counts: vec![],
+            unsupported: vec![],
             org: None,
             customer: None,
             employee: None,

@@ -45,34 +45,43 @@ fn money(value: Decimal) -> String {
     )
 }
 
-fn periods(q: &Request) -> Vec<(&str, &str)> {
-    if q.periods.is_empty() {
-        vec![q.range()]
+fn periods(q: &Request, op: Operation) -> Vec<(&str, &str)> {
+    let list = q.periods_for(op);
+    if list.is_empty() {
+        vec![q.range_for(op)]
     } else {
-        q.periods
-            .iter()
-            .map(|(a, b)| (a.as_str(), b.as_str()))
-            .collect()
+        list.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect()
     }
 }
 
 fn summary(fact: &mut LocalFact, definition: &str) {
-    let mut lines = vec![definition.to_owned()];
+    let mut lines = Vec::new();
     if fact.rows.is_empty() {
-        lines.push("Нет подходящих записей.".into());
-    }
-    for row in fact.rows.iter().take(5) {
-        lines.push(
-            fact.columns
-                .iter()
-                .zip(row)
-                .map(|(k, v)| format!("{k}: {v}"))
-                .collect::<Vec<_>>()
-                .join("; "),
-        );
-    }
-    if fact.rows.len() > 5 {
-        lines.push(format!("Всего строк в таблице: {}.", fact.rows.len()));
+        lines.push(definition.to_owned());
+        lines.push("За выбранный период подходящих записей не найдено.".into());
+    } else if fact.rows.len() == 1 {
+        let row = &fact.rows[0];
+        let mut parts = Vec::new();
+        for (k, v) in fact.columns.iter().zip(row) {
+            parts.push(format!("{k}: {v}"));
+        }
+        lines.push(parts.join("; "));
+        lines.push(definition.to_owned());
+    } else {
+        lines.push(definition.to_owned());
+        for row in fact.rows.iter().take(5) {
+            lines.push(
+                fact.columns
+                    .iter()
+                    .zip(row)
+                    .map(|(k, v)| format!("{k}: {v}"))
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            );
+        }
+        if fact.rows.len() > 5 {
+            lines.push(format!("Всего строк в таблице: {}.", fact.rows.len()));
+        }
     }
     fact.answer = lines.join("\n");
 }
@@ -121,8 +130,8 @@ fn bucket(q: &Request, op: Operation) -> &'static str {
     }
 }
 
-fn period_label(q: &Request, from: &str, to: &str) -> String {
-    if q.periods.is_empty() {
+fn period_label(q: &Request, op: Operation, from: &str, to: &str) -> String {
+    if q.periods_for(op).is_empty() {
         "Всё время".into()
     } else if let (Ok(a), Ok(b)) = (
         NaiveDate::parse_from_str(from, "%Y-%m-%d"),
@@ -154,6 +163,7 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFac
     if op == Payroll {
         return payroll(db, q).await;
     }
+    let orig_op = op;
     let bucket = bucket(q, op);
     let op = if op == Trend && q.text.contains("прибыл") {
         Profit
@@ -248,13 +258,17 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFac
         || q.warehouse.is_some()
         || matches!(dimension, "Товар" | "Группа" | "Склад");
     let ordered = lines || q.order.is_some() || q.employee.is_some() || catalog == EMPLOYEES;
-    let compare = q.periods.len() > 1 || bucket != "''";
+    let compare = q.periods_for(orig_op).len() > 1 || bucket != "''";
+    let show_doc_count = op == Revenue && q.is_count(Revenue);
     let mut fact = LocalFact::table(&["Период"], &[REALIZATIONS]);
     if grouped {
         fact.columns.push(dimension.into());
     }
     fact.metric = Some(fact.columns.len() + usize::from(op == Sales && by_qty));
     fact.columns.push(title.into());
+    if show_doc_count {
+        fact.columns.push("Количество реализаций".into());
+    }
     if op == Sales {
         fact.columns.push("Количество".into());
     }
@@ -294,7 +308,7 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFac
         AND (?3 IS NULL OR r.Организация_Key=?3) AND (?4 IS NULL OR r.Контрагент_Key=?4) {predicates}");
     let mut previous = BTreeMap::new();
     let mut group_parties = Vec::new();
-    for (from, to) in periods(q) {
+    for (from, to) in periods(q, orig_op) {
         let mut query = sqlx::query(&sql)
             .bind(from)
             .bind(to)
@@ -321,7 +335,7 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFac
             total.amount += row_amount;
             let party: String = row.try_get("party")?;
             *total.parties.entry(party).or_default() += row_amount.abs();
-            if op == Average {
+            if op == Average || show_doc_count {
                 total.documents.insert(row.try_get("doc")?);
             }
             if lines {
@@ -345,7 +359,7 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFac
                 _ => Some(total.amount),
             };
             let mut cells = vec![if period.is_empty() {
-                period_label(q, from, to)
+                period_label(q, orig_op, from, to)
             } else {
                 period
             }];
@@ -353,6 +367,9 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFac
                 cells.push(label);
             }
             cells.push(value.map_or_else(|| "не определено".into(), money));
+            if show_doc_count {
+                cells.push(total.documents.len().to_string());
+            }
             if op == Sales {
                 cells.push(total.quantity.normalize().to_string());
             }
@@ -389,7 +406,7 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFac
         || q.employee.is_some()
         || q.order.is_some()
         || q.product.is_some()
-        || q.periods.iter().any(|(a, b)| a == b);
+        || q.periods_for(orig_op).iter().any(|(a, b)| a == b);
     fact.disclosure =
         crate::aggregate_disclosure(op, q, &group_parties, has_pii_scope, has_narrow_filter);
     summary(&mut fact, definition);
@@ -429,7 +446,7 @@ async fn payroll(db: &SqlitePool, q: &Request) -> Result<LocalFact> {
         );
     }
     let bucket = bucket(q, Payroll).replace("r.Date", "r.Период");
-    let compare = q.periods.len() > 1 || bucket != "''";
+    let compare = q.periods_for(Payroll).len() > 1 || bucket != "''";
     let titles = ["Начислено, ₽", "НДФЛ, ₽", "К выплате, ₽"];
     let metric = if has(q, &["на руки", "к выплат"]) {
         2
@@ -452,7 +469,7 @@ async fn payroll(db: &SqlitePool, q: &Request) -> Result<LocalFact> {
     );
     let mut previous = BTreeMap::new();
     let mut group_parties = Vec::new();
-    for (from, to) in periods(q) {
+    for (from, to) in periods(q, Payroll) {
         let mut totals =
             BTreeMap::<(String, String, String), ([Decimal; 3], BTreeMap<String, Decimal>)>::new();
         let rows = sqlx::query(&sql)
@@ -479,7 +496,7 @@ async fn payroll(db: &SqlitePool, q: &Request) -> Result<LocalFact> {
         let mut ranked = Vec::new();
         for ((period, label, id), (total, parties)) in totals {
             let mut cells = vec![if period.is_empty() {
-                period_label(q, from, to)
+                period_label(q, Payroll, from, to)
             } else {
                 period
             }];
@@ -568,8 +585,9 @@ async fn inventory(db: &SqlitePool, q: &Request, shortage: bool) -> Result<Local
     let mut definition = if shortage {
         "К закупке — положительная разница потребности и общего остатка по товару на каждом складе. Учитываются открытые заказы без проведённой реализации по текущему статусу, без услуг и страхового запаса."
     } else {"Остаток на конец дня: приход минус расход."}.to_owned();
-    for (_, end) in periods(q) {
-        let day = if q.periods.is_empty() {
+    let inv_op = if shortage { Shortage } else { Stock };
+    for (_, end) in periods(q, inv_op) {
+        let day = if q.periods_for(inv_op).is_empty() {
             today.as_str()
         } else {
             end
@@ -662,6 +680,9 @@ mod tests {
             categories: vec![],
             today: "2025-02-01".parse().unwrap(),
             periods: vec![("2025-01-01".into(), "2025-01-31".into())],
+            op_periods: vec![],
+            op_counts: vec![],
+            unsupported: vec![],
             org: None,
             customer: None,
             employee: None,

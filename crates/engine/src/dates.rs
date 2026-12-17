@@ -129,5 +129,11 @@ pub fn periods(s: &str, today: NaiveDate) -> Option<Vec<Period>> {
             list.push(months(y, 1, 12)?);
         }
     }
-    Some(list)
+    let mut dedup = Vec::with_capacity(list.len());
+    for period in list {
+        if !dedup.contains(&period) {
+            dedup.push(period);
+        }
+    }
+    Some(dedup)
 }

@@ -184,7 +184,7 @@ async fn invoice(db: &SqlitePool, q: &Request) -> anyhow::Result<LocalFact> {
     let (id, customer, body, from_inline) = if let Some(Some(inline)) = inline_body {
         (String::new(), String::new(), inline, true)
     } else {
-        let (from, to) = q.range();
+        let (from, to) = q.range_for(Operation::Invoice);
         let letters = sqlx::query_as::<_, (String, String, String, String, String)>(
             "
             SELECT CAST(m.Номер AS TEXT),m.Канал,m.Направление,coalesce(c.Description,''),m.Текст
@@ -389,7 +389,8 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> anyhow::Result<
     let mut counts = BTreeMap::new();
     for row in rows {
         let day: String = row.try_get("day")?;
-        if !q.periods.is_empty() && !q.periods.iter().any(|(a, b)| a <= &day && &day <= b) {
+        let msg_periods = q.periods_for(Operation::Messages);
+        if !msg_periods.is_empty() && !msg_periods.iter().any(|(a, b)| a <= &day && &day <= b) {
             continue;
         }
         let channel: &str = row.try_get("channel")?;

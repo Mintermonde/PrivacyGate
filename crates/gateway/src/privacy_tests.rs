@@ -8,7 +8,7 @@ fn default_opts() -> PayloadOptions<'static> {
         reasoning_control: ReasoningControl::None,
         use_json_schema: true,
         temperature_zero: false,
-        goal: Goal::Result,
+        goals: &[Goal::Result],
     }
 }
 

@@ -15,7 +15,7 @@ pub(super) struct PayloadOptions<'a> {
     pub reasoning_control: ReasoningControl,
     pub use_json_schema: bool,
     pub temperature_zero: bool,
-    pub goal: Goal,
+    pub goals: &'a [Goal],
 }
 
 pub(super) fn valid_model_id(name: &str) -> bool {
@@ -101,40 +101,87 @@ impl Phase {
     fn instructions(self) -> &'static str {
         match self {
             Self::Plan => {
-                "Plan all local tools as JSON: order is an array of every zero-based index once, inputs before derived metrics and drafts. Choose focus: Evidence for breakdown and range or source verification; Highlights for extrema, key records and next steps. Use the goal and tool semantics."
+                "Plan all local tools as JSON: order is an array of every zero-based index once, inputs before derived metrics and drafts. Choose focus: Evidence for breakdown and range or source verification; Highlights for extrema, key records and next steps. Use the goals and tool semantics."
             }
             Self::Compose(..) => {
-                "Compose the answer as JSON. claims is an ordered array: choose ONE exact ref:predicate per fact from its alternatives. Include every fact once. Each asserts the local result plus your chosen analysis or recommendation. Peak and Low select extreme values, Range compares bounds, Breakdown cites components, First cites a record, Coverage counts rows, Sources cites evidence, Check recommends verification, DueDate and Proof request payment follow-up. Choose based on goal and semantics. presentation must be SummaryFirst, TableFirst or Steps. No free text."
+                "Compose the answer as JSON. order is an array of every zero-based fact index once, most relevant first. For each fact_i choose ONE exact ref:predicate from its allowed enum. Peak and Low select extreme values, Range compares bounds, Breakdown cites components, First cites a record, Coverage counts rows, Sources cites evidence, Check recommends verification, DueDate and Proof request payment follow-up. Choose presentation (SummaryFirst, TableFirst or Steps) and relation (SingleSummary, CompareMetrics, OrderVsRealization, PeriodDynamics or Verification) from goals and semantics. No free text."
             }
         }
     }
 
     fn schema_and_end(self, ops: &[Operation]) -> String {
         let n = ops.len();
-        let (key, items, field, choices) = match self {
-            Self::Plan => (
-                "order",
-                serde_json::json!({"type":"integer","minimum":0,"maximum":n-1}),
-                "focus",
-                vec!["Evidence", "Highlights"],
-            ),
-            Self::Compose(..) => (
-                "claims",
-                serde_json::json!({"type":"string","enum":self.options(ops).into_iter().map(|x|x.0).collect::<Vec<_>>()}),
-                "presentation",
-                vec!["SummaryFirst", "TableFirst", "Steps"],
-            ),
-        };
-        serde_json::json!({"type":"object","properties":{
-            (key):{"type":"array","items":items,"minItems":n,"maxItems":n},
-            (field):{"type":"string","enum":choices}
-        },"required":[key,field],"additionalProperties":false})
-        .to_string()
-            + "}}}"
+        match self {
+            Self::Plan => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "order": {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": n - 1}, "minItems": n, "maxItems": n},
+                    "focus": {"type": "string", "enum": ["Evidence", "Highlights"]}
+                },
+                "required": ["order", "focus"],
+                "additionalProperties": false
+            })
+            .to_string()
+                + "}}}",
+            Self::Compose(..) => {
+                let options = self.options(ops);
+                let mut props = serde_json::Map::new();
+                props.insert(
+                    "order".into(),
+                    serde_json::json!({
+                        "type": "array",
+                        "items": {"type": "integer", "minimum": 0, "maximum": n - 1},
+                        "minItems": n,
+                        "maxItems": n
+                    }),
+                );
+                let mut required = vec!["order".to_owned()];
+                for i in 0..n {
+                    let key = format!("fact_{i}");
+                    let choices: Vec<_> = options
+                        .iter()
+                        .filter(|x| x.1 == i)
+                        .map(|x| x.0.as_str())
+                        .collect();
+                    props.insert(key.clone(), serde_json::json!({"type": "string", "enum": choices}));
+                    required.push(key);
+                }
+                props.insert(
+                    "presentation".into(),
+                    serde_json::json!({"type": "string", "enum": ["SummaryFirst", "TableFirst", "Steps"]}),
+                );
+                props.insert(
+                    "relation".into(),
+                    serde_json::json!({
+                        "type": "string",
+                        "enum": ["SingleSummary", "CompareMetrics", "OrderVsRealization", "PeriodDynamics", "Verification"]
+                    }),
+                );
+                required.push("presentation".into());
+                required.push("relation".into());
+                serde_json::json!({
+                    "type": "object",
+                    "properties": props,
+                    "required": required,
+                    "additionalProperties": false
+                })
+                .to_string()
+                    + "}}}"
+            }
+        }
     }
 
-    fn context(self, goal: Goal, ops: &[Operation]) -> String {
-        let mut text = format!("goal={goal:?};");
+    fn context(self, goals: &[Goal], ops: &[Operation]) -> String {
+        let mut text = if goals.len() == 1 {
+            format!("goal={:?};", goals[0])
+        } else {
+            let goals_str = goals
+                .iter()
+                .map(|g| format!("{g:?}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("goals={goals_str};")
+        };
         if let Self::Compose(focus, ..) = self {
             write!(text, "focus={focus:?};").unwrap();
         }
@@ -166,7 +213,7 @@ fn encode(opts: PayloadOptions<'_>, phase: Phase, ops: &[Operation]) -> String {
     body.push_str(limits(opts.reasoning_control));
     body.push_str(phase.instructions());
     body.push_str(USER);
-    body.push_str(&phase.context(opts.goal, ops));
+    body.push_str(&phase.context(opts.goals, ops));
     if opts.use_json_schema {
         body.push_str(FORMAT_SCHEMA);
         body.push_str(&phase.schema_and_end(ops));
@@ -180,6 +227,10 @@ impl ValidatedPayload {
     pub fn new(opts: PayloadOptions<'_>, phase: Phase, ops: &[Operation]) -> Result<Self> {
         ensure!(valid_model_id(opts.model), "model not allowed");
         ensure!((1..=20).contains(&ops.len()), "invalid operation count");
+        ensure!(
+            !opts.goals.is_empty() && opts.goals.len() <= 4,
+            "invalid goal count"
+        );
         ensure!(
             ops.iter().enumerate().all(|(i, op)| !ops[..i].contains(op)),
             "duplicate operation"
@@ -237,7 +288,7 @@ impl ValidatedPayload {
             "forbidden payload content"
         );
         ensure!(
-            content == phase.context(opts.goal, ops),
+            content == phase.context(opts.goals, ops),
             "invalid typed fact context"
         );
         Ok(Self(text))

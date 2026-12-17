@@ -28,10 +28,12 @@ function Trace({ result, audit }: { result: Result; audit: (request: string) => 
       <dl className="timeline">
         <dt>Исходный вопрос</dt><dd>{result.question}</dd>
         <dt>Категории чувствительных данных</dt><dd>{trace.categories.join(", ") || "Не указаны"}</dd>
-        <dt>Безопасное представление задачи</dt><dd>{trace.intent || "Нет данных"}</dd>
+        <dt>Безопасное представление задачи</dt><dd>{trace.intent || "Нет данных"}{trace.goals?.length ? ` · Цели: ${trace.goals.join(", ")}` : ""}</dd>
+        {trace.unsupported?.length ? <><dt>Неподдерживаемые фрагменты</dt><dd>{trace.unsupported.join(" ")}</dd></> : null}
         <dt>Выбранный план</dt><dd><Steps values={trace.plan} /></dd>
         <dt>Локальные операции</dt><dd><Steps values={trace.operations} /></dd>
         <dt>Решение политики</dt><dd><strong>{trace.decision}</strong><p className="mt-1 text-muted">{result.privacy_summary}</p></dd>
+        <dt>Контроль модели и fallback</dt><dd>{trace.fallback_used ? `Использован локальный fallback (${trace.failure_stage ?? "этап"}: ${trace.rejection_reason ?? "ошибка"})` : "Валидация модели пройдена без fallback"}</dd>
         <dt>Результат локальной подстановки</dt><dd>{trace.binding || "Нет данных"}</dd>
       </dl>
       <Status value={result.status} /><p className="whitespace-pre-wrap">{result.answer}</p>

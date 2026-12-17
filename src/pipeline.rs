@@ -1,7 +1,7 @@
 use crate::{App, model::*};
 use anyhow::{Result, ensure};
 use engine::{DisclosureGuard, DisclosureRisk, LocalFact, Operation, RequestScopedRef, SafeIntent};
-use gateway::{Claim, Composition, Focus, GatewayCallStats, Goal, Presentation};
+use gateway::{Claim, Composition, Focus, GatewayCallStats, Goal, Presentation, Relation};
 use rust_decimal::Decimal;
 use uuid::Uuid;
 
@@ -21,6 +21,7 @@ struct ValidatedResponse {
     order: Vec<usize>,
     claims: Vec<Claim>,
     presentation: Presentation,
+    relation: Relation,
 }
 
 impl ValidatedResponse {
@@ -29,6 +30,11 @@ impl ValidatedResponse {
             order: (0..count).collect(),
             claims: vec![],
             presentation: Presentation::SummaryFirst,
+            relation: if count > 1 {
+                Relation::CompareMetrics
+            } else {
+                Relation::SingleSummary
+            },
         }
     }
 
@@ -43,6 +49,7 @@ impl ValidatedResponse {
             order: composition.order,
             claims: composition.claims,
             presentation: composition.presentation,
+            relation: composition.relation,
         })
     }
 }
@@ -72,25 +79,38 @@ fn statement(fact: &LocalFact, claim: Claim) -> Result<String> {
             if values.is_empty() {
                 return Ok(fact.answer.clone());
             }
+            if values.len() == 1 {
+                // Single-row metrics already have a concise, non-repetitive summary in fact.answer.
+                return Ok(if fact.answer.is_empty() {
+                    describe(values[0].1)
+                } else {
+                    fact.answer.clone()
+                });
+            }
             let low = values.iter().min_by_key(|x| x.0).unwrap();
             let high = values.iter().max_by_key(|x| x.0).unwrap();
             let basis = fact.answer.lines().next().unwrap_or_default();
             let analysis = match claim {
-                Range if values.len() > 1 => format!(
+                Range => format!(
                     "{label} — диапазон в выборке: от {} до {}.",
                     low.1[col], high.1[col]
                 ),
                 Peak => format!("Максимум в выборке ({label}): {}.", describe(high.1)),
                 Low => format!("Минимум в выборке ({label}): {}.", describe(low.1)),
-                _ => fact
+                Breakdown => fact
                     .rows
                     .iter()
                     .take(5)
                     .map(describe)
                     .collect::<Vec<_>>()
                     .join("\n"),
+                _ => unreachable!(),
             };
-            format!("{analysis}\n{basis}")
+            if basis.is_empty() || matches!(claim, Breakdown) {
+                analysis
+            } else {
+                format!("{analysis}\n{basis}")
+            }
         }
         DueDate | Proof => match &fact.reminder {
             Some(opening) if claim == Proof => format!(
@@ -115,7 +135,62 @@ fn statement(fact: &LocalFact, claim: Claim) -> Result<String> {
     Ok(text)
 }
 
-fn bind(out: &mut LocalAnswer, mut facts: Vec<LocalFact>, plan: &ValidatedResponse) -> Result<()> {
+fn merge_grid(grid: &mut Grid, fact_cols: Vec<String>, fact_rows: Vec<Vec<String>>) {
+    if fact_cols.is_empty() {
+        return;
+    }
+    if grid.columns.is_empty() {
+        grid.columns = fact_cols;
+        grid.rows.extend(fact_rows);
+        return;
+    }
+    if grid.columns == fact_cols {
+        grid.rows.extend(fact_rows);
+        return;
+    }
+    // Merge compatible single-row summary metrics into one wide result table.
+    if grid.rows.len() == 1 && fact_rows.len() == 1 {
+        let same_period = grid.columns.first().map(String::as_str) == Some("Период")
+            && fact_cols.first().map(String::as_str) == Some("Период")
+            && grid.rows[0].first() == fact_rows[0].first();
+        let skip = usize::from(same_period);
+        for (col, val) in fact_cols
+            .into_iter()
+            .zip(fact_rows.into_iter().next().unwrap())
+            .skip(skip)
+        {
+            if !grid.columns.contains(&col) {
+                grid.columns.push(col);
+                grid.rows[0].push(val);
+            }
+        }
+        return;
+    }
+    // Merge multi-row series that share the exact same key column ("Период") and row keys.
+    if grid.columns.first().map(String::as_str) == Some("Период")
+        && fact_cols.first().map(String::as_str) == Some("Период")
+        && grid.rows.len() == fact_rows.len()
+        && grid
+            .rows
+            .iter()
+            .zip(&fact_rows)
+            .all(|(a, b)| a.first() == b.first())
+    {
+        for col in fact_cols.iter().skip(1) {
+            grid.columns.push(col.clone());
+        }
+        for (dst, src) in grid.rows.iter_mut().zip(fact_rows) {
+            dst.extend(src.into_iter().skip(1));
+        }
+    }
+}
+
+fn bind(
+    out: &mut LocalAnswer,
+    mut facts: Vec<LocalFact>,
+    plan: &ValidatedResponse,
+    ops: &[Operation],
+) -> Result<()> {
     let mut answers = Vec::new();
     for (position, &i) in plan.order.iter().enumerate() {
         let fact = std::mem::take(&mut facts[i]);
@@ -131,9 +206,11 @@ fn bind(out: &mut LocalAnswer, mut facts: Vec<LocalFact>, plan: &ValidatedRespon
                 metric: fact.metric,
                 statement: text.clone(),
             });
-            answers.push(text);
-        } else if !fact.answer.is_empty() {
-            answers.push(fact.answer)
+            if !text.is_empty() && !answers.contains(&text) {
+                answers.push(text);
+            }
+        } else if !fact.answer.is_empty() && !answers.contains(&fact.answer) {
+            answers.push(fact.answer.clone());
         }
         out.warnings.extend(fact.warnings);
         for source in fact.sources {
@@ -141,31 +218,29 @@ fn bind(out: &mut LocalAnswer, mut facts: Vec<LocalFact>, plan: &ValidatedRespon
                 out.local_sources.push(source)
             }
         }
-        if fact.columns.is_empty() {
-            continue;
-        }
-        let grid = &mut out.structured_data;
-        if grid.columns.is_empty() {
-            grid.columns = fact.columns.clone()
-        }
-        if grid.columns == fact.columns {
-            grid.rows.extend(fact.rows);
-        } else {
-            for row in fact.rows {
-                answers.push(
-                    fact.columns
-                        .iter()
-                        .zip(row)
-                        .map(|(k, v)| format!("{k}: {v}"))
-                        .collect::<Vec<_>>()
-                        .join(" · "),
-                );
-            }
-        }
+        merge_grid(&mut out.structured_data, fact.columns, fact.rows);
     }
+    let has_orders = ops.contains(&Operation::Orders);
+    let has_realizations = ops.iter().any(|op| {
+        matches!(
+            op,
+            Operation::Revenue | Operation::Average | Operation::Profit
+        )
+    });
+    if (plan.relation == Relation::OrderVsRealization || (has_orders && has_realizations))
+        && !out.clarification_required
+        && answers.len() > 1
+    {
+        answers.push(
+            "Примечание: выручка и средний чек рассчитаны по проведённым реализациям, а количество заказов — по проведённым заказам клиентов за указанный период."
+                .into(),
+        );
+    }
+    out.trace.relation = format!("{:?}", plan.relation);
     out.trace.binding = format!(
-        "Подача: {:?}. Локальных блоков: {}. Строк таблицы: {}.",
+        "Подача: {:?} ({:?}). Локальных блоков: {}. Строк таблицы: {}.",
         plan.presentation,
+        plan.relation,
         plan.order.len(),
         out.structured_data.rows.len()
     );
@@ -221,6 +296,33 @@ pub async fn ask(
     if !blocked && !q.ops.is_empty() && q.clarify.is_none() {
         engine::resolve(db, &mut q).await?;
     }
+    let mut goals = Vec::new();
+    let push_goal = |goals: &mut Vec<Goal>, g: Goal| {
+        if !goals
+            .iter()
+            .any(|x| std::mem::discriminant(x) == std::mem::discriminant(&g))
+        {
+            goals.push(g);
+        }
+    };
+    if q.count || !q.op_counts.is_empty() {
+        push_goal(&mut goals, Goal::Count);
+    }
+    if q.limit.is_some() {
+        push_goal(&mut goals, Goal::Rank);
+    }
+    if q.periods.len() > 1 && q.op_periods.is_empty() {
+        push_goal(&mut goals, Goal::Compare);
+    }
+    let has_non_count_op = q.ops.iter().any(|&op| !q.is_count(op));
+    if goals.is_empty() || (q.ops.len() > 1 && has_non_count_op) {
+        let mut combined = vec![Goal::Result];
+        for g in goals {
+            push_goal(&mut combined, g);
+        }
+        goals = combined;
+    }
+
     let mut out = LocalAnswer {
         completed_at: None,
         elapsed: None,
@@ -231,12 +333,14 @@ pub async fn ask(
         answer: String::new(),
         structured_data: Grid::default(),
         local_sources: vec![],
-        warnings: vec![],
+        warnings: q.unsupported.clone(),
         clarification_required: false,
         privacy_summary: "Вопрос, фильтры, факты и суммы остаются локально.".into(),
         trace: Trace {
             intent: format!("{:?}", q.ops),
             categories: q.categories.clone(),
+            goals: goals.iter().map(|g| format!("{g:?}")).collect(),
+            unsupported: q.unsupported.clone(),
             decision: "Только локальная обработка".into(),
             ..Trace::default()
         },
@@ -286,27 +390,23 @@ pub async fn ask(
         }
         return Ok(out);
     };
-    let goal = if q.count {
-        Goal::Count
-    } else if q.limit.is_some() {
-        Goal::Rank
-    } else if q.periods.len() > 1 {
-        Goal::Compare
-    } else {
-        Goal::Result
-    };
     let mut stats = GatewayCallStats::default();
-    let planned = {
-        gw.plan_with_context(id, intent.ops(), goal, &mut stats)
-            .await
-            .and_then(|(ops, focus)| Ok((QueryPlan::validate(ops, intent.ops())?, focus)))
-    };
+    let planned = gw
+        .plan_with_goals(id, intent.ops(), &goals, &mut stats)
+        .await
+        .and_then(|(ops, focus)| Ok((QueryPlan::validate(ops, intent.ops())?, focus)));
     let local = planned.is_err();
-    let (plan, focus) = planned.unwrap_or_else(|_| {
-        out.warnings
-            .push("План провайдера недоступен или отклонён. Выполнен локальный расчёт.".into());
-        (QueryPlan(intent.ops().to_vec()), Focus::Evidence)
-    });
+    let (plan, focus) = match planned {
+        Ok(res) => res,
+        Err(err) => {
+            out.trace.failure_stage = Some("Plan".into());
+            out.trace.rejection_reason = Some(gateway::classify_error(&err).into());
+            out.trace.fallback_used = true;
+            out.warnings
+                .push("План провайдера недоступен или отклонён. Выполнен локальный расчёт.".into());
+            (QueryPlan(intent.ops().to_vec()), Focus::Evidence)
+        }
+    };
     if !local {
         out.trace.focus = format!("{focus:?}");
     }
@@ -347,19 +447,28 @@ pub async fn ask(
     let clarify = facts.iter().any(|f| f.clarify);
     if !local && !clarify {
         match gw
-            .compose_with_context(id, &plan.0, goal, focus, &mut stats)
+            .compose_with_goals(id, &plan.0, &goals, focus, &mut stats)
             .await
             .and_then(|c| ValidatedResponse::validate(c, facts.len()))
         {
             Ok(validated) => response = validated,
-            Err(_) => out.warnings.push(
-                "Ответ модели отклонён или недоступен. Структура сформирована локально.".into(),
-            ),
+            Err(err) => {
+                out.trace.failure_stage = Some("Compose".into());
+                out.trace.rejection_reason = Some(gateway::classify_error(&err).into());
+                out.trace.fallback_used = true;
+                out.warnings.push(
+                    "Ответ модели отклонён или недоступен. Структура сформирована локально.".into(),
+                );
+            }
         }
     }
-    bind(&mut out, facts, &response)?;
+    bind(&mut out, facts, &response, &plan.0)?;
+    if !q.unsupported.is_empty() && out.status == Status::Ok {
+        out.status = Status::Partial;
+    }
     let answer_valid = !out.trace.claims.is_empty();
     let fallback = local || (!clarify && !answer_valid);
+    out.trace.fallback_used = fallback;
     let validated = u64::from(!local) + u64::from(answer_valid);
     let attempts = stats.attempts;
     out.llm = LlmMetrics {
@@ -461,6 +570,7 @@ mod tests {
                     order: vec![0, 0],
                     claims: vec![Claim::Coverage; 2],
                     presentation: Presentation::SummaryFirst,
+                    relation: Relation::CompareMetrics,
                 },
                 2
             )
@@ -471,6 +581,7 @@ mod tests {
                 order: vec![1, 0],
                 claims: vec![Claim::First; 2],
                 presentation: Presentation::Steps,
+                relation: Relation::CompareMetrics,
             },
             2,
         )
@@ -497,11 +608,77 @@ mod tests {
         let mut f2 = LocalFact::table(&["Показатель"], &["T2"]);
         f2.answer = "Второй".into();
         f2.rows = vec![vec!["2".into()]];
-        bind(&mut out, vec![f1, f2], &valid).unwrap();
+        bind(
+            &mut out,
+            vec![f1, f2],
+            &valid,
+            &[Operation::Revenue, Operation::Average],
+        )
+        .unwrap();
         assert_eq!(
             out.answer,
             "1. Первая запись: Показатель: 2.\nВторой\n2. Первая запись: Показатель: 1.\nПервый"
         );
         assert!(out.trace.binding.contains("Steps"));
+    }
+
+    #[test]
+    fn bind_merges_single_row_metrics_without_duplication() {
+        let mut f1 = LocalFact::table(&["Период", "Выручка, ₽"], &["T1"]);
+        f1.metric = Some(1);
+        f1.answer = "Период: 2026-09 · Выручка, ₽: 1 000.00".into();
+        f1.rows = vec![vec!["2026-09".into(), "1000.00".into()]];
+        let mut f2 = LocalFact::table(&["Проведено заказов"], &["T2"]);
+        f2.answer = "Период 2026-09 · Проведено заказов: 12.".into();
+        f2.rows = vec![vec!["12".into()]];
+        let mut f3 = LocalFact::table(&["Период", "Средний чек, ₽"], &["T1"]);
+        f3.metric = Some(1);
+        f3.answer = "Период: 2026-09 · Средний чек, ₽: 250.00".into();
+        f3.rows = vec![vec!["2026-09".into(), "250.00".into()]];
+
+        let plan = ValidatedResponse {
+            order: vec![0, 1, 2],
+            claims: vec![Claim::Range, Claim::Coverage, Claim::Range],
+            presentation: Presentation::SummaryFirst,
+            relation: Relation::OrderVsRealization,
+        };
+        let mut out = LocalAnswer {
+            completed_at: None,
+            elapsed: None,
+            request_id: "r".into(),
+            question: "q".into(),
+            status: Status::Ok,
+            answer: String::new(),
+            structured_data: Grid::default(),
+            local_sources: vec![],
+            warnings: vec![],
+            clarification_required: false,
+            privacy_summary: String::new(),
+            trace_id: "r".into(),
+            trace: Trace::default(),
+            llm: LlmMetrics::default(),
+        };
+        bind(
+            &mut out,
+            vec![f1, f2, f3],
+            &plan,
+            &[Operation::Revenue, Operation::Orders, Operation::Average],
+        )
+        .unwrap();
+        assert_eq!(
+            out.structured_data.columns,
+            [
+                "Период",
+                "Выручка, ₽",
+                "Проведено заказов",
+                "Средний чек, ₽"
+            ]
+        );
+        assert_eq!(
+            out.structured_data.rows,
+            vec![vec!["2026-09", "1000.00", "12", "250.00"]]
+        );
+        assert_eq!(out.answer.matches("Средний чек").count(), 1);
+        assert!(out.answer.contains("Примечание:"));
     }
 }

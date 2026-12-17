@@ -25,6 +25,18 @@ pub struct Trace {
     #[serde(default)]
     pub focus: String,
     #[serde(default)]
+    pub goals: Vec<String>,
+    #[serde(default)]
+    pub relation: String,
+    #[serde(default)]
+    pub unsupported: Vec<String>,
+    #[serde(default)]
+    pub failure_stage: Option<String>,
+    #[serde(default)]
+    pub rejection_reason: Option<String>,
+    #[serde(default)]
+    pub fallback_used: bool,
+    #[serde(default)]
     pub claims: Vec<BoundClaim>,
 }
 

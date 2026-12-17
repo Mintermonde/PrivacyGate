@@ -104,6 +104,13 @@ export type Result = {
     decision: string
     audit_ids: string[]
     binding: string
+    focus?: string
+    goals?: string[]
+    relation?: string
+    unsupported?: string[]
+    failure_stage?: string | null
+    rejection_reason?: string | null
+    fallback_used?: boolean
   }
 }
 export type Audit = {

@@ -1,6 +1,6 @@
 $ErrorActionPreference = 'Stop'
 Set-Location "$PSScriptRoot/.."
-$exe = Get-Item dist/v1.0.0-rc.2/desktop/PrivacyGate.exe
+$exe = Get-Item dist/v1.0.0-rc.3/desktop/PrivacyGate.exe
 if ((Get-FileHash $exe.FullName).Hash -cne ((Get-Content "$($exe.FullName).sha256") -split ' ')[0]) { throw 'Invalid checksum' }
 $dir = New-Item -ItemType Directory -Path ".private/rc-$([guid]::NewGuid())"
 Copy-Item $exe.FullName $dir.FullName

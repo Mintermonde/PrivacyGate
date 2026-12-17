@@ -98,38 +98,116 @@ impl Focus {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Relation {
+    SingleSummary,
+    CompareMetrics,
+    OrderVsRealization,
+    PeriodDynamics,
+    Verification,
+}
+
+impl<'de> Deserialize<'de> for Relation {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        match value.as_str() {
+            "SingleSummary" => Ok(Self::SingleSummary),
+            "CompareMetrics" => Ok(Self::CompareMetrics),
+            "OrderVsRealization" => Ok(Self::OrderVsRealization),
+            "PeriodDynamics" => Ok(Self::PeriodDynamics),
+            "Verification" => Ok(Self::Verification),
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &[
+                    "SingleSummary",
+                    "CompareMetrics",
+                    "OrderVsRealization",
+                    "PeriodDynamics",
+                    "Verification",
+                ],
+            )),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Composition {
     pub order: Vec<usize>,
     pub claims: Vec<Claim>,
     pub presentation: Presentation,
+    pub relation: Relation,
 }
 
 fn validate_answer(text: &str, phase: Phase, ops: &[Operation]) -> Result<Composition> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Answer {
-        claims: Vec<String>,
-        presentation: Presentation,
-    }
-    let answer: Answer = decode(text)?;
-    let options = phase.options(ops);
-    let mut order = Vec::new();
-    let mut claims = Vec::new();
-    for token in answer.claims {
-        let (_, i, claim) = options
-            .iter()
-            .find(|x| x.0 == token)
-            .ok_or_else(|| anyhow!("unknown fact or predicate"))?;
-        order.push(*i);
-        claims.push(*claim);
-    }
+    let raw: serde_json::Value = decode(text)?;
+    let obj = raw
+        .as_object()
+        .ok_or_else(|| anyhow!("schema_mismatch: expected JSON object"))?;
+    ensure!(
+        obj.len() == ops.len() + 3,
+        "schema_mismatch: unexpected or missing fields"
+    );
+    let order_val = obj
+        .get("order")
+        .ok_or_else(|| anyhow!("schema_mismatch: missing order"))?;
+    let order: Vec<usize> = serde_json::from_value(order_val.clone())
+        .map_err(|_| anyhow!("schema_mismatch: invalid order array"))?;
     permutation(order.iter().copied(), ops.len())?;
+
+    let presentation_val = obj
+        .get("presentation")
+        .ok_or_else(|| anyhow!("schema_mismatch: missing presentation"))?;
+    let presentation: Presentation = serde_json::from_value(presentation_val.clone())
+        .map_err(|_| anyhow!("schema_mismatch: invalid presentation"))?;
+
+    let relation_val = obj
+        .get("relation")
+        .ok_or_else(|| anyhow!("schema_mismatch: missing relation"))?;
+    let relation: Relation = serde_json::from_value(relation_val.clone())
+        .map_err(|_| anyhow!("schema_mismatch: invalid relation"))?;
+
+    let options = phase.options(ops);
+    let mut fact_claims = Vec::with_capacity(ops.len());
+    for i in 0..ops.len() {
+        let key = format!("fact_{i}");
+        let token = obj
+            .get(&key)
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("schema_mismatch: missing fact slot"))?;
+        let (_, _, claim) = options
+            .iter()
+            .find(|x| x.1 == i && x.0 == token)
+            .ok_or_else(|| anyhow!("unknown_predicate: invalid fact reference"))?;
+        fact_claims.push(*claim);
+    }
+    let claims = order.iter().map(|&i| fact_claims[i]).collect();
     Ok(Composition {
         order,
         claims,
-        presentation: answer.presentation,
+        presentation,
+        relation,
     })
+}
+
+pub fn classify_error(err: &anyhow::Error) -> &'static str {
+    let msg = err.to_string();
+    if msg.contains("invalid reference") || msg.contains("missing reference") {
+        "duplicate_or_missing_fact"
+    } else if msg.contains("unknown_predicate") {
+        "unknown_predicate"
+    } else if msg.contains("schema_mismatch") {
+        "schema_mismatch"
+    } else if msg.contains("invalid provider") {
+        "invalid_json"
+    } else if msg.contains("forbidden payload") {
+        "payload_blocked"
+    } else if msg.contains("rejected") {
+        "provider_rejected"
+    } else if msg.contains("unavailable") {
+        "provider_unavailable"
+    } else {
+        "validation_failed"
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -418,7 +496,7 @@ impl Gateway {
                 id,
                 phase,
                 &[Operation::Revenue],
-                Goal::Result,
+                &[Goal::Result],
                 &mut GatewayCallStats::default(),
             )
             .await?;
@@ -440,7 +518,7 @@ impl Gateway {
         id: Uuid,
         phase: Phase,
         ops: &[Operation],
-        goal: Goal,
+        goals: &[Goal],
         stats: &mut GatewayCallStats,
     ) -> Result<CompletionMeta> {
         stats.attempts += 1;
@@ -455,7 +533,7 @@ impl Gateway {
             },
             use_json_schema: profile.supports_json_schema && !legacy_polza,
             temperature_zero: self.temperature_zero && profile.id != "mock",
-            goal,
+            goals,
         };
         let payload = match ValidatedPayload::new(opts, phase, ops) {
             Ok(payload) => payload,
@@ -476,11 +554,11 @@ impl Gateway {
         result
     }
 
-    pub async fn plan_with_context(
+    pub async fn plan_with_goals(
         &self,
         id: Uuid,
         candidates: &[Operation],
-        goal: Goal,
+        goals: &[Goal],
         stats: &mut GatewayCallStats,
     ) -> Result<(Vec<Operation>, Focus)> {
         #[derive(Deserialize)]
@@ -490,17 +568,40 @@ impl Gateway {
             focus: String,
         }
         let meta = self
-            .request(id, Phase::Plan, candidates, goal, stats)
+            .request(id, Phase::Plan, candidates, goals, stats)
             .await?;
         let Plan { order, focus } = decode(&meta.content)?;
         let focus = match focus.as_str() {
             "Evidence" => Focus::Evidence,
             "Highlights" => Focus::Highlights,
-            _ => bail!("invalid focus"),
+            _ => bail!("schema_mismatch: invalid focus"),
         };
         permutation(order.iter().copied(), candidates.len())?;
         let ordered = order.into_iter().map(|i| candidates[i]).collect();
         Ok((ordered, focus))
+    }
+
+    pub async fn compose_with_goals(
+        &self,
+        id: Uuid,
+        ops: &[Operation],
+        goals: &[Goal],
+        focus: Focus,
+        stats: &mut GatewayCallStats,
+    ) -> Result<Composition> {
+        let phase = Phase::compose(focus);
+        let meta = self.request(id, phase, ops, goals, stats).await?;
+        validate_answer(&meta.content, phase, ops)
+    }
+
+    pub async fn plan_with_context(
+        &self,
+        id: Uuid,
+        candidates: &[Operation],
+        goal: Goal,
+        stats: &mut GatewayCallStats,
+    ) -> Result<(Vec<Operation>, Focus)> {
+        self.plan_with_goals(id, candidates, &[goal], stats).await
     }
 
     pub async fn compose_with_context(
@@ -511,9 +612,8 @@ impl Gateway {
         focus: Focus,
         stats: &mut GatewayCallStats,
     ) -> Result<Composition> {
-        let phase = Phase::compose(focus);
-        let meta = self.request(id, phase, ops, goal, stats).await?;
-        validate_answer(&meta.content, phase, ops)
+        self.compose_with_goals(id, ops, &[goal], focus, stats)
+            .await
     }
 
     pub async fn plan(&self, id: Uuid, candidates: &[Operation]) -> Result<Vec<Operation>> {

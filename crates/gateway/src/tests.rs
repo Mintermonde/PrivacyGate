@@ -48,8 +48,8 @@ async fn polza_flash_contract() {
     gw.model = profile.default_model.to_owned();
     Mock::given(method("POST")).respond_with(|req:&wiremock::Request|{
         let body:Value=serde_json::from_slice(&req.body).unwrap();
-        let token=&body["response_format"]["json_schema"]["schema"]["properties"]["claims"]["items"]["enum"][0];
-        let content=json!({"claims":[token],"presentation":"Steps"}).to_string();
+        let token=&body["response_format"]["json_schema"]["schema"]["properties"]["fact_0"]["enum"][0];
+        let content=json!({"order":[0],"fact_0":token,"presentation":"Steps","relation":"SingleSummary"}).to_string();
         ResponseTemplate::new(200).set_body_json(json!({
             "model":"google/gemini-3.1-flash-lite",
             "usage":{"prompt_tokens":301,"completion_tokens":12,"total_tokens":313,"cost_rub":0.0061},
@@ -83,11 +83,27 @@ async fn polza_flash_contract() {
 fn claims_are_bound_to_operation_scope_and_focus() {
     let phase = Phase::compose(Focus::Evidence);
     let token = phase.options(&[Revenue])[0].0.clone();
-    let response = json!({"claims":[token],"presentation":"SummaryFirst"}).to_string();
+    let response =
+        json!({"order":[0],"fact_0":token,"presentation":"SummaryFirst","relation":"SingleSummary"})
+            .to_string();
     assert!(validate_answer(&response, phase, &[Revenue]).is_ok());
     assert!(validate_answer(&response, phase, &[Debt]).is_err());
     assert!(validate_answer(&response, Phase::compose(Focus::Evidence), &[Revenue]).is_err());
     assert!(validate_answer(&response.replace("Range", "Peak"), phase, &[Revenue]).is_err());
+
+    // Reject duplicate index or mismatched fact slot even if token exists in another slot.
+    let phase2 = Phase::compose(Focus::Evidence);
+    let opts2 = phase2.options(&[Revenue, Debt]);
+    let t0 = &opts2[0].0;
+    let dup = json!({
+        "order": [0, 0],
+        "fact_0": t0,
+        "fact_1": t0,
+        "presentation": "SummaryFirst",
+        "relation": "CompareMetrics"
+    })
+    .to_string();
+    assert!(validate_answer(&dup, phase2, &[Revenue, Debt]).is_err());
 }
 
 #[tokio::test]
@@ -107,7 +123,7 @@ async fn every_cloud_contract_on_loopback() {
                 let body: Value = serde_json::from_slice(&req.body).unwrap();
                 let text = body["messages"][1]["content"].as_str().unwrap();
                 if let Some(token) = text.split_whitespace().find(|s| s.ends_with(":Range")) {
-                    completion(json!({"claims":[token],"presentation":"Steps"}))
+                    completion(json!({"order":[0],"fact_0":token,"presentation":"Steps","relation":"SingleSummary"}))
                 } else {
                     completion(json!({"order":[0],"focus":"Evidence"}))
                 }
@@ -267,7 +283,7 @@ async fn invalid_dsl_still_counts_the_http_response_and_retries() {
         .await;
     Mock::given(method("POST"))
         .respond_with(completion(
-            json!({"claims":["stale:Range"],"presentation":"Steps"}),
+            json!({"order":[0],"fact_0":"stale:Range","presentation":"Steps","relation":"SingleSummary"}),
         ))
         .mount(&server)
         .await;
@@ -400,14 +416,15 @@ async fn composition_uses_only_permitted_presentation_and_fact_references() {
         Mock::given(method("POST"))
             .respond_with(move |req:&wiremock::Request|{
                 let body:Value=serde_json::from_slice(&req.body).unwrap();
-                let c=&body["response_format"]["json_schema"]["schema"]["properties"]["claims"]["items"]["enum"];
+                let f0=&body["response_format"]["json_schema"]["schema"]["properties"]["fact_0"]["enum"];
+                let f1=&body["response_format"]["json_schema"]["schema"]["properties"]["fact_1"]["enum"];
                 completion(match mode {
-                    0=>json!({"claims":[c[2],c[0]],"presentation":"TableFirst"}),
-                    1=>json!({"claims":[c[0],c[2]],"presentation":"Steps"}),
-                    2=>json!({"claims":["unknown:Range",c[0]],"presentation":"SummaryFirst"}),
-                    3=>json!({"claims":[c[0],c[2]],"presentation":"private-provider-error"}),
-                    4=>json!({"claims":[c[2],c[3]],"presentation":"TableFirst"}),
-                    _=>json!({"claims":[c[2],c[0]],"presentation":"TableFirst","answer":"invented"}),
+                    0=>json!({"order":[1,0],"fact_0":f0[0],"fact_1":f1[0],"presentation":"TableFirst","relation":"CompareMetrics"}),
+                    1=>json!({"order":[0,1],"fact_0":f0[0],"fact_1":f1[0],"presentation":"Steps","relation":"CompareMetrics"}),
+                    2=>json!({"order":[0,1],"fact_0":"unknown:Range","fact_1":f1[0],"presentation":"SummaryFirst","relation":"CompareMetrics"}),
+                    3=>json!({"order":[0,1],"fact_0":f0[0],"fact_1":f1[0],"presentation":"private-provider-error","relation":"CompareMetrics"}),
+                    4=>json!({"order":[1,1],"fact_0":f0[0],"fact_1":f1[1],"presentation":"TableFirst","relation":"CompareMetrics"}),
+                    _=>json!({"order":[1,0],"fact_0":f0[0],"fact_1":f1[0],"presentation":"TableFirst","relation":"CompareMetrics","answer":"invented"}),
                 })
             })
             .up_to_n_times(1)
@@ -481,8 +498,8 @@ async fn presentation_must_be_a_json_string() {
     Mock::given(method("POST"))
         .respond_with(|req:&wiremock::Request|{
             let body:Value=serde_json::from_slice(&req.body).unwrap();
-            let token=&body["response_format"]["json_schema"]["schema"]["properties"]["claims"]["items"]["enum"][0];
-            completion(json!({"claims":[token], "presentation":{"SummaryFirst":null}}))
+            let token=&body["response_format"]["json_schema"]["schema"]["properties"]["fact_0"]["enum"][0];
+            completion(json!({"order":[0],"fact_0":token,"presentation":{"SummaryFirst":null},"relation":"SingleSummary"}))
         })
         .mount(&server)
         .await;
@@ -681,4 +698,94 @@ fn registry_and_ssrf_url_validation() {
     ] {
         assert!(provider::validate_base_url(&format!("https://{host}/v1"), custom, true).is_err());
     }
+}
+
+#[tokio::test]
+async fn invalid_structured_llm_response_and_duplicate_fact_reference_are_rejected_and_classified()
+{
+    let dir = Scratch::new();
+    let server = MockServer::start().await;
+    let gateway = Gateway::for_test(&server, &dir.0, 0);
+
+    // Case 10: Invalid structured JSON response -> schema_mismatch / invalid_json
+    Mock::given(method("POST"))
+        .respond_with(completion(json!({"unexpected": true})))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    let mut stats = GatewayCallStats::default();
+    let err_invalid = gateway
+        .compose_with_goals(
+            Uuid::new_v4(),
+            &[Revenue, Debt],
+            &[Goal::Result, Goal::Count],
+            Focus::Evidence,
+            &mut stats,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(classify_error(&err_invalid), "schema_mismatch");
+
+    // Case 11a: Duplicate order index [0, 0] -> duplicate_or_missing_fact
+    Mock::given(method("POST"))
+        .respond_with(|req: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            let f0 = &body["response_format"]["json_schema"]["schema"]["properties"]["fact_0"]
+                ["enum"][0];
+            let f1 = &body["response_format"]["json_schema"]["schema"]["properties"]["fact_1"]
+                ["enum"][0];
+            completion(json!({
+                "order": [0, 0],
+                "fact_0": f0,
+                "fact_1": f1,
+                "presentation": "SummaryFirst",
+                "relation": "OrderVsRealization"
+            }))
+        })
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    let err_dup_order = gateway
+        .compose_with_goals(
+            Uuid::new_v4(),
+            &[Revenue, Debt],
+            &[Goal::Result, Goal::Count],
+            Focus::Evidence,
+            &mut stats,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(classify_error(&err_dup_order), "duplicate_or_missing_fact");
+
+    // Case 11b: Duplicate fact_0 token passed in fact_1 -> duplicate_or_missing_fact or unknown_predicate
+    Mock::given(method("POST"))
+        .respond_with(|req: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            let f0 = &body["response_format"]["json_schema"]["schema"]["properties"]["fact_0"]
+                ["enum"][0];
+            completion(json!({
+                "order": [0, 1],
+                "fact_0": f0,
+                "fact_1": f0,
+                "presentation": "SummaryFirst",
+                "relation": "OrderVsRealization"
+            }))
+        })
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    let err_dup_token = gateway
+        .compose_with_goals(
+            Uuid::new_v4(),
+            &[Revenue, Debt],
+            &[Goal::Result, Goal::Count],
+            Focus::Evidence,
+            &mut stats,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        classify_error(&err_dup_token),
+        "duplicate_or_missing_fact" | "unknown_predicate"
+    ));
 }

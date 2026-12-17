@@ -39,7 +39,29 @@ impl MockProvider {
         let order: Vec<_> = (0..ops.len()).collect();
         let content = match phase {
             Phase::Plan => json!({"order":order,"focus":"Evidence"}).to_string(),
-            Phase::Compose(..) => json!({"claims":phase.options(ops).into_iter().step_by(2).map(|x|x.0).collect::<Vec<_>>(), "presentation":"SummaryFirst"}).to_string(),
+            Phase::Compose(..) => {
+                let options = phase.options(ops);
+                let mut obj = serde_json::Map::new();
+                obj.insert("order".into(), json!(order));
+                for i in 0..ops.len() {
+                    let choice = options
+                        .iter()
+                        .find(|x| x.1 == i)
+                        .map(|x| x.0.clone())
+                        .unwrap_or_default();
+                    obj.insert(format!("fact_{i}"), json!(choice));
+                }
+                obj.insert("presentation".into(), json!("SummaryFirst"));
+                obj.insert(
+                    "relation".into(),
+                    json!(if ops.len() > 1 {
+                        "CompareMetrics"
+                    } else {
+                        "SingleSummary"
+                    }),
+                );
+                serde_json::Value::Object(obj).to_string()
+            }
         };
         CompletionMeta {
             cost_rub: None,

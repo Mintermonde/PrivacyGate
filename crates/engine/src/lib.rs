@@ -69,6 +69,9 @@ pub struct Request {
     pub categories: Vec<String>,
     pub today: NaiveDate,
     pub periods: Vec<(String, String)>, // inclusive YYYY-MM-DD; empty = all
+    pub op_periods: Vec<(Operation, Vec<(String, String)>)>,
+    pub op_counts: Vec<Operation>,
+    pub unsupported: Vec<String>,
     pub org: Option<String>,
     pub customer: Option<String>,
     pub employee: Option<String>,
@@ -126,9 +129,26 @@ impl LocalFact {
 }
 
 impl Request {
+    pub fn periods_for(&self, op: Operation) -> &[(String, String)] {
+        self.op_periods
+            .iter()
+            .find(|(o, _)| *o == op)
+            .map_or(self.periods.as_slice(), |(_, p)| p.as_slice())
+    }
+
     pub fn range(&self) -> (&str, &str) {
         self.periods
             .first()
             .map_or(("0001-01-01", "9999-12-31"), |(a, b)| (a, b))
+    }
+
+    pub fn range_for(&self, op: Operation) -> (&str, &str) {
+        self.periods_for(op)
+            .first()
+            .map_or(("0001-01-01", "9999-12-31"), |(a, b)| (a, b))
+    }
+
+    pub fn is_count(&self, op: Operation) -> bool {
+        self.op_counts.contains(&op) || (self.op_counts.is_empty() && self.count)
     }
 }
