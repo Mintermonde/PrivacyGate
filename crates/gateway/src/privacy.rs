@@ -224,7 +224,7 @@ impl Phase {
         let purpose = goals
             .iter()
             .copied()
-            .find(|g| matches!(g, Goal::Recommend | Goal::ExplainMargin));
+            .find(|g| matches!(g, Goal::Recommend | Goal::ExplainMargin | Goal::Review));
         Self::Compose(
             focus,
             std::array::from_fn(|i| b'a' + bytes[i] % 26),
@@ -240,6 +240,10 @@ impl Phase {
         let mut options = Vec::new();
         for (i, &op) in ops.iter().enumerate() {
             let choices = match (op, purpose) {
+                (Operation::Debt, Some(Goal::Review)) => [Claim::Aging, Claim::StressTest],
+                (Operation::Margin, Some(Goal::Review)) => [Claim::PriceMix, Claim::UnitCost],
+                (Operation::Messages, Some(Goal::Review)) => [Claim::Prevention, Claim::FollowUp],
+                (_, Some(Goal::Review)) => return vec![],
                 (Operation::Messages, Some(Goal::Recommend)) => {
                     [Claim::Prevention, Claim::FollowUp]
                 }
@@ -259,6 +263,9 @@ impl Phase {
         match self {
             Self::Plan => {
                 "Plan all local tools as JSON: order is an array of every zero-based index once, inputs before derived metrics and drafts. Choose focus: Evidence for breakdown and range or source verification; Highlights for extrema, key records and next steps. Use the goals and tool semantics."
+            }
+            Self::Compose(_, _, Some(Goal::Review)) => {
+                "Choose a verification method for the abstract financial or service review. Prefer a test that can be performed with the indicated measure alone. Aging requires due dates; StressTest estimates delayed cash. PriceMix compares like products; UnitCost checks input prices. Prevention measures recurrence; FollowUp checks resolution. Return JSON with order [0], fact_0 one exact supplied ref:method, presentation Steps and relation Verification. No assertions or free text."
             }
             Self::Compose(..) => {
                 "Compose the answer as JSON. order is an array of every zero-based fact index once, most relevant first. For each fact_i choose ONE exact ref:predicate from its allowed enum. Peak and Low select extreme values, Range compares bounds, Breakdown cites components, First cites a record, Coverage counts rows, Sources cites evidence, Check recommends verification, DueDate and Proof request payment follow-up. Choose presentation (SummaryFirst, TableFirst or Steps) and relation (SingleSummary, CompareMetrics, OrderVsRealization, PeriodDynamics or Verification) from goals and semantics. No free text."
@@ -316,6 +323,10 @@ impl Phase {
                 );
                 required.push("presentation".into());
                 required.push("relation".into());
+                if matches!(self,Self::Compose(_,_,Some(Goal::Review))){
+                    props.insert("presentation".into(),serde_json::json!({"type":"string","enum":["Steps"]}));
+                    props.insert("relation".into(),serde_json::json!({"type":"string","enum":["Verification"]}));
+                }
                 serde_json::json!({
                     "type": "object",
                     "properties": props,
@@ -374,6 +385,12 @@ impl ValidatedPayload {
     pub fn new(opts: PayloadOptions<'_>, phase: Phase, ops: &[Operation]) -> Result<Self> {
         ensure!(valid_model_id(opts.model), "model not allowed");
         ensure!((1..=20).contains(&ops.len()), "invalid operation count");
+        if matches!(phase, Phase::Compose(_, _, Some(Goal::Review))) {
+            ensure!(
+                ops.len() == 1 && phase.options(ops).len() == 2,
+                "invalid review scope"
+            );
+        }
         ensure!(
             !opts.goals.is_empty() && opts.goals.len() <= 4,
             "invalid goal count"

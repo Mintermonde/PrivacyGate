@@ -37,11 +37,16 @@ fn advice_is_scoped_to_message_analysis() {
 #[test]
 fn rc5_budget_persists_across_attempts_and_models() {
     let dir = Scratch::new();
-    let mut body = json!({"model":"qwen/qwen4-35b-a3b","max_tokens":512,
+    let mut body = json!({"model":"qwen/qwen4-35b-a3b","max_tokens":512,"store":false,"reasoning":{"effort":"none"},
         "provider":{"allow_fallbacks":false,"only":["chutes/fp4"],"require_parameters":true,
         "max_price":{"prompt":5,"completion":40,"request":0}}});
     let reserve = |v: &Value| provider::reserve(&dir.0, &v.to_string());
-    for (field, v) in [("max_tokens", json!(513)), ("model", json!("unknown"))] {
+    for (field, v) in [
+        ("max_tokens", json!(513)),
+        ("model", json!("unknown")),
+        ("store", json!(true)),
+        ("reasoning", json!({})),
+    ] {
         let mut bad = body.clone();
         bad[field] = v;
         assert!(reserve(&bad).is_err());
@@ -57,6 +62,20 @@ fn rc5_budget_persists_across_attempts_and_models() {
         reserve(&body).unwrap();
     }
     assert!(reserve(&body).is_err());
+}
+
+#[test]
+fn review_requires_fresh_reference_scope_and_relation() {
+    let phase = || Phase::for_goals(Focus::Evidence, &[Goal::Review]);
+    let current = phase();
+    let ops = [Operation::Debt];
+    let mut body = json!({"order":[0],"fact_0":current.options(&ops)[0].0,"presentation":"Steps","relation":"Verification"});
+    let valid = |v: &Value, p, op| validate_answer(&v.to_string(), p, &[op]).is_ok();
+    assert!(valid(&body, current, Operation::Debt));
+    assert!(!valid(&body, phase(), Operation::Debt));
+    assert!(!valid(&body, current, Operation::Margin));
+    body["relation"] = json!("PeriodDynamics");
+    assert!(!valid(&body, current, Operation::Debt));
 }
 
 #[tokio::test]

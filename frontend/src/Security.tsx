@@ -59,6 +59,14 @@ function Trace({ result, audit }: { result: Result; audit: (request: string) => 
         <dt>Локальные операции</dt><dd><Steps values={trace.operations} /></dd>
         <dt>Решение политики</dt><dd><strong>{trace.decision}</strong><p className="mt-1 text-muted">{result.privacy_summary}</p></dd>
         <dt>Полнота запроса</dt><dd>{trace.coverage || "Не оценивалась"}</dd>
+        {trace.execution && <>
+          <dt>Исполнение</dt><dd>{trace.execution}</dd>
+          <dt>Проверка ответа модели</dt><dd>{trace.validation}</dd>
+          <dt>Передача данных</dt><dd>{trace.security}</dd>
+        </>}
+        {!!trace.obligations?.length && <><dt>Проверка условий</dt><dd>
+          <Steps values={trace.obligations.map(o => `${o.branch+1}. ${o.operation}: ${o.requirement} — ${o.satisfied ? "подтверждено" : "не подтверждено"}`)} />
+        </dd></>}
         <dt>Источник и сеть</dt><dd>{result.llm?.source || "Не указан"} · сетевых запросов: {result.llm?.network_calls ?? "нет сведений"}</dd>
         <dt>Утверждения и fallback</dt><dd>{trace.fallback_used
           ? `Использован локальный fallback (${trace.failure_stage ?? "этап"}${trace.http_status ? ` · HTTP ${trace.http_status}` : ""}: ${trace.rejection_reason ? `${rejectionLabel[trace.rejection_reason] ?? trace.rejection_reason} [${trace.rejection_reason}]` : "ошибка"})`

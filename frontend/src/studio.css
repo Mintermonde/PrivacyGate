@@ -149,6 +149,9 @@ kbd { font: 500 11px var(--font-sans); color: var(--color-muted); margin-left: a
 .answer-text ul { list-style:disc; }
 .answer-text ol { list-style:decimal; }
 .answer-text strong { font-weight:750; }
+.response [role="region"] { max-height: min(60vh, 36rem); }
+.response th { position:sticky; top:0; z-index:1; }
+.response td { font-variant-numeric:tabular-nums; }
 .answer-tools { position:relative; display:flex; align-items:center; gap:3px; margin:-6px 0 0 -6px; color:var(--color-muted); }
 .answer-tools .icon { width:27px; height:28px; color:inherit; border-radius:7px; }
 .answer-tools .icon svg { width:15px; height:15px; stroke-width:1.65; }

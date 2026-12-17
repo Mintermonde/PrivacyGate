@@ -68,6 +68,9 @@ fn statement(fact: &LocalFact, claim: Claim) -> Result<String> {
             .join("; ")
     };
     let text = match claim {
+        Aging | StressTest | PriceMix | UnitCost => {
+            anyhow::bail!("review requires a typed local measure")
+        }
         Prevention | FollowUp => {
             let Some(top) = fact.rows.first() else {
                 return Ok(fact.answer.clone());
@@ -302,7 +305,12 @@ pub(crate) fn bind(
             }
         }
     };
-    out.answer = if body.is_empty() {
+    out.answer = if body.is_empty()
+        && out.trace.execution == "SKIPPED"
+        && !out.structured_data.rows.is_empty()
+    {
+        String::new()
+    } else if body.is_empty() {
         if out.structured_data.rows.is_empty() {
             "Нет данных по указанным условиям.".into()
         } else {

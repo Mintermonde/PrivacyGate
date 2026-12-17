@@ -67,6 +67,7 @@ pub enum Goal {
     Recommend,
     ExplainMargin,
     CustomerTotals,
+    Review,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -91,6 +92,10 @@ pub enum Claim {
     FollowUp,
     Efficiency,
     EfficiencyBasis,
+    Aging,
+    StressTest,
+    PriceMix,
+    UnitCost,
 }
 
 impl Focus {
@@ -179,6 +184,14 @@ fn validate_answer(text: &str, phase: Phase, ops: &[Operation]) -> Result<Compos
         .ok_or_else(|| anyhow!("schema_mismatch: missing relation"))?;
     let relation: Relation = serde_json::from_value(relation_val.clone())
         .map_err(|_| anyhow!("schema_mismatch: invalid relation"))?;
+    if matches!(phase, Phase::Compose(_, _, Some(Goal::Review))) {
+        ensure!(
+            ops.len() == 1
+                && relation == Relation::Verification
+                && matches!(presentation, Presentation::Steps),
+            "schema_mismatch: invalid review"
+        );
+    }
 
     let options = phase.options(ops);
     let mut fact_claims = Vec::with_capacity(ops.len());

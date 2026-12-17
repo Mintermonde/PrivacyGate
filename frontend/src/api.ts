@@ -146,6 +146,7 @@ export type Result = {
   status: "ok" | "clarify" | "unsupported" | "blocked" | "partial"
   answer: string
   structured_data: { columns: string[]; rows: string[][] }
+  sections?: { title: string; summary: string; grid: Result["structured_data"]; metrics: {kind:string;value:string;unit:string}[] }[]
   local_sources: string[]
   warnings: string[]
   clarification_required: boolean
@@ -154,6 +155,10 @@ export type Result = {
   llm?: LlmMetrics
   trace: {
     coverage?: string
+    execution?: string
+    validation?: string
+    security?: string
+    obligations?: {branch:number;operation:string;requirement:string;satisfied:boolean}[]
     categories: string[]
     intent: string
     plan: string[]

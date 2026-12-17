@@ -16,7 +16,7 @@ use std::{
 };
 use uuid::Uuid;
 
-// RC5 acceptance: 40 durable slots of 0.125 RUB, shared by both models. Never refund on failure.
+// Per-iteration acceptance: 40 durable slots of 0.125 RUB across models. Never refund on failure.
 pub(super) fn reserve(dir: &std::path::Path, body: &str) -> Result<()> {
     let b: serde_json::Value = serde_json::from_str(body)?;
     let route = match b["model"].as_str() {
@@ -28,6 +28,8 @@ pub(super) fn reserve(dir: &std::path::Path, body: &str) -> Result<()> {
     ensure!(
         body.len() <= 4096
             && body.is_ascii()
+            && b["store"] == false
+            && b["reasoning"]["effort"] == "none"
             && b["max_tokens"] == 512
             && p["only"] == json!([route])
             && p["allow_fallbacks"] == false
@@ -45,7 +47,7 @@ pub(super) fn reserve(dir: &std::path::Path, body: &str) -> Result<()> {
             Err(e) => return Err(e.into()),
         }
     }
-    bail!("RC5 budget exhausted")
+    bail!("acceptance budget exhausted")
 }
 
 const RESPONSE_LIMIT: usize = 32 * 1024;
@@ -160,10 +162,16 @@ impl MockProvider {
                         .unwrap_or_default();
                     obj.insert(format!("fact_{i}"), json!(choice));
                 }
-                obj.insert("presentation".into(), json!("SummaryFirst"));
+                let review = matches!(phase, Phase::Compose(_, _, Some(crate::Goal::Review)));
+                obj.insert(
+                    "presentation".into(),
+                    json!(if review { "Steps" } else { "SummaryFirst" }),
+                );
                 obj.insert(
                     "relation".into(),
-                    json!(if ops.len() > 1 {
+                    json!(if review {
+                        "Verification"
+                    } else if ops.len() > 1 {
                         "CompareMetrics"
                     } else {
                         "SingleSummary"
@@ -454,7 +462,8 @@ impl OpenAiCompatible {
                     .header("HTTP-Referer", "http://127.0.0.1:8787")
                     .header("X-Title", "PrivacyGate");
             }
-            if let Some(dir) = std::env::var_os("PRIVACYGATE_RC5_BUDGET")
+            if let Some(dir) = std::env::var_os("PRIVACYGATE_RC6_BUDGET")
+                .or_else(|| std::env::var_os("PRIVACYGATE_RC5_BUDGET"))
                 && let Some(payload) = body
             {
                 ensure!(

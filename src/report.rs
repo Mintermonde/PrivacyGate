@@ -11,7 +11,7 @@ use engine::{
     dialogue::{Context, resolve_turn},
     plan::{self, Branch, Obligation, Step, Unit},
 };
-use gateway::Gateway;
+use gateway::{Claim, Focus, Gateway, GatewayCallStats, Goal};
 use rust_decimal::Decimal;
 use sqlx::SqlitePool;
 use uuid::Uuid;
@@ -214,7 +214,111 @@ async fn execute(
         "COMPLETE"
     }
     .into();
-    Ok((out.trace.coverage == "COMPLETE").then_some(context))
+    if out.trace.coverage == "COMPLETE" && branches.len() == 1 {
+        let q = &branches[0].request;
+        let op = if q.semantic.recommend && q.ops.contains(&Messages) {
+            Some(Messages)
+        } else if q.semantic.explain && q.ops.contains(&Margin) && q.periods.len() == 2 {
+            Some(Margin)
+        } else if q.semantic.goals.conclusion && q.semantic.goals.share && q.ops.contains(&Debt) {
+            Some(Debt)
+        } else {
+            None
+        };
+        if let Some(op) = op {
+            review(gw, id, op, out).await;
+        }
+        return Ok(Some(context));
+    }
+    Ok(None)
+}
+
+async fn review(gw: &Gateway, id: Uuid, op: engine::Operation, out: &mut LocalAnswer) {
+    let mut stats = GatewayCallStats::default();
+    let method=gw.compose_with_goals(id,&[op],&[Goal::Review],Focus::Evidence,&mut stats).await.and_then(|candidate|{
+        let [claim]=candidate.claims.as_slice() else {anyhow::bail!("schema_mismatch")};
+        let text=match (op,*claim){
+            (Debt,Claim::Aging)=>"Проверка риска: сопоставьте сроки оплаты с датами платежей. Отделите просроченную часть долга от счетов, срок которых ещё не наступил.".to_owned(),
+            (Debt,Claim::StressTest)=>{
+                let selected=out.sections[0].metrics.iter().find(|m|m.kind=="selected_sum"&&m.unit=="₽").ok_or_else(||anyhow::anyhow!("missing measure"))?.value.parse::<Decimal>()?;
+                format!("Сценарий: если все выбранные платежи задержатся, поступления до их получения будут ниже плана на {selected:.2} ₽. Это оценка риска, а не прогноз.")
+            }
+            (Margin,Claim::PriceMix)=>"Гипотеза для проверки: изменился состав продаж. Сравните маржу одних и тех же товаров в обоих периодах при одинаковых весах.".into(),
+            (Margin,Claim::UnitCost)=>"Гипотеза для проверки: изменилась себестоимость. Сопоставьте закупочные цены одинаковых товаров на даты продаж. Текущего прайс-листа для этого недостаточно.".into(),
+            (Messages,Claim::Prevention)=>"Рекомендация: начните с самой частой причины. Сравните число повторных жалоб на 100 доставок до и после изменения процесса.".into(),
+            (Messages,Claim::FollowUp)=>"Рекомендация: свяжитесь с заявителями после решения проблемы и проверьте, сколько обращений пришлось открыть повторно.".into(),
+            _=>anyhow::bail!("unknown_predicate"),
+        };
+        Ok((*claim,text))
+    });
+    let ok = method.is_ok();
+    out.trace.validation = if ok { "VALIDATED" } else { "REJECTED" }.into();
+    out.trace.security = if stats.network_calls > 0 {
+        "TYPED_ONLY"
+    } else {
+        "LOCAL"
+    }
+    .into();
+    out.trace.decision =
+        "Проверка метода по одноразовой ссылке. Вопрос, история и показатели остаются локально."
+            .into();
+    out.trace.audit_ids = stats.audit_ids;
+    out.trace.fallback_used = !ok;
+    out.llm = LlmMetrics {
+        provider: gw.provider().to_owned(),
+        model: gw.model().to_owned(),
+        costs_rub: stats.costs_rub.iter().filter_map(|n| n.as_f64()).collect(),
+        latency_ms: stats.latency_ms,
+        prompt_tokens: stats.prompt_tokens,
+        completion_tokens: stats.completion_tokens,
+        total_tokens: stats.total_tokens,
+        network_calls: stats.network_calls,
+        attempts: stats.attempts,
+        responses: stats.responses,
+        payload_verified: ok,
+        validated: u64::from(ok),
+        failures: stats.attempts - u64::from(ok),
+        plan_valid: false,
+        answer_valid: ok,
+        fallback: !ok,
+        source: if !ok {
+            "fallback"
+        } else if gw.provider() == "mock" {
+            "mock"
+        } else {
+            "model"
+        }
+        .into(),
+    };
+    match method {
+        Ok((claim, text)) => {
+            out.trace.relation = "Verification".into();
+            out.trace.claims.push(BoundClaim {
+                fact: out
+                    .trace
+                    .operations
+                    .iter()
+                    .position(|v| v == &format!("{op:?}"))
+                    .unwrap(),
+                predicate: format!("{claim:?}"),
+                metric: None,
+                statement: text.clone(),
+            });
+            out.answer.push('\n');
+            out.answer.push_str(&text);
+            out.sections[0].summary = out.answer.clone();
+        }
+        Err(e) => {
+            let code = gateway::classify_error(&e);
+            out.trace.failure_stage = Some("Review".into());
+            out.trace.http_status = gateway::extract_http_status(&e);
+            out.trace.rejection_reason = Some(code.into());
+            out.warnings.push(format!(
+                "{} Показан локальный расчёт без предложения модели.",
+                gateway::safe_error_message(code, out.trace.http_status)
+            ));
+        }
+    }
 }
 
 fn verify(
@@ -232,6 +336,33 @@ fn verify(
         trace.unsupported.push(reason.into());
     }
     let selection = f.selection.as_ref().filter(|_| !f.incomplete);
+    if issue.is_none() && !f.rows.is_empty() {
+        if step.op == Stock && q.semantic.filtered() {
+            f.answer = format!(
+                "Найдено позиций: {}. На конец дня {}.",
+                f.matched.unwrap_or(f.rows.len()),
+                f.rows[0][0]
+            );
+        } else if q.semantic.group == Dimension::Period
+            && matches!(
+                step.op,
+                Revenue | Average | Profit | Trend | Margin | Markup
+            )
+            && !(step.op == Margin && q.semantic.explain)
+        {
+            f.answer = if f.rows.len() == 1 {
+                f.answer.lines().next().unwrap_or_default().into()
+            } else {
+                String::new()
+            };
+        } else if matches!(step.op, Margin | Revenue | Profit) && selection.is_some() {
+            f.answer = format!(
+                "Период: {}. Клиентов в рейтинге: {}.",
+                f.rows[0][0],
+                f.rows.len()
+            );
+        }
+    }
     let mut explained = false;
     let mut ratio = false;
     let mut additive = false;
@@ -308,8 +439,14 @@ fn verify(
         } else {
             "без изменений"
         };
+        let delta = f
+            .columns
+            .iter()
+            .position(|c| c.starts_with("Изменение"))
+            .map(|k| f.rows[1][k].as_str())
+            .unwrap_or("—");
         section.summary.push_str(&format!(
-            "\n{}: {direction}, с {} до {}.",
+            "\n{}: {direction}, с {} до {}. Изменение: {delta}.",
             f.columns[j], f.rows[0][j], f.rows[1][j]
         ));
         explained = true;

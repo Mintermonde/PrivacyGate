@@ -241,10 +241,30 @@ function AnswerText({ text }: { text: string }) {
   return <div aria-live="polite" className="answer-text reading">{blocks}</div>
 }
 
-function cellValue(title: string, value: string) {
-  if (!/^-?\d+(\.\d+)?$/.test(value) || !/[₽%]|^Сальдо|^Сумма$/.test(title)) return value
+function decimal(value: string) {
   const [whole, fraction] = value.split(".")
-  return whole.replace(/\B(?=(\d{3})+(?!\d))/g, "\u00a0") + (fraction ? `,${fraction}` : "") + (title.includes("%") ? " %" : " ₽")
+  return whole.replace(/\B(?=(\d{3})+(?!\d))/g, "\u00a0") + (fraction ? `,${fraction}` : "")
+}
+
+function readable(text: string) {
+  return text.replace(/\b(\d{4})-(\d\d)-(\d\d)\b/g, "$3.$2.$1")
+    .replace(/\b(\d{4})-(\d\d)\b/g, "$2.$1")
+    .replace(/(?<![\d.])-?\d+\.\d{2}(?![\d.])/g, decimal)
+    .replace(/(\d)%/g, "$1\u00a0%")
+}
+
+function cellValue(title: string, value: string) {
+  if (/^(Период|Дата|На конец дня|Изменение)/.test(title)) return readable(value)
+  if (!/^-?\d+(\.\d+)?$/.test(value)) return value
+  if (/^(Остаток|Количество|Обращений|Проведено|Потребность|К закупке)/.test(title)) return decimal(value)
+  if (!/[₽%]|сальдо|^Реализации$|^Оплаты$|^Переплата$|^Сумма$/i.test(title)) return value
+  return decimal(value) + (title.includes("%") ? "\u00a0%" : "\u00a0₽")
+}
+
+function Results({grid: {columns, rows}, label}: {grid:Result["structured_data"];label:string}) {
+  if (!columns.length) return null
+  const table = <GridTable columns={columns} rows={rows.map(row => row.map((v, i) => cellValue(columns[i], v)))} label={label} />
+  return rows.length > 30 ? <details><summary className="cursor-pointer">Все строки: {rows.length}</summary>{table}</details> : table
 }
 
 function Answer({ report, result, inspect, source, fill, origin }: Links & { report: (text: string) => void; origin?: string; result: Result; fill: (text: string) => void }) {
@@ -260,11 +280,16 @@ function Answer({ report, result, inspect, source, fill, origin }: Links & { rep
         {origin && <span className="row text-xs text-muted"><Database size={14} />{origin}</span>}
         {result.status !== "ok" && <Status value={result.status} />}
       </div>}
-      <AnswerText text={result.answer} />
+      {result.sections && result.sections.length > 1 ? result.sections.map(({title,summary,grid},i) =>
+        <section key={i} className="grid min-w-0 gap-3">
+          <h3 className="font-semibold">{title}</h3>
+          <AnswerText text={readable(summary)} />
+          <Results grid={grid} label={title} />
+        </section>) : <AnswerText text={result.sections ? readable(result.answer) : result.answer} />}
       {result.warnings.map((w, index) => <SystemMessage key={index} text={w} />)}
       {(result.clarification_required || result.status === "clarify") &&
         <Button variant="outline" onClick={() => fill(result.question)}>Уточнить вопрос</Button>}
-      {columns.length > 0 && <GridTable columns={columns} rows={rows.map(row => row.map((v, i) => cellValue(columns[i], v)))} label="Результаты" />}
+      <Results grid={result.structured_data} label="Результаты" />
       {chart && <Suspense fallback={<Loading />}><Chart title={columns[1]} rows={rows} /></Suspense>}
       {result.local_sources.length > 0 && <div className="row flex-wrap">
         <span className="text-muted">Источники:</span>
@@ -274,7 +299,7 @@ function Answer({ report, result, inspect, source, fill, origin }: Links & { rep
             <p className="text-xs">
               <strong>{result.llm.source === "local" ? (result.llm.attempts ? "Локальное уточнение" : "Локальный ответ · LLM не требовалась")
                 : result.llm.fallback ? "Локальный fallback · ответ LLM не принят"
-                : result.llm.source === "model" ? "Локальный расчёт · структура LLM · утверждения проверены"
+                : result.llm.source === "model" ? (result.trace?.validation === "VALIDATED" ? "Локальный расчёт · модель предложила способ проверки" : "Локальный расчёт · структура LLM · утверждения проверены")
                 : result.llm.source === "mock" ? "Симулятор · без LLM" : "Источник не зафиксирован"}</strong>
               {result.llm.attempts > 0 && ` · ${result.llm.provider} (${result.llm.model}) · задержка ${result.llm.latency_ms} мс · проверено ${result.llm.validated}/${result.llm.attempts} · ошибок ${result.llm.failures}`}
               {result.llm.total_tokens > 0 && ` · токены: ${result.llm.prompt_tokens} вх / ${result.llm.completion_tokens} вых`}
