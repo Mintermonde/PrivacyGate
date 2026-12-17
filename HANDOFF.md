@@ -1,17 +1,21 @@
 # RC.11 · iteration-15 · PARTIAL
 
-База `fecca2e` (с сохранённой диагностикой Astra). Релиз остаётся в статусе **PARTIAL** до независимой приёмки (закрытой серии и оценки вне синтетики); платные вызовы не выполнялись, слияние с `main` не проводилось.
+База `f749612` (предыдущая `fecca2e` / `a5d8678`). Релиз остаётся в статусе **PARTIAL** до ручной платной облачной серии и независимой приёмки (закрытой серии и оценки вне синтетики); платные вызовы не выполнялись, слияние с `main` не проводилось.
 
-- **Локализация и универсальное исправление (`src/lab/intent.rs`, `src/lab/graph.rs`):**
+- **Cloud Routing, JSON DAG & Semantic Completeness (`crates/engine`, `crates/gateway`, `src/report.rs`):**
+  - *Обычный маршрут `/api/chat/query`:* планировщик в `crates/gateway/src/cloud.rs` и `src/report.rs` переведён с legacy `ordered_indices` на самостоятельное построение ацикличного типизированного JSON DAG (`sources` + `steps` над закрытым перечнем примитивов и разрешённых операций домена `permitted_ops()`); изоляция `/api/lab/query` (`src/lab.rs`, синтетика и LPAC) сохранена без изменений.
+  - *Семантическая полнота:* в `crates/engine/src/intake.rs` и `semantic.rs` обобщённо поддержаны понятия эффективности заработка, отдачи/доходности, финансового результата (`Profit`, `Margin`) и расхождения выручки с финансовым результатом (`asks_cost`, `asks_efficiency`, `asks_financial_result`, `asks_divergence`) без привязки к конкретной тестовой фразе; аналитические уточнения (`стала ли...`, `может ли...`) не вызывают ложный `unsupported_clauses`.
+  - *Совместимость `json_object` (Polza `deepseek/deepseek-v4.1-flash-1214`) и честный `PARTIAL`:* в `PLAN_SYS`/`SYNTH_SYS` явно включены имена полей и enum для моделей без `json_schema`, добавлены `strip_json_fences`, допуск пустых `tool_calls: []`/`refusal: ""` в `provider.rs::read_completion` и бюджет `768` токенов на план (`lib.rs`) без ослабления `#[serde(deny_unknown_fields)]` и проверки плейсхолдеров. В `src/report.rs` передаются плейсхолдеры обоих периодов (`Reference*` + целевой) и при `!overall_ok` выставляется `Status::Partial` / `coverage = "PARTIAL"`.
+- **Локализация и универсальное исправление Lab (`src/lab/intent.rs`, `src/lab/graph.rs`):**
   - *Извлечение и представление семантики:* плоский перечень длинных русских фраз и неполная инструкция без явного флага `two_months` и взаимоисключающих правил направлений приводили к ложным срабатываниям `period_comparison` / `unit_profit_target_cost` на T01, T03, T04. Переведено на строгую JSON-схему (`task`, `two_months`, для `rate_scenario` — независимые `sales`/`cost` в порядке `рост`/`снижение`) без утечек параметров и без специальных обработчиков T01–T04.
   - *Планировщик и валидатор:* неструктурированный CSV `op ("," op){0,17}` при нулевом `<think>` в `extract.cpp` вызывал пропуск leaf-узлов `sales`/`cost`, смешение сценариев `change_*` и дубли. Введён JSON DAG `{"sources":[...],"steps":[...]}` с явным выбором источников и шагов при сохранении всех прежних 22 вариантов и отрицательных контролей (`Graph::validate` не ослаблен; расширен тестами некорректных JSON-графов).
-- **Проверки и сборка (`dist/v1.0.0-rc.11/`):**
-  - `PrivacyGate.exe`: `SHA256 = 5CAC4A1632B3A58CA9C21BE18B5064C24E43106F0C032EEDFFDF93A4E9CA1A2B` (`28623360` байт).
-  - `PrivacyGate-1.0.0-rc.11-x64.zip`: `SHA256 = B536353055AF15F099E8275CB43672DCC9894472D33463257F558A50477B9D4D`.
-  - Живой проход WebView2 + LPAC `qwen3:8b` + `scripts/rc11_oracle.py` (`scripts/release-smoke.ps1 -Lab`): запуски 1–3 WebView2 OK, T01–T04 `4/4` UI + Oracle PASS.
-  - Контрастные примеры (`live_contrast_lab` на живой `qwen3:8b`): `6/6` PASS до сокращения списка до 3 репрезентативных кейсов в `src/lab.rs`.
-  - Итоговая регрессия (`scripts/test.ps1` + `cargo test --locked --features "native,lab"`): `fmt`/`clippy` PASS, Rust `97` passed / `3` ignored, `native,lab` `21` passed / `3` ignored (`T01–T04 execution only PASS`), Vitest `7/7`.
-- **Блокеры:** отсутствие независимого закрытого прогона внешним тестировщиком и проверки на не-синтетических корпоративных сценариях.
+- **Проверки и актуальная сборка (`dist/v1.0.0-rc.11/`, от `f749612`):**
+  - `desktop/PrivacyGate.exe`: `SHA256 = 8AF4ABC0773C01A9798C639A4174944A55A05E988E97CE3C7557EDD77C0F0C95` (`28678656` байт).
+  - `desktop/WebView2Loader.dll`: `SHA256 = 86545B66CDB0603BC26B626FB9AD610CB6E71F28D468F5EA66DF23B03DDA96D5`.
+  - `PrivacyGate-1.0.0-rc.11-x64.zip`: `SHA256 = 45486FC7F14F912F133372758AB3F2598B916144FB9A7F64A882D474C7F60704`.
+  - *Вне репозитория и loopback:* `scripts/release-smoke.ps1` (WebView2 pass 1–3, embedded UI, ACL, mock) PASS; запуск распакованного `PrivacyGate.exe` из `%TEMP%` со сквозным `POST /api/chat/query` на loopback HTTP mock подтвердил `COVERAGE=COMPLETE`, `PLAN_OPS=Revenue,Profit,Margin`, `PLAN_VALID=True`, `ANSWER_VALID=True`, `HAS_ORDERED_INDICES=False` и отсутствие raw-текста/дат/сумм в трафике; в `cargo test` подтверждён Polza `deepseek/deepseek-v4.1-flash-1214` (`json_object`) loopback-маршрут (`rc11_desktop_polza_json_mode_efficiency_and_divergence_dag_no_false_complete`) и перевод невалидного ответа в `PARTIAL`.
+  - *Rust checks (на актуальном коде `f749612`):* `fmt`/`clippy` PASS; `engine` 34/34, `gateway` 43/43 (2 ignored), `privacygate` 21/21 (1 ignored), `native,lab` 22/22 (3 ignored).
+- **Блокеры:** отсутствует живой прогон на реальном ключе Polza.AI (`deepseek/deepseek-v4.1-flash-1214`) и независимая закрытая приёмка внешним тестировщиком.
 
 # RC.10 · iteration-14 · PARTIAL
 
