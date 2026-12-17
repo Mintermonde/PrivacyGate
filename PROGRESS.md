@@ -1,3 +1,9 @@
+# Iteration 14 · RC.10 · PARTIAL
+
+База `c4b60a4`, HEAD кода `6af4fa5`. [Барьер и доказательства](docs/RC9_PROTOTYPE.md). Экзамен: регламент и проверка первых попыток готовы, `python scripts/rc10_score.py --self-test` прошёл, закрытая серия не состоялась. Privacy: проверены синтетика и архив, допуск к рабочим данным не подтверждён. Аудит: 27 тел, 26 пар, 1 `UNKNOWN`. Desktop и portable заблокированы. Платных вызовов не было.
+
+После целевых проверок один `scripts/test.ps1`: fmt и Clippy прошли, Rust 95 успешно, 3 пропущены, Vitest 7/7 с предупреждением об отсутствии `HTMLCanvasElement.getContext`.
+
 # Iteration 13 · RC.9
 
 База `17de48f`. [Аудит](docs/POST_RC8_ROOT_CAUSE_AUDIT.md) и [разбор тестов](docs/TEST_REPRESENTATIVENESS_AUDIT.md) сохранены в `8320bb0`. Согласованы [вариант B](docs/RC9_ARCHITECTURE_PROPOSAL.md) и [независимая приёмка](docs/RC9_ACCEPTANCE_STRATEGY.md). Переход к desktop зависит от проверки изоляции и сквозного прототипа. Закрытая выборка остаётся у владельца.
