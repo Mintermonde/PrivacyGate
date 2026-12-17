@@ -216,9 +216,13 @@ pub fn inspect(q: &str) -> Result<Intent> {
 
 impl Intent {
     pub fn extract(&self, worker: &mut Worker) -> Result<String> {
-        let rule = r#"root ::= ("сравнение показателей" | "удельная прибыль и целевая себестоимость" | "отбор клиентов" | "маржинальность" | "сценарий выручка " sign " себестоимость " sign)
-sign ::= "рост" | "снижение""#;
-        let meaning=worker.ask("Извлеки намерение вопроса. Если есть изменения, назови направление для каждой меры. Прибыль на фиксированную сумму выручки называется удельной. A и B обозначают месяцы. Не вычисляй.",&self.masked,rule)?;
+        let rule = r#"root ::= "{\"task\":" (simple | scenario) ",\"two_months\":" bool "}"
+simple ::= "\"period_comparison\"" | "\"unit_profit_target_cost\"" | "\"customer_orders_debt_ranking\"" | "\"margin_only\""
+scenario ::= "\"rate_scenario\",\"sales\":\"" sign "\",\"cost\":\"" sign "\""
+sign ::= "рост" | "снижение"
+bool ::= "true" | "false""#;
+        let system = "Classify the masked Russian question into strict JSON with field two_months (true only if two distinct months A and B are both present, false if only one month A). Tasks: (1) rate_scenario: revenue (выручка) and cost (себестоимость) each rise (выше/увеличится/вырастет -> \"рост\") or fall (ниже/снизится/уменьшится -> \"снижение\") by ставку, in EITHER order (выручка then себестоимость, OR себестоимость then выручка). Bind sales strictly to выручка direction and cost strictly to себестоимость direction. (2) unit_profit_target_cost: profit per N revenue units AND/OR target cost at a given target margin ставку. (3) period_comparison: comparing raw metrics (revenue, cost, profit, margin) across A and B. (4) customer_orders_debt_ranking: client thresholds on orders/debt, ratio sorting, top limit, count, sum. (5) margin_only: single-month margin percentage only. JSON only.";
+        let meaning = worker.ask(system, &self.masked, rule)?;
         let sign = |v: Decimal| {
             if v > Decimal::ZERO {
                 "рост"
@@ -226,19 +230,28 @@ sign ::= "рост" | "снижение""#;
                 "снижение"
             }
         };
+        let two_months = self.months.len() == 2;
         let expected = match self.goal {
-            Goal::Unit { .. } => "удельная прибыль и целевая себестоимость".into(),
-            Goal::Customers { .. } => "отбор клиентов".into(),
-            Goal::Compare => "сравнение показателей".into(),
-            Goal::Margin => "маржинальность".into(),
+            Goal::Unit { .. } => {
+                format!(r#"{{"task":"unit_profit_target_cost","two_months":{two_months}}}"#)
+            }
+            Goal::Customers { .. } => {
+                format!(r#"{{"task":"customer_orders_debt_ranking","two_months":{two_months}}}"#)
+            }
+            Goal::Compare => {
+                format!(r#"{{"task":"period_comparison","two_months":{two_months}}}"#)
+            }
+            Goal::Margin => {
+                format!(r#"{{"task":"margin_only","two_months":{two_months}}}"#)
+            }
             Goal::Scenario { sales, cost } => format!(
-                "сценарий выручка {} себестоимость {}",
+                r#"{{"task":"rate_scenario","sales":"{}","cost":"{}","two_months":{two_months}}}"#,
                 sign(sales),
                 sign(cost)
             ),
         };
         ensure!(meaning == expected, "intent mismatch");
-        Ok(format!("{meaning}. {}", self.masked))
+        Ok(format!("{meaning} {}", self.masked))
     }
 }
 

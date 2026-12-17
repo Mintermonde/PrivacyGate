@@ -213,6 +213,91 @@ fn run(task: Intent, today: String, cancel: Arc<AtomicBool>) -> Result<Report> {
     Ok(report)
 }
 
+#[cfg(all(test, feature = "lab"))]
+#[test]
+#[ignore]
+fn diagnose_lab() -> Result<()> {
+    let path = std::env::current_dir()?
+        .join(".private")
+        .join(format!("lab-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&path)?;
+    let dir = Run(path);
+    let mut worker = Worker::start(&dir)?;
+    for q in include_str!("../frontend/src/Lab.tsx")
+        .split("<li>")
+        .skip(1)
+    {
+        let task = intent::inspect(q.split("</li>").next().unwrap())?;
+        if let Ok(meaning) = task.extract(&mut worker) {
+            if let Err(e) = graph::Graph::plan(&task, &meaning, &mut worker) {
+                eprintln!(
+                    "validation={:?}",
+                    [
+                        "duplicate",
+                        "wrong operands",
+                        "missing or unused dependency"
+                    ]
+                    .iter()
+                    .position(|v| *v == e.to_string())
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "lab"))]
+#[test]
+#[ignore]
+fn live_contrast_lab() -> Result<()> {
+    let bytes = fixture()?;
+    let path = std::env::current_dir()?
+        .join(".private")
+        .join(format!("lab-contrast-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&path)?;
+    let dir = Run(path);
+    let mut worker = Worker::start(&dir)?;
+    let db_path = dir.0.join("fixture.sqlite");
+    fs::write(&db_path, bytes)?;
+    let rt = tokio::runtime::Runtime::new()?;
+    let (db, _) = rt.block_on(crate::data::open(&db_path, "2026-12-01".parse()?))?;
+
+    let contrast_cases = [
+        (
+            "C1_unit_500",
+            "Сопоставь прибыль на 500 рублей выручки за март и август. Вычисли себестоимость при маржинальности 25% для обоих месяцев.",
+        ),
+        (
+            "C3_scenario_cost_up_rev_down",
+            "В мае себестоимость выше на 15%, а выручка ниже на 7%. Покажи прибыль и маржинальность.",
+        ),
+        ("C6_margin_single", "Вычисли маржинальность за июнь"),
+    ];
+    let mut passed = 0usize;
+    for (id, q) in contrast_cases {
+        let task = intent::inspect(q)?;
+        let meaning = task.extract(&mut worker)?;
+        let dag = graph::Graph::plan(&task, &meaning, &mut worker)?;
+        let mut rep = rt.block_on(dag.execute(&task, &db, "2026-12-01"))?;
+        let concl = synthesize(&mut worker, &task, &rep)?;
+        rep.answer = format!("{} {}", rep.note, concl).trim().into();
+        rep.status = "ok";
+        assert!(
+            !rep.rows.is_empty() && !rep.answer.is_empty(),
+            "{id} empty output"
+        );
+        eprintln!(
+            "CONTRAST {id}: rows={} cols={:?}",
+            rep.rows.len(),
+            rep.columns
+        );
+        passed += 1;
+    }
+    rt.block_on(db.close());
+    assert_eq!(passed, contrast_cases.len());
+    Ok(())
+}
+
 pub async fn query(
     axum::extract::State(app): axum::extract::State<crate::Shared>,
     headers: HeaderMap,

@@ -96,6 +96,63 @@ impl Worker {
         let pipe = self.process.stdin.as_mut().context("pipe")?;
         writeln!(pipe, "{message}\n{system}\n{}", grammar.replace('\n', "\t"))?;
         pipe.flush()?;
-        self.read()
+        let reply = self.read()?;
+        #[cfg(test)]
+        if grammar.contains("sign ::=") {
+            eprintln!(
+                "intent index={:?} signs=({:?},{:?})",
+                [
+                    "period_comparison",
+                    "unit_profit_target_cost",
+                    "customer_orders_debt_ranking",
+                    "margin_only",
+                    "rate_scenario"
+                ]
+                .iter()
+                .position(|v| reply.contains(v)),
+                reply.contains(r#""sales":"рост""#),
+                reply.contains(r#""cost":"рост""#)
+            );
+        } else if grammar.contains("src ::=") {
+            #[derive(serde::Deserialize)]
+            struct P {
+                sources: Vec<String>,
+                steps: Vec<String>,
+            }
+            if let Ok(p) = serde_json::from_str::<P>(&reply) {
+                let ids: Vec<_> = p
+                    .sources
+                    .into_iter()
+                    .chain(p.steps)
+                    .map(|s| {
+                        [
+                            "sales",
+                            "cost",
+                            "profit",
+                            "margin",
+                            "compare",
+                            "target_cost",
+                            "scaled_profit",
+                            "orders",
+                            "debt",
+                            "intersect",
+                            "count",
+                            "ratio",
+                            "rank",
+                            "top",
+                            "sum",
+                            "change_sales",
+                            "change_cost",
+                            "cost_share",
+                            "complement",
+                        ]
+                        .iter()
+                        .position(|v| Some(*v) == s.split('(').next())
+                    })
+                    .collect();
+                eprintln!("node IDs={ids:?}");
+            }
+        }
+        Ok(reply)
     }
 }

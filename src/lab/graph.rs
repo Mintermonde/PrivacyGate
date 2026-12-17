@@ -12,7 +12,7 @@ use rust_decimal::Decimal;
 use sqlx::SqlitePool;
 use std::collections::{BTreeMap, BTreeSet};
 
-const CATALOG: &str = "Build a minimal computation DAG. Return comma-separated nodes including every input as a separate node. Use each node once. Apply operations independently to all periods. sales reads revenue; cost reads linked line cost; change_sales(sales) and change_cost(cost) apply respective scenario rates, preserving actuals. profit(R-C) subtracts cost from revenue. margin(profit/R) is a percentage. Alternative: cost_share(C/R), complement(cost_share) subtracts from 100. R and C denote sales and cost or their changed nodes for scenarios. scaled_profit(profit/R) multiplies the ratio by requested unit. target_cost(sales) uses a target margin at fixed sales. compare calculates differences for all requested columns, required for two months. orders reads customer order totals above threshold; debt reads current net balances above threshold; intersect(orders+debt) joins by customer; count(intersect) counts before limit; ratio(debt/orders) uses intersect; rank(ratio) sorts descending; top(rank) takes N; sum(top) totals their debt. Do not mix customer and financial operations.";
+const CATALOG: &str = "Plan a minimal JSON DAG {\"sources\":[...],\"steps\":[...]} with NO duplicates, NO unused nodes, and NO cross-domain nodes. `sources` (DB reads ONLY): `sales`, `cost` for financial tasks; `orders`, `debt` for customer_orders_debt_ranking. Financial `steps`: (1) If task=rate_scenario: `change_sales(sales)`, `change_cost(cost)`, `profit(change_sales-change_cost)`, `margin(profit/change_sales)`. (2) If task=unit_profit_target_cost: `profit(sales-cost)`, `scaled_profit(profit/sales)`, `target_cost(sales)`, then `compare` iff two_months=true (note: target profitability is a fixed input rate here, not a separate output node). (3) If task=period_comparison or margin_only: `profit(sales-cost)`, `margin(profit/sales)` [or `cost_share(cost/sales),complement(cost_share)`], then `compare` iff two_months=true. Customer `steps` (`customer_orders_debt_ranking` ONLY): `intersect(orders+debt)`, `count(intersect)` (before limit), `ratio(debt/orders)`, `rank(ratio)`, `top(rank)`, `sum(top)`. Close JSON right after the final required step.";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -43,16 +43,37 @@ pub struct Graph(Vec<Op>);
 
 impl Graph {
     pub fn plan(input: &Intent, meaning: &str, worker: &mut Worker) -> Result<Self> {
-        let grammar = r#"root ::= op ("," op){0,17}
-op ::= "sales" | "cost" | "change_sales(sales)" | "change_cost(cost)" | "profit(" base "-" base ")" | "margin(profit/" base ")" | "cost_share(" base "/" base ")" | "complement(cost_share)" | "scaled_profit(profit/" base ")" | "target_cost(" base ")" | "compare" | "orders" | "debt" | "intersect(orders+debt)" | "count(intersect)" | "ratio(debt/orders)" | "ratio(orders/debt)" | "rank(ratio)" | "rank(debt)" | "top(rank)" | "sum(top)" | "sum(intersect)"
+        let grammar = r#"root ::= "{\"sources\":[" src ("," src){0,3} "],\"steps\":[" step ("," step){0,11} "]}"
+src ::= "\"sales\"" | "\"cost\"" | "\"orders\"" | "\"debt\""
+step ::= "\"profit(" base "-" base ")\"" | "\"margin(profit/" base ")\"" | "\"cost_share(" base "/" base ")\"" | "\"complement(cost_share)\"" | "\"scaled_profit(profit/" base ")\"" | "\"target_cost(" base ")\"" | "\"compare\"" | "\"change_sales(sales)\"" | "\"change_cost(cost)\"" | "\"intersect(orders+debt)\"" | "\"count(intersect)\"" | "\"ratio(debt/orders)\"" | "\"ratio(orders/debt)\"" | "\"rank(ratio)\"" | "\"rank(debt)\"" | "\"top(rank)\"" | "\"sum(top)\"" | "\"sum(intersect)\""
 base ::= "sales" | "cost" | "change_sales" | "change_cost""#;
         let raw = worker.ask(CATALOG, meaning, grammar)?;
         Self::validate(input, &raw)
     }
 
     fn validate(input: &Intent, raw: &str) -> Result<Self> {
-        let nodes: Vec<Op> = raw
-            .split(',')
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct PlanJson {
+            sources: Vec<String>,
+            steps: Vec<String>,
+        }
+        let raw_nodes: Vec<String> = if raw.trim_start().starts_with('{') {
+            let parsed: PlanJson = serde_json::from_str(raw.trim())?;
+            ensure!(!parsed.sources.is_empty(), "missing sources");
+            ensure!(
+                parsed
+                    .sources
+                    .iter()
+                    .all(|s| matches!(s.as_str(), "sales" | "cost" | "orders" | "debt")),
+                "invalid source"
+            );
+            parsed.sources.into_iter().chain(parsed.steps).collect()
+        } else {
+            raw.split(',').map(str::to_owned).collect()
+        };
+        let nodes: Vec<Op> = raw_nodes
+            .iter()
             .map(|s| {
                 serde_json::from_value(serde_json::Value::String(
                     s.split('(').next().unwrap_or_default().into(),
@@ -66,7 +87,7 @@ base ::= "sales" | "cost" | "change_sales" | "change_cost""#;
         } else {
             ("sales", "cost")
         };
-        for (node, text) in nodes.iter().zip(raw.split(',')) {
+        for (node, text) in nodes.iter().zip(raw_nodes.iter()) {
             let args = match node {
                 Sales | Cost | Compare | Orders | Debt => String::new(),
                 Profit => format!("({rev}-{expense})"),
@@ -404,5 +425,26 @@ mod tests {
         )
         .unwrap();
         assert_ne!(a.0, b.0);
+        assert!(
+            Graph::validate(
+                &t,
+                r#"{"sources":["sales","cost"],"steps":["profit(sales-cost)","margin(profit/sales)"]}"#,
+            )
+            .is_ok()
+        );
+        for bad_json in [
+            r#"{"sources":[],"steps":["profit(sales-cost)"]}"#,
+            r#"{"sources":["profit(sales-cost)"],"steps":["margin(profit/sales)"]}"#,
+            r#"{"sources":["sales","sales"],"steps":["profit(sales-cost)","margin(profit/sales)"]}"#,
+            r#"{"sources":["sales","cost"],"steps":["profit(sales-cost)","margin(profit/cost)"]}"#,
+            r#"{"sources":["sales","cost"],"steps":["profit(sales-cost)","margin(profit/sales)","compare"]}"#,
+            r#"{"sources":["orders","debt"],"steps":["intersect(orders+debt)"]}"#,
+            r#"{"sources":["sales","cost"],"steps":["profit(sales-cost)","margin(profit/sales)"],"extra":[]}"#,
+        ] {
+            assert!(
+                Graph::validate(&t, bad_json).is_err(),
+                "accepted bad JSON: {bad_json}"
+            );
+        }
     }
 }
