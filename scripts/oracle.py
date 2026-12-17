@@ -300,6 +300,106 @@ def oracle_payroll(con: sqlite3.Connection, month_from: str, month_to: str) -> d
     }
 
 
+def oracle_purchase_price_audit(con: sqlite3.Connection, date_from: str, date_to: str) -> dict[str, Any]:
+    r_act = active_sql(con, "Document_РеализацияТоваровУслуг", "r")
+    o_act = active_sql(con, "Document_ЗаказКлиента", "o")
+    rows = con.execute(
+        f"""
+        SELECT CAST(i.Ref_Key AS TEXT), i.ЦенаЗакупки
+        FROM Document_РеализацияТоваровУслуг r
+        JOIN Document_ЗаказКлиента o ON o.Ref_Key = r.ЗаказКлиента_Key
+        JOIN Document_ЗаказКлиента_Товары l ON l.Ref_Key = o.Ref_Key
+        JOIN Catalog_Номенклатура i ON i.Ref_Key = l.Номенклатура_Key
+        WHERE substr(r.Date, 1, 10) BETWEEN ? AND ?
+          {r_act} {o_act}
+        """,
+        (date_from, date_to),
+    ).fetchall()
+    null_lines = 0
+    zero_lines = 0
+    valid_lines = 0
+    null_skus: set[str] = set()
+    zero_skus: set[str] = set()
+    for sku, price in rows:
+        if price is None or str(price).strip() == "":
+            null_lines += 1
+            null_skus.add(sku)
+        else:
+            p = d(price)
+            if p <= Decimal("0"):
+                zero_lines += 1
+                zero_skus.add(sku)
+            else:
+                valid_lines += 1
+    return {
+        "total_lines": len(rows),
+        "null_lines": null_lines,
+        "null_skus": len(null_skus),
+        "zero_lines": zero_lines,
+        "zero_skus": len(zero_skus),
+        "valid_lines": valid_lines,
+    }
+
+
+def oracle_customer_orders_debt_join(
+    con: sqlite3.Connection,
+    as_of: str,
+    date_from: str,
+    date_to: str,
+    min_orders: Decimal | None = None,
+    min_debt: Decimal | None = None,
+) -> list[dict[str, Any]]:
+    o_act = active_sql(con, "Document_ЗаказКлиента", "o")
+    ord_rows = con.execute(
+        f"""
+        SELECT CAST(o.Контрагент_Key AS TEXT), CAST(o.СуммаДокумента AS TEXT)
+        FROM Document_ЗаказКлиента o
+        WHERE substr(o.Date, 1, 10) BETWEEN ? AND ? {o_act}
+        """,
+        (date_from, date_to),
+    ).fetchall()
+    orders_by_party: dict[str, Decimal] = {}
+    for cid, amt in ord_rows:
+        orders_by_party[cid] = orders_by_party.get(cid, Decimal("0")) + d(amt)
+
+    debt_info = oracle_debt_ledger(con, as_of)
+    debt_by_party = {cid: amt for cid, amt in debt_info["items"]}
+
+    joined = []
+    for cid, ord_sum in orders_by_party.items():
+        debt_sum = debt_by_party.get(cid, Decimal("0"))
+        if debt_sum <= Decimal("0"):
+            continue
+        if min_orders is not None and ord_sum <= min_orders:
+            continue
+        if min_debt is not None and debt_sum <= min_debt:
+            continue
+        joined.append({"cid": cid, "orders": q2(ord_sum), "debt": q2(debt_sum)})
+    joined.sort(key=lambda x: (-x["debt"], -x["orders"], x["cid"]))
+    return joined
+
+
+def oracle_cost_structure_counterfactual(
+    con: sqlite3.Connection, target_from: str, target_to: str, ref_from: str, ref_to: str
+) -> dict[str, Any]:
+    target = oracle_sales_metrics(con, target_from, target_to)
+    ref = oracle_sales_metrics(con, ref_from, ref_to)
+    if ref["revenue_exact"] <= Decimal("0"):
+        return {"ok": False}
+    cost_ratio = ref["cost_exact"] / ref["revenue_exact"]
+    margin_ratio = ref["profit_exact"] / ref["revenue_exact"]
+    hyp_cost = q2(target["revenue_exact"] * cost_ratio)
+    hyp_profit = q2(target["revenue_exact"] * margin_ratio)
+    return {
+        "ok": True,
+        "hyp_cost": hyp_cost,
+        "hyp_profit": hyp_profit,
+        "target_rev": target["revenue"],
+        "cost_delta": q2(hyp_cost - target["cost_exact"]),
+        "profit_delta": q2(hyp_profit - target["profit_exact"]),
+    }
+
+
 def build_synthetic_db(path: str, seed: int = 20261217) -> None:
     if os.path.exists(path):
         os.remove(path)
@@ -606,6 +706,34 @@ def run_synthetic_oracle_suite(db_path: str) -> dict[str, Any]:
     for m in range(1, 9):
         o_m = oracle_orders_metrics(con, f"2026-{m:02d}-01", f"2026-{m:02d}-31")
         check(f"orders_month_{m:02d}_distinct_le_count", lambda om=o_m: om["distinct_customers"] <= om["count"] and om["count"] >= 9)
+
+    # 55..63: RC.8 invariants (35% repayment, dual-threshold Orders+Debt join, cost structure counterfactual, NULL vs 0 purchase prices)
+    scen35 = oracle_scenario_repayment(d_pop["items"], Decimal("0.35"))
+    check("rc8_repayment_35pct_identity", lambda: scen35["expected_payment_sum"] + scen35["remaining_sum"] == scen35["base_sum"])
+    cf_struct = oracle_cost_structure_counterfactual(con, "2026-09-01", "2026-09-30", "2026-08-01", "2026-08-31")
+    check("rc8_cost_structure_counterfactual_adds_to_rev", lambda: cf_struct["ok"] and abs((cf_struct["hyp_cost"] + cf_struct["hyp_profit"]) - cf_struct["target_rev"]) <= Decimal("0.01"))
+    j_both = oracle_customer_orders_debt_join(con, "2026-12-01", "2026-01-01", "2026-11-30", Decimal("1000"), Decimal("1000"))
+    j_strict = oracle_customer_orders_debt_join(con, "2026-12-01", "2026-01-01", "2026-11-30", Decimal("20000"), Decimal("100000"))
+    check("rc8_dual_threshold_join_subset", lambda: len(j_strict) <= len(j_both))
+    audit_sep = oracle_purchase_price_audit(con, "2026-09-01", "2026-09-30")
+    check("rc8_valid_purchase_prices_clean", lambda: audit_sep["null_lines"] == 0 and audit_sep["zero_lines"] == 0 and audit_sep["valid_lines"] > 0)
+
+    con_mem = sqlite3.connect(":memory:")
+    con_mem.executescript(
+        """
+        CREATE TABLE Catalog_Номенклатура (Ref_Key TEXT, ЦенаЗакупки TEXT);
+        CREATE TABLE Document_ЗаказКлиента (Ref_Key TEXT, Posted INT, DeletionMark INT);
+        CREATE TABLE Document_ЗаказКлиента_Товары (Ref_Key TEXT, Номенклатура_Key TEXT);
+        CREATE TABLE Document_РеализацияТоваровУслуг (Ref_Key TEXT, ЗаказКлиента_Key TEXT, Date TEXT, Posted INT, DeletionMark INT);
+        INSERT INTO Catalog_Номенклатура VALUES ('n1', NULL), ('z1', '0'), ('v1', '100');
+        INSERT INTO Document_ЗаказКлиента VALUES ('o1', 1, 0);
+        INSERT INTO Document_ЗаказКлиента_Товары VALUES ('o1', 'n1'), ('o1', 'z1'), ('o1', 'v1');
+        INSERT INTO Document_РеализацияТоваровУслуг VALUES ('r1', 'o1', '2026-10-10', 1, 0);
+        """
+    )
+    audit_mix = oracle_purchase_price_audit(con_mem, "2026-10-01", "2026-10-31")
+    con_mem.close()
+    check("rc8_null_vs_zero_purchase_price_distinction", lambda: audit_mix["null_lines"] == 1 and audit_mix["zero_lines"] == 1 and audit_mix["valid_lines"] == 1)
 
     con.close()
     passed = sum(1 for r in results if r["ok"])

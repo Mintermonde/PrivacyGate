@@ -385,38 +385,45 @@ pub(crate) fn refine(q: &mut Request) {
             .nth(48)
             .map_or(0, |(i, _)| i);
         let ctx_win = &bound_source[win_start..m0.start()];
-        let target = if ctx_win.contains("долг")
-            || ctx_win.contains("задолж")
-            || ctx_win.contains("должн")
-        {
-            MetricTarget::Debt
-        } else if ctx_win.contains("заказ") {
-            if (suffix == "шт" || suffix.starts_with("единиц") || (suffix.is_empty() && scale == 1))
-                && ctx_win.contains("числ")
-                || ctx_win.contains("количеств")
-                || ctx_win.contains("заказов") && suffix.is_empty() && scale == 1
-            {
-                MetricTarget::OrdersCount
-            } else {
-                MetricTarget::OrdersSum
-            }
-        } else if ctx_win.contains("остат")
-            || ctx_win.contains("склад")
-            || ctx_win.contains("товар")
-            || suffix == "шт"
-            || suffix.starts_with("единиц")
-        {
-            MetricTarget::StockQty
-        } else if ctx_win.contains("выруч") {
-            MetricTarget::Revenue
-        } else if ctx_win.contains("прибыл") {
-            MetricTarget::Profit
-        } else if ctx_win.contains("марж") || ctx_win.contains("рентаб") || suffix == "%"
-        {
-            MetricTarget::Margin
-        } else {
-            MetricTarget::Default
-        };
+        let last_pos = |needles: &[&str]| needles.iter().filter_map(|n| ctx_win.rfind(n)).max();
+        let candidates = [
+            (last_pos(&["долг", "задолж", "должн"]), MetricTarget::Debt),
+            (
+                last_pos(&["заказ"]),
+                if (suffix == "шт"
+                    || suffix.starts_with("единиц")
+                    || (suffix.is_empty() && scale == 1))
+                    && ctx_win.contains("числ")
+                    || ctx_win.contains("количеств")
+                    || ctx_win.contains("заказов") && suffix.is_empty() && scale == 1
+                {
+                    MetricTarget::OrdersCount
+                } else {
+                    MetricTarget::OrdersSum
+                },
+            ),
+            (
+                last_pos(&["остат", "склад", "товар"]),
+                MetricTarget::StockQty,
+            ),
+            (last_pos(&["выруч"]), MetricTarget::Revenue),
+            (last_pos(&["прибыл"]), MetricTarget::Profit),
+            (last_pos(&["марж", "рентаб"]), MetricTarget::Margin),
+        ];
+        let target = candidates
+            .into_iter()
+            .filter_map(|(pos, t)| pos.map(|p| (p, t)))
+            .max_by_key(|(p, _)| *p)
+            .map(|(_, t)| t)
+            .unwrap_or_else(|| {
+                if suffix == "шт" || suffix.starts_with("единиц") {
+                    MetricTarget::StockQty
+                } else if suffix == "%" {
+                    MetricTarget::Margin
+                } else {
+                    MetricTarget::Default
+                }
+            });
         let unit_bad = match target {
             MetricTarget::StockQty | MetricTarget::OrdersCount => {
                 suffix.starts_with("руб") || suffix == "₽" || suffix == "%"
@@ -888,16 +895,28 @@ fn extract_scenarios_and_ratios(q: &mut Request) {
     }
 
     let is_debt_scenario = (q.ops.contains(&Debt)
-        || has(&["долг", "задолж", "должни", "перечисл", "погас", "верн"]))
+        || has(&[
+            "долг",
+            "задолж",
+            "должни",
+            "дебитор",
+            "перечисл",
+            "погас",
+            "верн",
+            "возврат",
+        ]))
         && has(&[
             "если",
             "погас",
+            "погашен",
             "верн",
+            "возврат",
             "перечисл",
             "четверт",
             "половин",
             "треть",
             "ожида",
+            "поступ",
             "допустим",
             "предполож",
         ]);

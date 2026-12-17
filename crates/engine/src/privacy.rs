@@ -112,6 +112,11 @@ impl fmt::Debug for ScopeFingerprint {
 
 impl ScopeFingerprint {
     pub fn new(op: Operation, q: &Request) -> Self {
+        let periods = if op == Operation::Debt && q.periods.is_empty() {
+            vec![("0001-01-01".into(), q.today.to_string())]
+        } else {
+            q.periods.clone()
+        };
         Self {
             op,
             org: q.org.clone(),
@@ -120,7 +125,7 @@ impl ScopeFingerprint {
             order: q.order.clone(),
             product: q.product.clone(),
             group: q.group.clone(),
-            periods: q.periods.clone(),
+            periods,
         }
     }
 
