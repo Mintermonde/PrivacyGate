@@ -247,6 +247,7 @@ mod tests {
         .await
         .unwrap();
         let app = Arc::new(App {
+            dialogues: Default::default(),
             gateway: tokio::sync::RwLock::new(gw),
             saved: Default::default(),
             store: crate::profiles::Store(dir.join("providers.dpapi")),

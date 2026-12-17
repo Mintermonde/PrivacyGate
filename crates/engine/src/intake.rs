@@ -481,12 +481,12 @@ fn unsupported_clauses(s: &str, ops: &[Operation]) -> Vec<String> {
     found
 }
 
-fn parse_limit(text: &str) -> Option<usize> {
+pub(crate) fn parse_limit(text: &str) -> Option<usize> {
     static LIMIT: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?:топ|первые|первых|top)[ -]?([0-9]{1,3})\b").unwrap());
     static RANK_LIMIT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"\b([0-9]{1,3}|один|одна|два|две|три|четыре|пять|шесть|семь|восемь|девять|десять)\s+(?:крупнейш\w*|наибольш\w*|самых\s+(?:крупн|больш)\w*|клиентов|покупателей|контрагентов|должник\w*|лидер\w*|позици\w*)\b",
+            r"\b([0-9]{1,3}|один|одна|два|две|три|четыре|пять|шесть|семь|восемь|девять|десять)\s+(?:крупнейш\w*|наибольш\w*|наименьш\w*|самых\s+(?:крупн|больш|прибыльн)\w*|клиентов|покупателей|контрагентов|должник\w*|лидер\w*|позици\w*)\b",
         )
         .unwrap()
     });
@@ -511,6 +511,21 @@ fn parse_limit(text: &str) -> Option<usize> {
             _ => s.parse().ok(),
         }
     };
+    static CASES: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b(двух|трех|четырех|пяти|шести|семи|восьми|девяти|десяти)\b").unwrap()
+    });
+    let text = CASES.replace_all(text, |c: &regex::Captures| match &c[1] {
+        "двух" => "2",
+        "трех" => "3",
+        "четырех" => "4",
+        "пяти" => "5",
+        "шести" => "6",
+        "семи" => "7",
+        "восьми" => "8",
+        "девяти" => "9",
+        _ => "10",
+    });
+    let text = text.as_ref();
     LIMIT
         .captures(text)
         .or_else(|| WORD_LIMIT.captures(text))

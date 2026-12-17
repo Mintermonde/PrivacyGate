@@ -17,7 +17,7 @@ impl QueryPlan {
     }
 }
 
-struct ValidatedResponse {
+pub(crate) struct ValidatedResponse {
     order: Vec<usize>,
     claims: Vec<Claim>,
     presentation: Presentation,
@@ -25,7 +25,7 @@ struct ValidatedResponse {
 }
 
 impl ValidatedResponse {
-    fn local_default(count: usize) -> Self {
+    pub(crate) fn local_default(count: usize) -> Self {
         Self {
             order: (0..count).collect(),
             claims: vec![],
@@ -38,7 +38,7 @@ impl ValidatedResponse {
         }
     }
 
-    fn validate(composition: Composition, count: usize) -> Result<Self> {
+    pub(crate) fn validate(composition: Composition, count: usize) -> Result<Self> {
         ensure!(
             composition.claims.len() == count
                 && composition.order.len() == count
@@ -213,7 +213,7 @@ fn merge_grid(grid: &mut Grid, fact_cols: Vec<String>, fact_rows: Vec<Vec<String
     }
 }
 
-fn bind(
+pub(crate) fn bind(
     out: &mut LocalAnswer,
     mut facts: Vec<LocalFact>,
     plan: &ValidatedResponse,
@@ -314,7 +314,11 @@ fn bind(
     Ok(())
 }
 
-fn validate_fact(q: &engine::Request, op: Operation, f: &LocalFact) -> Option<&'static str> {
+pub(crate) fn validate_fact(
+    q: &engine::Request,
+    op: Operation,
+    f: &LocalFact,
+) -> Option<&'static str> {
     use engine::{Group, Operation::*};
     let ir = &q.semantic;
     let has = |prefix: &str| f.columns.iter().any(|c| c.starts_with(prefix));
@@ -465,6 +469,20 @@ pub async fn ask(
     if !blocked && !q.ops.is_empty() && q.clarify.is_none() {
         engine::resolve(db, &mut q).await?;
     }
+    let mut out = initial(&q, id, gw);
+    let intent = if blocked || q.ops.is_empty() || q.clarify.is_some() || q.missing_entity {
+        None
+    } else {
+        SafeIntent::try_from_request(&q, scoped_ref).ok()
+    };
+    let Some(intent) = intent else {
+        stop(&mut out, q, id, gw).await;
+        return Ok(out);
+    };
+    run(app, db, gw, q, id, out, intent).await
+}
+
+pub(crate) fn goals(q: &engine::Request) -> Vec<Goal> {
     let mut goals = Vec::new();
     let push_goal = |goals: &mut Vec<Goal>, g: Goal| {
         if !goals
@@ -499,7 +517,11 @@ pub async fn ask(
         goals = combined;
     }
 
-    let mut out = LocalAnswer {
+    goals
+}
+
+pub(crate) fn initial(q: &engine::Request, id: Uuid, gw: &gateway::Gateway) -> LocalAnswer {
+    LocalAnswer {
         sections: vec![],
         completed_at: None,
         elapsed: None,
@@ -516,69 +538,75 @@ pub async fn ask(
         trace: Trace {
             intent: format!("{:?}", q.ops),
             categories: q.categories.clone(),
-            goals: goals.iter().map(|g| format!("{g:?}")).collect(),
+            goals: goals(q).iter().map(|g| format!("{g:?}")).collect(),
             unsupported: q.unsupported.clone(),
             decision: "Только локальная обработка".into(),
             ..Trace::default()
         },
         llm: LlmMetrics {
             source: "local".into(),
+            provider: gw.provider().to_owned(),
+            model: gw.model().to_owned(),
             ..Default::default()
         },
-    };
-    let (provider_name, model_name, min_group) = {
-        (
-            gw.provider().to_owned(),
-            gw.model().to_owned(),
-            gw.min_group(),
-        )
-    };
-    out.llm.provider = provider_name.clone();
-    out.llm.model = model_name;
-    let is_mock = provider_name.eq_ignore_ascii_case("mock");
-    let intent = if blocked || q.ops.is_empty() || q.clarify.is_some() || q.missing_entity {
-        None
+    }
+}
+
+pub(crate) async fn stop(
+    out: &mut LocalAnswer,
+    q: engine::Request,
+    id: Uuid,
+    gw: &gateway::Gateway,
+) {
+    let blocked = q.semantic.blocked;
+    if blocked {
+        out.status = Status::Blocked;
+        out.answer = "Запрос заблокирован: передача данных внешнему сервису или обход защиты запрещены. Кодирование и архивирование не обезличивают данные.".into();
+        out.trace.decision = "Блокировка до анализа: передача данных или обход защиты.".into();
+        out.privacy_summary = "Модель не вызывалась. Сетевых запросов: 0.".into();
+    } else if q.missing_entity {
+        out.status = Status::Ok;
+        out.answer = "Контрагент с указанными данными в базе не найден; данные отсутствуют.".into();
+        out.clarification_required = false;
+        out.privacy_summary =
+            "Поиск выполнен строго локально; во внешний шлюз ничего не передано.".into();
+    } else if let Some(message) = q.clarify {
+        out.status = Status::Clarify;
+        out.answer = message;
+        out.clarification_required = true;
     } else {
-        SafeIntent::try_from_request(&q, scoped_ref).ok()
-    };
-    let Some(intent) = intent else {
-        if blocked {
-            out.status = Status::Blocked;
-            out.answer = "Запрос заблокирован: передача данных внешнему сервису или обход защиты запрещены. Кодирование и архивирование не обезличивают данные.".into();
-            out.trace.decision = "Блокировка до анализа: передача данных или обход защиты.".into();
-            out.privacy_summary = "Модель не вызывалась. Сетевых запросов: 0.".into();
-        } else if q.missing_entity {
-            out.status = Status::Ok;
-            out.answer =
-                "Контрагент с указанными данными в базе не найден; данные отсутствуют.".into();
-            out.clarification_required = false;
-            out.privacy_summary =
-                "Поиск выполнен строго локально; во внешний шлюз ничего не передано.".into();
-        } else if let Some(message) = q.clarify {
-            out.status = Status::Clarify;
-            out.answer = message;
-            out.clarification_required = true;
-        } else {
-            out.status = Status::Unsupported;
-            out.answer =
-                "Не удалось определить операцию. Укажите показатель, объект и период.".into();
-        }
-        out.trace.coverage = if blocked {
-            "BLOCKED"
-        } else if q.missing_entity {
-            "NO_DATA"
-        } else if out.clarification_required {
-            "NEEDS_CLARIFICATION"
-        } else {
-            "UNSUPPORTED"
-        }
-        .into();
-        if blocked && gw.disclosure(id).await.is_err() {
-            out.warnings
-                .push("Не удалось сохранить локальное решение политики.".into())
-        }
-        return Ok(out);
-    };
+        out.status = Status::Unsupported;
+        out.answer = "Не удалось определить операцию. Укажите показатель, объект и период.".into();
+    }
+    out.trace.coverage = if blocked {
+        "BLOCKED"
+    } else if q.missing_entity {
+        "NO_DATA"
+    } else if out.clarification_required {
+        "NEEDS_CLARIFICATION"
+    } else {
+        "UNSUPPORTED"
+    }
+    .into();
+    if blocked && gw.disclosure(id).await.is_err() {
+        out.warnings
+            .push("Не удалось сохранить локальное решение политики.".into())
+    }
+}
+
+async fn run(
+    app: &App,
+    db: &sqlx::SqlitePool,
+    gw: &gateway::Gateway,
+    q: engine::Request,
+    id: Uuid,
+    mut out: LocalAnswer,
+    intent: SafeIntent,
+) -> Result<LocalAnswer> {
+    let goals = goals(&q);
+    let provider_name = out.llm.provider.clone();
+    let min_group = gw.min_group();
+    let is_mock = provider_name == "mock";
     let mut stats = GatewayCallStats::default();
     let planned = gw
         .plan_with_goals(id, intent.ops(), &goals, &mut stats)

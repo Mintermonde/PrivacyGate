@@ -316,6 +316,7 @@ pub async fn remove_source(
     State(app): State<Shared>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, StatusCode> {
+    let mut contexts = app.dialogues.lock().await;
     let removed = {
         let mut catalog = app.databases.write().await;
         let before = catalog.len();
@@ -325,6 +326,7 @@ pub async fn remove_source(
     if !removed {
         return Err(StatusCode::NOT_FOUND);
     }
+    contexts.retain(|_, (key, _)| *key != id);
     sqlx::query("DELETE FROM selected_databases WHERE id=?")
         .bind(&id)
         .execute(&app.history)
@@ -396,8 +398,10 @@ pub async fn update(
     Path(id): Path<String>,
     Json(change): Json<Change>,
 ) -> Api<Chat> {
+    let mut contexts = app.dialogues.lock().await;
     let query = match change {
         Change::Source(source) => {
+            contexts.remove(&id);
             if let Some(key) = &source {
                 if key == "default" { return Err(StatusCode::UNPROCESSABLE_ENTITY); }
                 connection(&app, key).await?;
@@ -438,6 +442,8 @@ pub async fn remove(
     State(app): State<Shared>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, StatusCode> {
+    let mut contexts = app.dialogues.lock().await;
+    contexts.remove(&id);
     let mut tx = app.history.begin().await.map_err(|_| INTERNAL)?;
     let removed = sqlx::query("DELETE FROM chats WHERE id=?")
         .bind(&id)

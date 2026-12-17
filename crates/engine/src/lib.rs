@@ -3,6 +3,7 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 mod dates;
+pub mod dialogue;
 mod intake;
 pub mod plan;
 mod semantic;

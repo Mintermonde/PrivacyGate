@@ -140,7 +140,12 @@ impl Step {
             (ir.goals.total, Total),
             (ir.goals.share, Share),
             (ir.phone || ir.email, Fields),
-            (ir.goals.conclusion || ir.explain, Explanation),
+            (
+                ir.goals.conclusion
+                    || ir.explain
+                        && (!q.ops.contains(&Operation::Margin) || op == Operation::Margin),
+                Explanation,
+            ),
             (ir.recommend, Recommendation),
             (!ir.selected.is_empty(), Reference),
             (ir.cost && op == Operation::Profit, Cost),
@@ -157,7 +162,7 @@ impl Step {
 pub struct Branch {
     pub request: Request,
     pub steps: Vec<Step>,
-    permit: crate::SafeIntent,
+    pub permit: crate::SafeIntent,
 }
 
 impl Branch {

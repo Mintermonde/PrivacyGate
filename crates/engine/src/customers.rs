@@ -535,7 +535,9 @@ async fn ledger(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFact
         };
         return Ok(fact);
     }
-    let phones = contains(q, &["телефон", "контакт", "позвон"]);
+    let phones = q.semantic.phone
+        || contains(q, &["позвон", "контактное лицо", "с телефонами"])
+            && !contains(q, &["без телефон", "не показывай телефон", "без контакт"]);
     let credit_view = !act && credit && selected.iter().all(|b| b.net <= Decimal::ZERO);
     if !act {
         fact.metric = Some(4);

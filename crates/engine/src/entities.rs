@@ -503,6 +503,17 @@ async fn inventory(db: &SqlitePool, q: &mut Request, tokens: &[String]) -> anyho
             sqlx::query_as::<_, (String, String)>("SELECT Ref_Key,Description FROM Catalog_Склады")
                 .fetch_all(db)
                 .await?;
+        if let Some(excluded) = q.semantic.exclude_warehouse.take() {
+            let matches = stores
+                .iter()
+                .filter(|(_, name)| normalized(name).replace("склад", "").trim() == excluded);
+            q.semantic.exclude_warehouse = pick(
+                matches.map(|(key, _)| key.clone()),
+                true,
+                "исключаемый склад",
+                q,
+            );
+        }
         let matches = stores.into_iter().filter_map(|(key, name)| {
             let mut store = words(&normalized(&name));
             store.retain(|s| s != "склад");

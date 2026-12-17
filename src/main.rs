@@ -9,6 +9,7 @@ mod model;
 mod native;
 mod pipeline;
 mod profiles;
+mod report;
 #[cfg(feature = "standalone")]
 mod standalone;
 
@@ -36,6 +37,8 @@ use utoipa::{OpenApi, ToSchema};
 use uuid::Uuid;
 
 struct App {
+    dialogues:
+        tokio::sync::Mutex<std::collections::BTreeMap<String, (String, engine::dialogue::Context)>>,
     gateway: RwLock<Gateway>,
     saved: tokio::sync::Mutex<Vec<Gateway>>,
     store: profiles::Store,
@@ -409,11 +412,23 @@ async fn query(
     let _guard = app.report.try_read().map_err(|_| StatusCode::CONFLICT)?;
     let gw = app.gateway.read().await;
     check_revision(&gw, &headers)?;
+    let mut contexts = app.dialogues.lock().await;
     let (chat, source) = chats::binding(&app.history, &headers, true).await?;
     let db = chats::connection(&app, &source).await?;
-    let mut out = pipeline::ask(&app, &db.pool, &gw, question.into())
-        .await
-        .map_err(|_| INTERNAL)?;
+    let (mut out, next) = if chat == "legacy" {
+        (
+            pipeline::ask(&app, &db.pool, &gw, question.into())
+                .await
+                .map_err(|_| INTERNAL)?,
+            None,
+        )
+    } else {
+        let prior = contexts
+            .get(&chat)
+            .filter(|(id, _)| id == &source)
+            .map(|(_, ctx)| ctx);
+        report::answer(&app, &db.pool, &gw, question, prior).await
+    };
     out.completed_at = Some(chrono::Utc::now().to_rfc3339());
     out.elapsed = Some(started.elapsed().as_secs_f64());
     let json =
@@ -459,6 +474,11 @@ async fn query(
         .map_err(|_| INTERNAL)?;
     }
     tx.commit().await.map_err(|_| INTERNAL)?;
+    if let Some(ctx) = next {
+        contexts.insert(chat, (source, ctx));
+    } else if out.trace.coverage != "NEEDS_CLARIFICATION" {
+        contexts.remove(&chat);
+    }
     Ok(Json(out))
 }
 
@@ -720,6 +740,7 @@ async fn backend(
     };
     let provider_label = gateway.provider().to_owned();
     let app = Arc::new(App {
+        dialogues: Default::default(),
         gateway: RwLock::new(gateway),
         saved: tokio::sync::Mutex::new(saved),
         store,

@@ -101,7 +101,22 @@ pub fn periods(s: &str, today: NaiveDate) -> Option<Vec<Period>> {
         list[0].1 = end;
     }
     if list.is_empty() {
-        if s.contains("сегодня") || s.contains("вчера") || s.contains("завтра") {
+        if s.contains("квартал") && !s.contains("по квартал") && !s.contains("поквартал")
+        {
+            let first = NaiveDate::from_ymd_opt(today.year(), today.month0() / 3 * 3 + 1, 1)?;
+            let d = if ["последн", "предыдущ", "прошл", "завершенн"]
+                .iter()
+                .any(|k| s.contains(k))
+            {
+                first.checked_sub_months(Months::new(3))?
+            } else if s.contains("текущ") || s.contains("этот") {
+                first
+            } else {
+                return None;
+            };
+            list.push(months(d.year(), d.month(), 3)?);
+        } else if s.contains("сегодня") || s.contains("вчера") || s.contains("завтра")
+        {
             let d = if s.contains("вчера") {
                 today.pred_opt()?
             } else if s.contains("завтра") {

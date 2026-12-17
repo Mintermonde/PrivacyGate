@@ -31,6 +31,7 @@ pub enum Sort {
 
 #[derive(Default, Clone)]
 pub struct Semantics {
+    pub ambiguous_profit: bool,
     pub goals: crate::plan::Goals,
     pub selected: Vec<String>,
     pub exclude_warehouse: Option<String>,
@@ -60,6 +61,14 @@ impl Semantics {
     pub fn ascending(&self) -> bool {
         self.sort == Some(Sort::Asc)
     }
+    pub fn double_threshold(&mut self) -> Option<()> {
+        if self.lower.is_some() == self.upper.is_some() {
+            return None;
+        }
+        let (n, _) = self.lower.as_mut().or(self.upper.as_mut())?;
+        *n = n.checked_mul(Decimal::from(2))?;
+        Some(())
+    }
 }
 
 pub(crate) fn refine(q: &mut Request) {
@@ -70,11 +79,19 @@ pub(crate) fn refine(q: &mut Request) {
     if ir.blocked {
         return;
     }
-    ir.phone = has(&["телефон", "контакты"]);
-    ir.email = has(&["почт", "email", "e-mail", "контакты"]);
+    ir.phone = has(&["телефон", "контакты"])
+        && !has(&["без телефон", "не показывай телефон", "без контакт"]);
+    ir.email = has(&["почт", "email", "e-mail", "контакты"])
+        && !has(&[
+            "без почт",
+            "без электронной почт",
+            "без email",
+            "не показывай почт",
+            "без контакт",
+        ]);
     ir.recommend = has(&[
         "рекоменд",
-        "меры",
+        " меры",
         "мер по",
         "совет",
         "как улучш",
@@ -83,6 +100,30 @@ pub(crate) fn refine(q: &mut Request) {
     ir.explain = has(&["объясни", "почему", "эффективн", "обосну"]);
     ir.compare = has(&["сравн", "изменени", "прирост", "динамик", "разниц"]) || q.periods.len() > 1;
     ir.cost = s.contains("себестоим") && !q.ops.contains(&Markup);
+    ir.goals.share = has(&[
+        "долю",
+        "доля",
+        "доли",
+        "какой процент",
+        "какую часть",
+        "концентрац",
+    ]);
+    ir.goals.conclusion = has(&["вывод", "концентрац", "интерпрет"]);
+    ir.goals.selected_sum = has(&[
+        "суммарн",
+        "вместе",
+        "сумму выбран",
+        "их общ",
+        "общий долг топ",
+        "итог по",
+    ]);
+    ir.goals.total = has(&[
+        "общую дебитор",
+        "общей задолж",
+        "общей дебитор",
+        "общая задолж",
+        "всей компании",
+    ]);
     if ir.cost && !q.ops.contains(&Profit) {
         q.ops.push(Profit);
     }
@@ -116,6 +157,24 @@ pub(crate) fn refine(q: &mut Request) {
         "каждому клиент",
     ]);
     if clients
+        && !s.contains("заказ")
+        && q.ops
+            .iter()
+            .any(|op| matches!(op, Profit | Margin | Revenue))
+    {
+        ir.group = Group::Customer;
+        ir.sort.get_or_insert(Sort::Desc);
+        ir.ambiguous_profit = has(&[
+            "прибыльных",
+            "прибыльные",
+            "прибыльность",
+            "прибыльнее",
+            "выгодных",
+        ]) && !has(&["валов", "маржинал", "рентабельн"]);
+        if ir.ambiguous_profit {
+            q.clarify=Some("По какому показателю ранжировать клиентов: по валовой прибыли в рублях или по маржинальности в процентах? Последний квартал трактуется как завершённый календарный квартал.".into());
+        }
+    } else if clients
         && s.contains("заказ")
         && !has(&[
             "долг",
@@ -155,6 +214,7 @@ pub(crate) fn refine(q: &mut Request) {
         ir.sort.get_or_insert(Sort::Desc);
     } else if q.ops.contains(&Stock) {
         ir.group = Group::ItemWarehouse;
+        ir.goals.count = has(&["количеств", "число", "сколько"]);
     } else if q.ops.contains(&Messages) {
         ir.delivery = has(&["достав", "курьер", "привоз"]);
         if ir.recommend
@@ -172,6 +232,17 @@ pub(crate) fn refine(q: &mut Request) {
         }
     } else if q.ops.contains(&Debt) {
         ir.group = Group::Customer;
+        if q.op_counts.contains(&Contacts) && !has(&["справочник", "уникальн", "контактные данные"])
+        {
+            ir.goals.count = true;
+            q.ops.retain(|op| *op != Contacts);
+            q.op_counts.retain(|op| *op != Contacts);
+            q.count = !q.op_counts.is_empty();
+        }
+        if q.periods.is_empty() && has(&["текущ", "на данный момент", "на сегодня"])
+        {
+            q.periods.push(("0001-01-01".into(), q.today.to_string()));
+        }
     } else if q
         .ops
         .iter()
@@ -181,16 +252,44 @@ pub(crate) fn refine(q: &mut Request) {
     }
     static BOUND: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-        r"(не\s+(?:менее|более|меньше|больше|ниже|выше)|менее|более|меньше|больше|ниже|выше|<=|>=|<|>|≤|≥)\s*(?:чем\s+)?(-?\d+(?:[.,]\d+)?)").unwrap()
+        r"(не\s+(?:менее|более|меньше|больше|ниже|выше)|менее|более|меньше|больше|ниже|выше|свыше|превыша\w+|<=|>=|<|>|≤|≥)\s*(?:чем\s+)?(-?\d+(?:\s\d{3}\b)*(?:[.,]\d+)?)\s*(тыс\w*|млн|миллион\w*|руб\w*|₽|%|единиц\w*|шт)?").unwrap()
     });
     for cap in BOUND.captures_iter(s) {
-        let Ok(value) = cap[2].replace(',', ".").parse::<Decimal>() else {
+        let suffix = cap.get(3).map_or("", |v| v.as_str());
+        let scale = if suffix.starts_with("тыс") {
+            1000
+        } else if suffix.starts_with('м') {
+            1_000_000
+        } else {
+            1
+        };
+        let Some(value) = cap[2]
+            .replace(' ', "")
+            .replace(',', ".")
+            .parse::<Decimal>()
+            .ok()
+            .and_then(|v| v.checked_mul(Decimal::from(scale)))
+        else {
             q.clarify = Some("Уточните числовую границу.".into());
             return;
         };
         let op = cap[1].split_whitespace().last().unwrap();
         let neg = cap[1].starts_with("не ");
-        let lower = matches!(op, "более" | "больше" | "выше" | ">" | ">=" | "≥") ^ neg;
+        if (suffix == "%" && !q.ops.contains(&Margin))
+            || (suffix.starts_with("руб") || suffix == "₽")
+                && (q.ops.contains(&Stock)
+                    || q.ops.contains(&Margin)
+                    || ir.aggregate == Aggregate::Count)
+            || (suffix.starts_with("единиц") || suffix == "шт") && q.ops.contains(&Debt)
+        {
+            q.clarify = Some(
+                "Уточните единицу порога: рубли, количество или проценты согласно показателю."
+                    .into(),
+            );
+        }
+        let lower = (matches!(op, "более" | "больше" | "выше" | "свыше" | ">" | ">=" | "≥")
+            || op.starts_with("превыша"))
+            ^ neg;
         let inclusive = neg || matches!(op, ">=" | "<=" | "≥" | "≤");
         let bound = if lower { &mut ir.lower } else { &mut ir.upper };
         if bound.is_none_or(|(old, _)| if lower { value > old } else { value < old }) {
@@ -206,16 +305,25 @@ pub(crate) fn refine(q: &mut Request) {
     {
         q.clarify = Some("Уточните пороги: условия противоречат друг другу.".into());
     }
-    if ir.filtered()
+    if ir.filtered() && s.contains(" или ") {
+        q.clarify = Some(
+            "Какой из альтернативных порогов применять? Объединение через «или» не поддерживается."
+                .into(),
+        );
+    } else if ir.filtered()
         && (q.ops.len() != 1 || !matches!(ir.group, Group::ItemWarehouse | Group::Customer))
-        || matches!(ir.group, Group::Customer | Group::Reason)
-            && q.periods.len() > 1
-            && q.op_periods.is_empty()
-        || q.ops.contains(&Stock)
-            && !ir.filtered()
-            && has(&["критическ", "низк", "меньше", "менее", "больше", "более"])
     {
-        q.clarify = Some("Уточните один показатель, числовой порог и период для отбора.".into());
+        q.clarify = Some("К какому сгруппированному показателю относится порог?".into());
+    } else if matches!(ir.group, Group::Customer | Group::Reason)
+        && q.periods.len() > 1
+        && q.op_periods.is_empty()
+    {
+        q.clarify = Some("За какой один период построить рейтинг групп?".into());
+    } else if q.ops.contains(&Stock)
+        && !ir.filtered()
+        && has(&["критическ", "низк", "меньше", "менее", "больше", "более"])
+    {
+        q.clarify = Some("Какой числовой остаток считать критическим?".into());
     }
     if ir.recommend && ir.group != Group::Reason {
         q.unsupported
@@ -240,7 +348,9 @@ pub(crate) fn refine(q: &mut Request) {
     {
         q.clarify = Some("Уточните два периода сравнения или временную группировку.".into());
     }
-    if ir.explain && !(ir.group == Group::Reason || q.ops.contains(&Margin) && q.periods.len() == 2)
+    if ir.explain
+        && !(matches!(ir.group, Group::Reason | Group::Customer)
+            || q.ops.contains(&Margin) && q.periods.len() == 2)
     {
         q.unsupported
             .push("Причинное объяснение не подтверждено имеющимися данными.".into());
