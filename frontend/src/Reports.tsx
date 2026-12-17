@@ -29,7 +29,7 @@ export function Sources({ selected, chat, onError }: { selected: string; chat: C
       <Card>
         <div className="row flex-wrap justify-between">
           <h2><Table2 />Таблицы · {data.tables.length}</h2>
-          <input type="search" aria-label="Поиск таблицы" placeholder="Поиск таблицы" value={filter} onChange={e => setFilter(e.target.value)} />
+          <input type="search" aria-label="Поиск таблицы" placeholder="Поиск таблицы" value={filter} spellCheck={false} autoComplete="off" onChange={e => setFilter(e.target.value)} />
         </div>
         {rows?.length ? <GridTable label="Таблицы" columns={["Таблица", "Записей"]} rows={rows} /> : <p>Нет таблиц</p>}
       </Card>
@@ -61,14 +61,14 @@ function Metrics({ report }: { report: Report }) {
   </>
 }
 
-export function Benchmark() {
+export function Benchmark({ revision }: { revision?: string }) {
   const api = useApi()
   const client = useQueryClient()
   const report = useQuery({ queryKey: ["report"], queryFn: api.report })
   const pending = useIsMutating({ mutationKey: ["run"] }) > 0
   const run = useMutation({
     mutationKey: ["run"],
-    mutationFn: api.run,
+    mutationFn: () => api.run(revision),
     onSuccess: async data => {
       await client.cancelQueries({ queryKey: ["report"] })
       client.setQueryData(["report"], data)

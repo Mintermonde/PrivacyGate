@@ -14,6 +14,7 @@ use uuid::Uuid;
 // The one-use desktop ticket never contains the operator's API credential.
 // A tab nonce and an HttpOnly cookie must both match on every desktop request.
 pub struct Session {
+    pub port: u16,
     ticket: String,
     expires: Instant,
     spent: AtomicBool,
@@ -24,38 +25,58 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn new(token: &str) -> Self {
+    pub fn new(token: &str, port: u16) -> Self {
         let mut authorization =
             HeaderValue::from_str(&format!("Bearer {token}")).expect("validated token");
         authorization.set_sensitive(true);
         Self {
+            port,
             ticket: Uuid::new_v4().to_string(),
             expires: Instant::now() + Duration::from_secs(90),
             spent: AtomicBool::new(false),
             active: AtomicBool::new(false),
-            cookie: format!("pg_session={}", Uuid::new_v4()),
+            cookie: format!("pg_session_{port}={}", Uuid::new_v4()),
             nonce: Uuid::new_v4().to_string(),
             authorization,
         }
     }
 
+    #[cfg(feature = "native")]
+    pub fn bootstrap(&self) -> String {
+        format!(
+            "if(location.href==='http://127.0.0.1:{}/' && !sessionStorage.getItem('pg-tab')) window.__pgLaunch='{}';",
+            self.port, self.ticket
+        )
+    }
+
+    #[cfg(not(feature = "native"))]
     pub fn launch(&self) {
-        let url = format!("http://127.0.0.1:8787/#launch={}", self.ticket);
-        let opener = if cfg!(windows) {
-            "explorer.exe"
+        let url = format!("http://127.0.0.1:{}/", self.port);
+        let mut opener = if cfg!(windows) {
+            let system = std::path::PathBuf::from(
+                std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()),
+            )
+            .join("System32");
+            let mut command = std::process::Command::new(system.join("rundll32.exe"));
+            command.arg(system.join("url.dll,FileProtocolHandler"));
+            command
         } else if cfg!(target_os = "macos") {
-            "open"
+            std::process::Command::new("open")
         } else {
-            "xdg-open"
+            std::process::Command::new("xdg-open")
         };
-        if std::process::Command::new(opener).arg(url).spawn().is_err() {
-            tracing::warn!("Browser could not be opened. Manual sign-in is available.");
+        opener
+            .env_remove("CLOUD_API_KEY")
+            .env_remove("POLZA_API_KEY")
+            .env_remove("PRIVACYGATE_TOKEN");
+        if opener.arg(url).spawn().is_err() {
+            tracing::warn!("Browser could not be opened. Check your default browser and restart.");
         }
     }
 
     fn accepts(&self, headers: &HeaderMap) -> bool {
         self.active.load(Ordering::Acquire)
-            && local(headers)
+            && local(headers, self.port)
             && value(headers, "x-privacygate-tab") == self.nonce
             && value(headers, "cookie")
                 .split(';')
@@ -70,14 +91,15 @@ fn value<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
         .unwrap_or_default()
 }
 
-fn local(headers: &HeaderMap) -> bool {
-    value(headers, "host") == "127.0.0.1:8787"
+fn local(headers: &HeaderMap, port: u16) -> bool {
+    value(headers, "host") == format!("127.0.0.1:{port}")
         && value(headers, "sec-fetch-site") == "same-origin"
-        && matches!(value(headers, "origin"), "" | "http://127.0.0.1:8787")
+        && (!headers.contains_key("origin")
+            || value(headers, "origin") == format!("http://127.0.0.1:{port}"))
 }
 
 pub async fn open(State(session): State<Arc<Session>>, headers: HeaderMap) -> Response {
-    if !local(&headers)
+    if !local(&headers, session.port)
         || value(&headers, "x-privacygate-launch") != session.ticket
         || Instant::now() >= session.expires
         || session.spent.swap(true, Ordering::AcqRel)
@@ -104,7 +126,10 @@ pub async fn close(State(session): State<Arc<Session>>, headers: HeaderMap) -> R
         StatusCode::NO_CONTENT,
         [(
             header::SET_COOKIE,
-            "pg_session=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict",
+            format!(
+                "pg_session_{}=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict",
+                session.port
+            ),
         )],
     )
         .into_response()
@@ -119,6 +144,9 @@ pub async fn authenticate(
         && !req.headers().contains_key(header::AUTHORIZATION)
         && session.accepts(req.headers())
     {
+        if req.uri().path() == "/api/health" {
+            tracing::info!("Desktop session authenticated");
+        }
         req.headers_mut()
             .insert(header::AUTHORIZATION, session.authorization.clone());
     }
@@ -130,7 +158,7 @@ mod tests {
     use super::*;
     #[tokio::test]
     async fn launch_once_and_revoke() {
-        let session = Arc::new(Session::new("synthetic"));
+        let session = Arc::new(Session::new("synthetic", 8787));
         let mut headers = HeaderMap::new();
         headers.insert("host", "127.0.0.1:8787".parse().unwrap());
         headers.insert("x-privacygate-launch", session.ticket.parse().unwrap());
@@ -151,6 +179,9 @@ mod tests {
         assert!(!session.accepts(&headers));
         headers.insert("x-privacygate-tab", session.nonce.parse().unwrap());
         assert!(session.accepts(&headers));
+        headers.insert("origin", "http://127.0.0.1:8788".parse().unwrap());
+        assert!(!session.accepts(&headers));
+        headers.remove("origin");
         assert_eq!(
             close(State(session.clone()), headers.clone())
                 .await
@@ -186,8 +217,21 @@ mod tests {
         }
         first.close().await;
         let db = data::open_history(&file).await.unwrap();
-        let saved:i64=sqlx::query_scalar("SELECT COUNT(*) FROM chats WHERE id='one' AND title='test' AND pinned=1 AND archived=1 AND source='test'").fetch_one(&db).await.unwrap();
-        assert_eq!(saved, 1);
+        #[cfg(windows)]
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM history WHERE result='{}'")
+                .fetch_one(&db)
+                .await
+                .unwrap(),
+            0
+        );
+        let title: Vec<u8> = sqlx::query_scalar(
+            "SELECT title FROM chats WHERE id='one' AND pinned=1 AND archived=1 AND source='test'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(data::reveal(title).unwrap(), "test");
         let gw = Gateway::from_config(GatewayConfig {
             provider_id: "mock".into(),
             base_url: None,
@@ -198,10 +242,12 @@ mod tests {
             min_group: 5,
             temperature_zero: true,
             custom_admin_approved: false,
+            routing: Default::default(),
         })
         .await
         .unwrap();
         let app = Arc::new(App {
+            dialogues: Default::default(),
             gateway: tokio::sync::RwLock::new(gw),
             saved: Default::default(),
             store: crate::profiles::Store(dir.join("providers.dpapi")),
@@ -212,8 +258,9 @@ mod tests {
             dataset: Default::default(),
             report: Default::default(),
             scopes: Default::default(),
+            polza_catalog: Default::default(),
         });
-        let session = Arc::new(Session::new("synthetic"));
+        let session = Arc::new(Session::new("synthetic", 8787));
         let api = routes(app, "synthetic".into(), session.clone());
         let request = |path: &str, method: &str| {
             Request::builder()
@@ -253,6 +300,32 @@ mod tests {
         let bytes = axum::body::to_bytes(reply.into_body(), 8192).await.unwrap();
         let messages: Vec<serde_json::Value> = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(messages.len(), 28);
+        assert_eq!(
+            api.clone()
+                .oneshot(request("/api/benchmark/run", "POST"))
+                .await
+                .unwrap()
+                .status(),
+            409
+        );
+        assert_eq!(
+            api.clone()
+                .oneshot(request("/api/chats", "GET"))
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        let mut stale = request("/api/benchmark/run", "POST");
+        stale
+            .headers_mut()
+            .insert("x-provider-revision", "stale".parse().unwrap());
+        assert_eq!(api.clone().oneshot(stale).await.unwrap().status(), 409);
+        let mut foreign = request("/api/queries/1/trace", "GET");
+        foreign
+            .headers_mut()
+            .insert("x-chat-id", "two".parse().unwrap());
+        assert_eq!(api.clone().oneshot(foreign).await.unwrap().status(), 404);
         assert_eq!(
             api.oneshot(request("/api/chats/one", "DELETE"))
                 .await

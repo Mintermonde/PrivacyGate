@@ -31,7 +31,7 @@ pub fn periods(s: &str, today: NaiveDate) -> Option<Vec<Period>> {
     static DATE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
         r"\b(?:(?P<date>20\d\d-\d\d?-\d\d?|\d\d?[./]\d\d?[./]20\d\d)",
-        r"|(?:(?P<day>[0-9]{1,2})\s+)?(?P<month>январ[ьяею]|феврал[ьяею]|март[аеу]?|апрел[ьяею]|ма[йяею]|ию[нл][ьяею]|август[аеу]?|(?:(?:сент|окт|но)я|дека)бр[ьяею])",
+        r"|(?:(?P<day>[0-9]{1,2})\s+)?(?P<month>январ(?:[ьяею]|ск\w*)|феврал(?:[ьяею]|ьск\w*)|март(?:[аеу]?|овск\w*)|апрел(?:[ьяею]|ьск\w*)|ма(?:[йяею]|йск\w*)|ию[нл](?:[ьяею]|ьск\w*)|август(?:[аеу]?|овск\w*)|(?:(?:сент|окт|но)я|дека)бр(?:[ьяею]|ьск\w*))",
         r"|(?P<num>[1-4]|iv|iii|ii|i|перв\w*|втор\w*|трет\w*|четверт\w*)(?:-?[йем])?\s+(?P<part>квартал\w*|полугоди\w*))\b(?:\s+(?P<year>20\d\d)\b)?"
     )).unwrap()
     });
@@ -101,7 +101,22 @@ pub fn periods(s: &str, today: NaiveDate) -> Option<Vec<Period>> {
         list[0].1 = end;
     }
     if list.is_empty() {
-        if s.contains("сегодня") || s.contains("вчера") || s.contains("завтра") {
+        if s.contains("квартал") && !s.contains("по квартал") && !s.contains("поквартал")
+        {
+            let first = NaiveDate::from_ymd_opt(today.year(), today.month0() / 3 * 3 + 1, 1)?;
+            let d = if ["последн", "предыдущ", "прошл", "завершенн"]
+                .iter()
+                .any(|k| s.contains(k))
+            {
+                first.checked_sub_months(Months::new(3))?
+            } else if s.contains("текущ") || s.contains("этот") {
+                first
+            } else {
+                return None;
+            };
+            list.push(months(d.year(), d.month(), 3)?);
+        } else if s.contains("сегодня") || s.contains("вчера") || s.contains("завтра")
+        {
             let d = if s.contains("вчера") {
                 today.pred_opt()?
             } else if s.contains("завтра") {
@@ -129,5 +144,11 @@ pub fn periods(s: &str, today: NaiveDate) -> Option<Vec<Period>> {
             list.push(months(y, 1, 12)?);
         }
     }
-    Some(list)
+    let mut dedup = Vec::with_capacity(list.len());
+    for period in list {
+        if !dedup.contains(&period) {
+            dedup.push(period);
+        }
+    }
+    Some(dedup)
 }

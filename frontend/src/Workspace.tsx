@@ -4,7 +4,7 @@ import {
   ArrowUp, Boxes, ChartNoAxesCombined, Database, Paperclip,
   ScanLine, ShieldCheck, Wallet, UsersRound,
 } from "lucide-react"
-import { useApi, type Chat, type Health, type Result } from "./api"
+import { useApi, type Chat, type ColumnUnit, type Health, type Result } from "./api"
 import { Button, GridTable, Loading, Status } from "./components/ui"
 import { AnimatePresence, motion, useReducedMotion } from "motion/react"
 import { ModelMenu } from "./ModelMenu"
@@ -58,7 +58,7 @@ export function Workspace({ chat, notices, report, dismiss, prefs, health, quest
     mutationKey: ["ask", chat.id],
     mutationFn: async (text: string) => {
       const start = performance.now()
-      const answer = await api.ask(text, chat)
+      const answer = await api.ask(text, chat, health.revision)
       return { ...answer,
         elapsed: answer.elapsed ?? (performance.now() - start) / 1000,
         completed_at: answer.completed_at ?? new Date().toISOString(),
@@ -71,10 +71,12 @@ export function Workspace({ chat, notices, report, dismiss, prefs, health, quest
       client.invalidateQueries({ queryKey: ["history"] })
       client.invalidateQueries({ queryKey: ["chats"] })
       client.invalidateQueries({ queryKey: ["audit"] })
+      client.invalidateQueries({ queryKey: ["security"] })
       edit("")
     },
     onError: error => {
       report(error.message)
+      client.invalidateQueries({ queryKey: ["health"] })
       client.invalidateQueries({ queryKey: ["chats"] })
     },
   })
@@ -103,7 +105,7 @@ export function Workspace({ chat, notices, report, dismiss, prefs, health, quest
     try {
       if (attachment.size > 16384) throw new Error()
       const text = new TextDecoder("utf-8", { fatal: true }).decode(await attachment.arrayBuffer())
-      const next = [input.current?.value, text].filter(Boolean).join("\n")
+      const next = [input.current?.value, `⟦Файл⟧${text.replaceAll("⟦", "[")}⟦Конец файла⟧\n`].filter(Boolean).join("\n")
       if (!input.current) return
       if (!text.trim() || text.includes("\0") || next.length > 4096) throw new Error()
       fill(next)
@@ -167,13 +169,13 @@ export function Workspace({ chat, notices, report, dismiss, prefs, health, quest
         {history.isFetching && !results.length && <Loading />}
         <form className="composer" onSubmit={e => {
           e.preventDefault()
-          if (!question.trim() || pending) return
+          if (!question.trim() || pending || chat.archived) return
           if (!legacy && (!database || !chat.id)) { databases(); return }
           ask.mutate(question.trim())
         }}>
           <textarea aria-label="Новый запрос" ref={input} rows={1} value={pending ? "" : question} spellCheck={false}
-            maxLength={4096} autoComplete="off" disabled={!!pending} onChange={e => fill(e.target.value)}
-            placeholder="Задайте вопрос о данных…"
+            maxLength={4096} autoComplete="off" disabled={!!pending || chat.archived} onChange={e => fill(e.target.value)}
+            placeholder={chat.archived ? "Верните чат из архива, чтобы продолжить" : "Задайте вопрос о данных…"}
             onKeyDown={e => {
               if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && !e.repeat) {
                 e.preventDefault()
@@ -194,7 +196,7 @@ export function Workspace({ chat, notices, report, dismiss, prefs, health, quest
             </button>}
             {question.length > 3600 && <small>{4096 - question.length}</small>}
             <ModelMenu report={report} health={health} connect={settings} />
-            <button className="send" disabled={!question.trim() || !!pending} title="Отправить · Enter" aria-label="Отправить"><ArrowUp size={21} /></button>
+            <button className="send" disabled={chat.archived || !question.trim() || !!pending} title="Отправить · Enter" aria-label="Отправить"><ArrowUp size={21} /></button>
           </div>
         </form>
         {legacy && <div className="text-center text-xs text-muted">
@@ -239,12 +241,75 @@ function AnswerText({ text }: { text: string }) {
   return <div aria-live="polite" className="answer-text reading">{blocks}</div>
 }
 
+function decimal(value: string) {
+  const [whole, fraction] = value.split(".")
+  return whole.replace(/\B(?=(\d{3})+(?!\d))/g, "\u00a0") + (fraction ? `,${fraction}` : "")
+}
+
+function readable(text: string) {
+  return text.replace(/\b(\d{4})-(\d\d)-(\d\d)\b/g, "$3.$2.$1")
+    .replace(/\b(\d{4})-(\d\d)\b/g, "$2.$1")
+    .replace(/(?<![\d.])-?\d+\.\d{2}(?![\d.])/g, decimal)
+    .replace(/(\d)%/g, "$1\u00a0%")
+}
+
+function cellValue(title: string, value: string, unit?: ColumnUnit) {
+  if (unit === "date" || /^(Период|Дата|На конец дня|Изменение)/.test(title)) {
+    if (/^\d{4}-\d{2}(-\d{2})?$/.test(value)) return readable(value)
+  }
+  if (!/^-?\d+(\.\d+)?$/.test(value)) return value
+  if (unit === "rubles") return decimal(value) + "\u00a0₽"
+  if (unit === "percent") return decimal(value) + "\u00a0%"
+  if (unit === "percent_points") return decimal(value) + "\u00a0п.п."
+  if (unit === "count" || unit === "quantity") return decimal(value)
+  if (unit === "text") return value
+  if (/^(Остаток|Количество|Обращений|Проведено|Потребность|К закупке)/.test(title)) return decimal(value)
+  if (!/[₽%]|сальдо|^Реализации$|^Оплаты$|^Переплата$|^Сумма$/i.test(title)) return value
+  return decimal(value) + (title.includes("%") ? "\u00a0%" : "\u00a0₽")
+}
+
+function Results({grid, label}: {grid:Result["structured_data"];label:string}) {
+  const [expanded, setExpanded] = useState(false)
+  if (grid.no_table || !grid.columns.length) return null
+  const { columns, rows, column_units, detail_columns } = grid
+  const hiddenSet = new Set(detail_columns ?? [])
+  const visibleIndices = !expanded && hiddenSet.size > 0 && hiddenSet.size < columns.length
+    ? columns.map((_, i) => i).filter(i => !hiddenSet.has(i))
+    : columns.map((_, i) => i)
+  const canTranspose = rows.length === 2 && columns[0] === "Период" && visibleIndices.length >= 5
+  if (!expanded && canTranspose) {
+    const tCols = ["Показатель", readable(rows[0][0]), readable(rows[1][0])]
+    const tRows = visibleIndices.slice(1).map(idx => [
+      columns[idx],
+      cellValue(columns[idx], rows[0][idx], column_units?.[idx]),
+      cellValue(columns[idx], rows[1][idx], column_units?.[idx]),
+    ])
+    return <div className="grid min-w-0 gap-2">
+      <GridTable columns={tCols} rows={tRows} label={label} />
+      <div>
+        <Button size="compact" variant="link" onClick={() => setExpanded(true)}>Показать полную таблицу ({columns.length} ст.)</Button>
+      </div>
+    </div>
+  }
+  const viewCols = visibleIndices.map(i => columns[i])
+  const viewRows = rows.map(row => visibleIndices.map(i => cellValue(columns[i], row[i], column_units?.[i])))
+  const table = <GridTable columns={viewCols} rows={viewRows} label={label} />
+  return <div className="grid min-w-0 gap-2">
+    {rows.length > 30 ? <details><summary className="cursor-pointer">Все строки: {rows.length}</summary>{table}</details> : table}
+    {(hiddenSet.size > 0 || canTranspose) && <div>
+      <Button size="compact" variant="link" onClick={() => setExpanded(!expanded)}>
+        {expanded ? "Компактный вид" : `Показать детали (${hiddenSet.size})`}
+      </Button>
+    </div>}
+  </div>
+}
+
 function Answer({ report, result, inspect, source, fill, origin }: Links & { report: (text: string) => void; origin?: string; result: Result; fill: (text: string) => void }) {
   const [details, setDetails] = useState(!result.database_id)
   const { columns, rows } = result.structured_data
   const chart = columns.length === 2 && rows.length > 1 && rows.length <= 20 &&
     rows.every(row => /^-?\d+([.,]\d+)?$/.test(row[1]) && Number.isFinite(Number(row[1].replace(",", "."))))
-  if (result.status === "blocked" || result.status === "unsupported") {
+  if (result.status === "unsupported") {
     return <SystemMessage text={[result.answer, ...result.warnings].filter(Boolean).join("\n") || "Запрос не выполнен."} />
   }
   return <div className="response">
@@ -252,29 +317,35 @@ function Answer({ report, result, inspect, source, fill, origin }: Links & { rep
         {origin && <span className="row text-xs text-muted"><Database size={14} />{origin}</span>}
         {result.status !== "ok" && <Status value={result.status} />}
       </div>}
-      <AnswerText text={result.answer} />
-      {result.warnings.map((w, index) => <SystemMessage key={index} text={w} />)}
+      {result.sections && result.sections.length > 1 ? result.sections.map(({title,summary,grid},i) =>
+        <section key={i} className="grid min-w-0 gap-3">
+          <h3 className="font-semibold">{title}</h3>
+          <AnswerText text={readable(summary)} />
+          <Results grid={grid} label={title} />
+        </section>) : <AnswerText text={result.sections ? readable(result.answer) : result.answer} />}
+      {Array.from(new Set(result.warnings)).map((w, index) => <SystemMessage key={index} text={w} />)}
       {(result.clarification_required || result.status === "clarify") &&
         <Button variant="outline" onClick={() => fill(result.question)}>Уточнить вопрос</Button>}
-      {columns.length > 0 && <GridTable columns={columns} rows={rows} label="Результаты" />}
+      <Results grid={result.structured_data} label="Результаты" />
       {chart && <Suspense fallback={<Loading />}><Chart title={columns[1]} rows={rows} /></Suspense>}
       {result.local_sources.length > 0 && <div className="row flex-wrap">
         <span className="text-muted">Источники:</span>
         {result.local_sources.map((name, i) => <Button key={i} disabled={!!origin} size="compact" variant="link" onClick={() => source(name)}><Database />{name}</Button>)}
       </div>}
-      {details && <div className="answer-details text-[13px] text-muted">
-          <p className="row"><ShieldCheck size={18} />{result.privacy_summary}</p>
-          {result.llm && (
+      {result.llm && (
             <p className="text-xs">
               <strong>{result.llm.source === "local" ? (result.llm.attempts ? "Локальное уточнение" : "Локальный ответ · LLM не требовалась")
                 : result.llm.fallback ? "Локальный fallback · ответ LLM не принят"
-                : result.llm.source === "model" ? "Ответ LLM · утверждения проверены"
+                : result.llm.source === "model" ? (result.llm.plan_valid && result.llm.answer_valid ? "Cloud LLM · планирование и синтез по плейсхолдерам" : result.trace?.validation === "VALIDATED" ? "Локальный расчёт · модель предложила способ проверки" : "Локальный расчёт · структура LLM · утверждения проверены")
                 : result.llm.source === "mock" ? "Симулятор · без LLM" : "Источник не зафиксирован"}</strong>
               {result.llm.attempts > 0 && ` · ${result.llm.provider} (${result.llm.model}) · задержка ${result.llm.latency_ms} мс · проверено ${result.llm.validated}/${result.llm.attempts} · ошибок ${result.llm.failures}`}
               {result.llm.total_tokens > 0 && ` · токены: ${result.llm.prompt_tokens} вх / ${result.llm.completion_tokens} вых`}
               {` · сетевых запросов: ${result.llm.network_calls}`}
+              {result.trace?.coverage && ` · полнота: ${result.trace.coverage}`}
             </p>
           )}
+      {details && <div className="answer-details text-[13px] text-muted">
+          <p className="row"><ShieldCheck size={18} />{result.privacy_summary}</p>
         <Button variant="link" onClick={() => inspect(result.request_id)}><ScanLine />Открыть инспектор</Button>
       </div>}
       <AnswerTools result={result} inspect={inspect} fill={fill} report={report}

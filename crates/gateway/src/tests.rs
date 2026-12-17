@@ -12,14 +12,176 @@ use wiremock::{
 struct Scratch(PathBuf);
 
 #[test]
+fn advice_is_scoped_to_message_analysis() {
+    use engine::Operation::{Margin, Messages};
+    let phase = Phase::for_goals(Focus::Evidence, &[Goal::Recommend]);
+    let choices = phase.options(&[Margin, Messages]);
+    assert!(
+        choices
+            .iter()
+            .any(|(_, i, c)| *i == 1 && *c == Claim::Prevention)
+    );
+    assert!(
+        !choices
+            .iter()
+            .any(|(_, i, c)| *i == 0 && *c == Claim::Prevention)
+    );
+    assert!(
+        !Phase::compose(Focus::Evidence)
+            .options(&[Messages])
+            .iter()
+            .any(|(_, _, c)| *c == Claim::Prevention)
+    );
+}
+
+#[test]
+fn rc5_budget_persists_across_attempts_and_models() {
+    let dir = Scratch::new();
+    let mut body = json!({"model":"qwen/qwen4-35b-a3b","max_tokens":512,"store":false,"reasoning":{"effort":"none"},
+        "provider":{"allow_fallbacks":false,"only":["chutes/fp4"],"require_parameters":true,
+        "max_price":{"prompt":5,"completion":40,"request":0}}});
+    let reserve = |v: &Value| provider::reserve(&dir.0, &v.to_string());
+    for (field, v) in [
+        ("max_tokens", json!(513)),
+        ("model", json!("unknown")),
+        ("store", json!(true)),
+        ("reasoning", json!({})),
+    ] {
+        let mut bad = body.clone();
+        bad[field] = v;
+        assert!(reserve(&bad).is_err());
+    }
+    let mut bad = body.clone();
+    bad["provider"]["max_price"]["completion"] = json!(41);
+    assert!(reserve(&bad).is_err());
+    for i in 0..40 {
+        if i == 20 {
+            body["model"] = json!("deepseek/deepseek-v4.1-flash-1214");
+            body["provider"]["only"] = json!(["modelrun/fp4"]);
+        }
+        reserve(&body).unwrap();
+    }
+    assert!(reserve(&body).is_err());
+}
+
+#[test]
+fn review_requires_fresh_reference_scope_and_relation() {
+    let phase = || Phase::for_goals(Focus::Evidence, &[Goal::Review]);
+    let current = phase();
+    let ops = [Operation::Debt];
+    let mut body = json!({"order":[0],"fact_0":current.options(&ops)[0].0,"presentation":"Steps","relation":"Verification"});
+    let valid = |v: &Value, p, op| validate_answer(&v.to_string(), p, &[op]).is_ok();
+    assert!(valid(&body, current, Operation::Debt));
+    assert!(!valid(&body, phase(), Operation::Debt));
+    assert!(!valid(&body, current, Operation::Margin));
+    body["relation"] = json!("PeriodDynamics");
+    assert!(!valid(&body, current, Operation::Debt));
+}
+
+#[tokio::test]
+#[ignore = "Explicit opt-in: public catalog GET only, no key or inference"]
+async fn polza_public_catalog() {
+    let mut profile = find_profile("polza").unwrap().clone();
+    profile.auth_mode = registry::AuthMode::None;
+    let url = profile.base_url;
+    let remote = OpenAiCompatible::new(
+        Box::leak(Box::new(profile)),
+        url,
+        None,
+        Duration::from_secs(10),
+        0,
+        false,
+    )
+    .await
+    .unwrap();
+    let journal =
+        Journal(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.private/preflight"));
+    let models = CloudProvider::Remote(remote)
+        .list_models(&journal)
+        .await
+        .unwrap();
+    assert!(
+        models
+            .iter()
+            .any(|m| m.id == "google/gemini-3.5-flash-lite")
+    );
+    assert!(
+        models
+            .iter()
+            .any(|m| m.id == "google/gemini-3.1-flash-lite")
+    );
+    assert!(models.iter().any(|m| m.id == "z-ai/glm-5.3-flash"));
+}
+
+#[tokio::test]
+async fn polza_flash_contract() {
+    let server = MockServer::start().await;
+    let dir = Scratch::new();
+    let mut gw = Gateway::for_test(&server, &dir.0, 0);
+    let profile = find_profile("polza").unwrap();
+    if let CloudProvider::Remote(remote) = &mut gw.provider {
+        remote.profile = profile;
+    }
+    gw.model = "google/gemini-3.1-flash-lite".to_owned();
+    Mock::given(method("POST")).respond_with(|req:&wiremock::Request|{
+        let body:Value=serde_json::from_slice(&req.body).unwrap();
+        let token=&body["response_format"]["json_schema"]["schema"]["properties"]["fact_0"]["enum"][0];
+        let content=json!({"order":[0],"fact_0":token,"presentation":"Steps","relation":"SingleSummary"}).to_string();
+        ResponseTemplate::new(200).set_body_json(json!({
+            "model":"google/gemini-3.1-flash-lite",
+            "usage":{"prompt_tokens":301,"completion_tokens":12,"total_tokens":313,"cost_rub":0.0061},
+            "choices":[{"finish_reason":"stop","message":{"role":"assistant","content":content}}]
+        }))
+    }).mount(&server).await;
+    let result = gw.test_connection().await;
+    let wire = server.received_requests().await.unwrap();
+    assert_eq!(wire.len(), 1);
+    let body: Value = serde_json::from_slice(&wire[0].body).unwrap();
+    assert_eq!(body["model"], "google/gemini-3.1-flash-lite");
+    assert_eq!(body["reasoning"]["effort"], "minimal");
+    assert_eq!(body["provider"]["allow_fallbacks"], false);
+    assert_eq!(body["provider"]["require_parameters"], true);
+    assert_eq!(
+        body["provider"]["only"],
+        json!(["google-ai-studio/flex", "google-vertex/global/flex"])
+    );
+    assert_eq!(body["response_format"]["json_schema"]["strict"], true);
+    assert_eq!(body["max_tokens"], 256);
+    assert_eq!(
+        body["provider"]["max_price"],
+        json!({"prompt":20,"completion":120,"request":0})
+    );
+    assert_eq!(
+        serde_json::to_value(result.unwrap()).unwrap()["cost_rub"],
+        0.0061
+    );
+}
+
+#[test]
 fn claims_are_bound_to_operation_scope_and_focus() {
     let phase = Phase::compose(Focus::Evidence);
     let token = phase.options(&[Revenue])[0].0.clone();
-    let response = json!({"claims":[token],"presentation":"SummaryFirst"}).to_string();
+    let response =
+        json!({"order":[0],"fact_0":token,"presentation":"SummaryFirst","relation":"SingleSummary"})
+            .to_string();
     assert!(validate_answer(&response, phase, &[Revenue]).is_ok());
     assert!(validate_answer(&response, phase, &[Debt]).is_err());
     assert!(validate_answer(&response, Phase::compose(Focus::Evidence), &[Revenue]).is_err());
     assert!(validate_answer(&response.replace("Range", "Peak"), phase, &[Revenue]).is_err());
+
+    // Reject duplicate index or mismatched fact slot even if token exists in another slot.
+    let phase2 = Phase::compose(Focus::Evidence);
+    let opts2 = phase2.options(&[Revenue, Debt]);
+    let t0 = &opts2[0].0;
+    let dup = json!({
+        "order": [0, 0],
+        "fact_0": t0,
+        "fact_1": t0,
+        "presentation": "SummaryFirst",
+        "relation": "CompareMetrics"
+    })
+    .to_string();
+    assert!(validate_answer(&dup, phase2, &[Revenue, Debt]).is_err());
 }
 
 #[tokio::test]
@@ -39,16 +201,23 @@ async fn every_cloud_contract_on_loopback() {
                 let body: Value = serde_json::from_slice(&req.body).unwrap();
                 let text = body["messages"][1]["content"].as_str().unwrap();
                 if let Some(token) = text.split_whitespace().find(|s| s.ends_with(":Range")) {
-                    completion(json!({"claims":[token],"presentation":"Steps"}))
+                    completion(json!({"order":[0],"fact_0":token,"presentation":"Steps","relation":"SingleSummary"}))
                 } else {
                     completion(json!({"order":[0],"focus":"Evidence"}))
                 }
             })
             .mount(&server)
             .await;
-        Mock::given(method("GET"))
-            .and(path("/v1/models"))
-            .and(header("Authorization", "Bearer synthetic-test-key"))
+        let catalog = Mock::given(method("GET")).and(path("/v1/models"));
+        let catalog = if profile.id == "polza" {
+            catalog.and(|req: &wiremock::Request| {
+                !req.headers.contains_key("authorization")
+                    && req.url.query().is_some_and(|q| q.starts_with("type=chat"))
+            })
+        } else {
+            catalog.and(header("Authorization", "Bearer synthetic-test-key"))
+        };
+        catalog
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":[{"id":"test"}]})))
             .mount(&server)
             .await;
@@ -93,6 +262,7 @@ impl Gateway {
             catalog: Default::default(),
             provider: CloudProvider::Remote(provider),
             model: "gpt-4.1-mini".into(),
+            routing: Default::default(),
             min_group: 5,
             journal: Journal(dir.into()),
             timeout_secs: 2,
@@ -156,6 +326,7 @@ async fn runtime_selection_does_not_trust_free_form_metadata_or_client_approval(
         min_group: 5,
         temperature_zero: true,
         custom_admin_approved: true,
+        routing: Default::default(),
     };
     assert!(
         gw.reconfigure(cfg.clone())
@@ -193,7 +364,7 @@ async fn invalid_dsl_still_counts_the_http_response_and_retries() {
         .await;
     Mock::given(method("POST"))
         .respond_with(completion(
-            json!({"claims":["stale:Range"],"presentation":"Steps"}),
+            json!({"order":[0],"fact_0":"stale:Range","presentation":"Steps","relation":"SingleSummary"}),
         ))
         .mount(&server)
         .await;
@@ -243,6 +414,73 @@ async fn cancellation_after_delivery_still_records_the_result() {
         Journal(dir.0.clone()).read().await.unwrap().lines().count(),
         2
     );
+}
+
+#[tokio::test]
+async fn review_wire_excludes_canaries_and_has_a_paired_digest() {
+    let dir = Scratch::new();
+    let server = MockServer::start().await;
+    let gateway = Gateway::for_test(&server, &dir.0, 0);
+    Mock::given(method("POST")).and(path("/v1/chat/completions"))
+        .respond_with(|req:&wiremock::Request|{
+            let body:Value=serde_json::from_slice(&req.body).unwrap();
+            let choices=&body["response_format"]["json_schema"]["schema"]["properties"]["fact_0"]["enum"];
+            completion(json!({"order":[0],"fact_0":choices[1],"presentation":"Steps","relation":"Verification"}))
+        }).mount(&server).await;
+    for (name, threshold) in [("CANARY_FIRST", 981237), ("CANARY_SECOND", 971329)] {
+        let q = engine::parse(
+            format!(
+                "Топ-3 должников с долгом выше {threshold} рублей. Сделай вывод о концентрации. {name}"
+            ),
+            "2026-12-01".parse().unwrap(),
+        );
+        let mut stats = GatewayCallStats::default();
+        let review = gateway
+            .compose_with_goals(
+                Uuid::new_v4(),
+                &q.ops,
+                &[Goal::Review],
+                Focus::Evidence,
+                &mut stats,
+            )
+            .await
+            .unwrap();
+        assert_eq!(review.claims, [Claim::StressTest]);
+        assert_eq!((stats.network_calls, stats.responses), (1, 1));
+    }
+    let wire = server.received_requests().await.unwrap();
+    let audit = gateway.audit().await.unwrap();
+    let records: Vec<Value> = audit
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!((wire.len(), records.len()), (2, 4));
+    let mut previous = String::new();
+    for (req, pair) in wire.iter().zip(records.as_chunks::<2>().0) {
+        let raw = std::str::from_utf8(&req.body).unwrap();
+        assert!(raw.is_ascii());
+        for marker in [
+            "CANARY",
+            "981237",
+            "971329",
+            "2026",
+            "synthetic-test-key",
+            "Rank",
+            "Above",
+            "Below",
+        ] {
+            assert!(!raw.contains(marker) && !pair[0]["request_body"].to_string().contains(marker));
+        }
+        assert_eq!(
+            pair[0]["payload_sha256"],
+            format!("{:x}", Sha256::digest(&req.body))
+        );
+        assert_eq!(pair[0]["audit_id"], pair[1]["audit_id"]);
+        let body: Value = serde_json::from_str(raw).unwrap();
+        let user = body["messages"][1]["content"].as_str().unwrap();
+        assert_ne!(user, previous);
+        previous = user.to_owned();
+    }
 }
 
 #[tokio::test]
@@ -326,14 +564,15 @@ async fn composition_uses_only_permitted_presentation_and_fact_references() {
         Mock::given(method("POST"))
             .respond_with(move |req:&wiremock::Request|{
                 let body:Value=serde_json::from_slice(&req.body).unwrap();
-                let c=&body["response_format"]["json_schema"]["schema"]["properties"]["claims"]["items"]["enum"];
+                let f0=&body["response_format"]["json_schema"]["schema"]["properties"]["fact_0"]["enum"];
+                let f1=&body["response_format"]["json_schema"]["schema"]["properties"]["fact_1"]["enum"];
                 completion(match mode {
-                    0=>json!({"claims":[c[2],c[0]],"presentation":"TableFirst"}),
-                    1=>json!({"claims":[c[0],c[2]],"presentation":"Steps"}),
-                    2=>json!({"claims":["unknown:Range",c[0]],"presentation":"SummaryFirst"}),
-                    3=>json!({"claims":[c[0],c[2]],"presentation":"private-provider-error"}),
-                    4=>json!({"claims":[c[2],c[3]],"presentation":"TableFirst"}),
-                    _=>json!({"claims":[c[2],c[0]],"presentation":"TableFirst","answer":"invented"}),
+                    0=>json!({"order":[1,0],"fact_0":f0[0],"fact_1":f1[0],"presentation":"TableFirst","relation":"CompareMetrics"}),
+                    1=>json!({"order":[0,1],"fact_0":f0[0],"fact_1":f1[0],"presentation":"Steps","relation":"CompareMetrics"}),
+                    2=>json!({"order":[0,1],"fact_0":"unknown:Range","fact_1":f1[0],"presentation":"SummaryFirst","relation":"CompareMetrics"}),
+                    3=>json!({"order":[0,1],"fact_0":f0[0],"fact_1":f1[0],"presentation":"private-provider-error","relation":"CompareMetrics"}),
+                    4=>json!({"order":[1,1],"fact_0":f0[0],"fact_1":f1[1],"presentation":"TableFirst","relation":"CompareMetrics"}),
+                    _=>json!({"order":[1,0],"fact_0":f0[0],"fact_1":f1[0],"presentation":"TableFirst","relation":"CompareMetrics","answer":"invented"}),
                 })
             })
             .up_to_n_times(1)
@@ -366,6 +605,7 @@ async fn mock_has_no_audit_file() {
         catalog: Default::default(),
         provider: CloudProvider::Mock(MockProvider),
         model: "mock-v1".into(),
+        routing: Default::default(),
         journal: Journal(dir.0.clone()),
         min_group: 5,
         timeout_secs: 5,
@@ -407,8 +647,8 @@ async fn presentation_must_be_a_json_string() {
     Mock::given(method("POST"))
         .respond_with(|req:&wiremock::Request|{
             let body:Value=serde_json::from_slice(&req.body).unwrap();
-            let token=&body["response_format"]["json_schema"]["schema"]["properties"]["claims"]["items"]["enum"][0];
-            completion(json!({"claims":[token], "presentation":{"SummaryFirst":null}}))
+            let token=&body["response_format"]["json_schema"]["schema"]["properties"]["fact_0"]["enum"][0];
+            completion(json!({"order":[0],"fact_0":token,"presentation":{"SummaryFirst":null},"relation":"SingleSummary"}))
         })
         .mount(&server)
         .await;
@@ -449,6 +689,7 @@ async fn mock_and_policy_decisions_are_not_counted_as_network_attempts() {
         catalog: Default::default(),
         provider: CloudProvider::Mock(MockProvider),
         model: "mock-v1".into(),
+        routing: Default::default(),
         journal: Journal(dir.0.clone()),
         min_group: 5,
         timeout_secs: 5,
@@ -607,4 +848,248 @@ fn registry_and_ssrf_url_validation() {
     ] {
         assert!(provider::validate_base_url(&format!("https://{host}/v1"), custom, true).is_err());
     }
+}
+
+#[tokio::test]
+async fn invalid_structured_llm_response_and_duplicate_fact_reference_are_rejected_and_classified()
+{
+    let dir = Scratch::new();
+    let server = MockServer::start().await;
+    let gateway = Gateway::for_test(&server, &dir.0, 0);
+
+    // Case 10: Invalid structured JSON response -> schema_mismatch / invalid_json
+    Mock::given(method("POST"))
+        .respond_with(completion(json!({"unexpected": true})))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    let mut stats = GatewayCallStats::default();
+    let err_invalid = gateway
+        .compose_with_goals(
+            Uuid::new_v4(),
+            &[Revenue, Debt],
+            &[Goal::Result, Goal::Count],
+            Focus::Evidence,
+            &mut stats,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(classify_error(&err_invalid), "schema_mismatch");
+
+    // Case 11a: Duplicate order index [0, 0] -> duplicate_or_missing_fact
+    Mock::given(method("POST"))
+        .respond_with(|req: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            let f0 = &body["response_format"]["json_schema"]["schema"]["properties"]["fact_0"]
+                ["enum"][0];
+            let f1 = &body["response_format"]["json_schema"]["schema"]["properties"]["fact_1"]
+                ["enum"][0];
+            completion(json!({
+                "order": [0, 0],
+                "fact_0": f0,
+                "fact_1": f1,
+                "presentation": "SummaryFirst",
+                "relation": "OrderVsRealization"
+            }))
+        })
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    let err_dup_order = gateway
+        .compose_with_goals(
+            Uuid::new_v4(),
+            &[Revenue, Debt],
+            &[Goal::Result, Goal::Count],
+            Focus::Evidence,
+            &mut stats,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(classify_error(&err_dup_order), "duplicate_or_missing_fact");
+
+    // Case 11b: Duplicate fact_0 token passed in fact_1 -> duplicate_or_missing_fact or unknown_predicate
+    Mock::given(method("POST"))
+        .respond_with(|req: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            let f0 = &body["response_format"]["json_schema"]["schema"]["properties"]["fact_0"]
+                ["enum"][0];
+            completion(json!({
+                "order": [0, 1],
+                "fact_0": f0,
+                "fact_1": f0,
+                "presentation": "SummaryFirst",
+                "relation": "OrderVsRealization"
+            }))
+        })
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    let err_dup_token = gateway
+        .compose_with_goals(
+            Uuid::new_v4(),
+            &[Revenue, Debt],
+            &[Goal::Result, Goal::Count],
+            Focus::Evidence,
+            &mut stats,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        classify_error(&err_dup_token),
+        "duplicate_or_missing_fact" | "unknown_predicate"
+    ));
+}
+
+#[tokio::test]
+async fn polza_glm_and_routing_adapt_parameters_without_lock() {
+    let server = MockServer::start().await;
+    let dir = Scratch::new();
+    let mut gw = Gateway::for_test(&server, &dir.0, 0);
+    let profile = find_profile("polza").unwrap();
+    if let CloudProvider::Remote(remote) = &mut gw.provider {
+        remote.profile = profile;
+    }
+    gw.model = "z-ai/glm-5.3-flash".to_owned();
+    Mock::given(method("POST"))
+        .respond_with(|req: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            let token =
+                &body["response_format"]["json_schema"]["schema"]["properties"]["fact_0"]["enum"][0];
+            completion(json!({"order":[0],"fact_0":token,"presentation":"SummaryFirst","relation":"SingleSummary"}))
+        })
+        .mount(&server)
+        .await;
+    gw.test_connection().await.unwrap();
+    let wire = server.received_requests().await.unwrap();
+    let body: Value = serde_json::from_slice(&wire[0].body).unwrap();
+    // GLM 5.3 Flash does NOT support "minimal" reasoning effort; must omit reasoning & NOT lock google-vertex/global/flex.
+    assert_eq!(body["model"], "z-ai/glm-5.3-flash");
+    assert!(body.get("reasoning").is_none());
+    assert_eq!(body["max_tokens"], 960);
+    assert_eq!(body["provider"]["allow_fallbacks"], false);
+    assert_eq!(body["provider"]["require_parameters"], true);
+    let only: Vec<String> = serde_json::from_value(body["provider"]["only"].clone()).unwrap();
+    assert!(!only.is_empty());
+    assert!(!only.contains(&"google-vertex/global/flex".to_owned()));
+}
+
+#[tokio::test]
+async fn http_error_codes_are_safely_classified_without_raw_body_leakage() {
+    let server = MockServer::start().await;
+    let dir = Scratch::new();
+    let gw = Gateway::for_test(&server, &dir.0, 0);
+    let cases = [
+        (
+            400,
+            json!({"error":{"message":"invalid reasoning_effort: sensitive-raw-text"}}),
+            "incompatible_parameter",
+        ),
+        (
+            401,
+            json!({"error":{"message":"bad key sk-secret-raw"}}),
+            "auth_failed",
+        ),
+        (
+            402,
+            json!({"error":{"message":"insufficient balance"}}),
+            "insufficient_balance",
+        ),
+        (
+            403,
+            json!({"error":{"message":"forbidden raw details"}}),
+            "access_forbidden",
+        ),
+        (
+            404,
+            json!({"error":{"message":"model not found"}}),
+            "model_unavailable",
+        ),
+        (
+            429,
+            json!({"error":{"message":"rate limit raw"}}),
+            "rate_limited",
+        ),
+        (
+            503,
+            json!({"error":{"message":"no provider available for google-vertex/global/flex"}}),
+            "route_unavailable",
+        ),
+    ];
+    for (status, body, expected_code) in cases {
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(status).set_body_json(body))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        let err = gw.plan(Uuid::new_v4(), &[Revenue]).await.unwrap_err();
+        assert_eq!(classify_error(&err), expected_code);
+        assert_eq!(extract_http_status(&err), Some(status));
+        let rendered = format!("{err:?}");
+        assert!(!rendered.contains("sensitive-raw-text"));
+        assert!(!rendered.contains("sk-secret-raw"));
+        assert!(!rendered.contains("forbidden raw details"));
+    }
+    let audit = gw.audit().await.unwrap();
+    assert!(!audit.contains("sensitive-raw-text"));
+    assert!(!audit.contains("sk-secret-raw"));
+    assert!(audit.contains("\"error_code\":\"route_unavailable\""));
+    assert!(audit.contains("\"http_status\":503"));
+}
+
+#[tokio::test]
+async fn catalog_rejects_unstructured_model_and_preserves_capabilities() {
+    let bytes = json!({
+        "data": [
+            {
+                "id": "z-ai/glm-5.3-flash",
+                "name": "Z.ai: GLM 5.3 Flash",
+                "supported_parameters": ["max_tokens","temperature","response_format","structured_outputs","reasoning","reasoning_effort"],
+                "top_provider": {
+                    "name": "z-ai/fp8",
+                    "pricing": {"prompt_per_million": "18.33", "completion_per_million": "61.12"},
+                    "capabilities": {
+                        "json_schema_strict": {"status": "supported"},
+                        "json_object": {"status": "supported"},
+                        "reasoning_effort": {"status": "supported", "values": ["max","high","low"]}
+                    }
+                },
+                "providers": []
+            },
+            {
+                "id": "z-ai/glm-4.5v",
+                "name": "Z.AI: GLM 4.5V",
+                "supported_parameters": ["max_tokens","temperature"],
+                "providers": []
+            }
+        ]
+    })
+    .to_string()
+    .into_bytes();
+    let entries = provider::parse_catalog_response(&bytes, None, "polza").unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].json_schema, SupportLevel::Supported);
+    assert_eq!(entries[1].json_schema, SupportLevel::Unsupported);
+    assert_eq!(entries[1].json_object, SupportLevel::Unsupported);
+
+    let cfg = GatewayConfig {
+        provider_id: "polza".into(),
+        base_url: None,
+        model: Some("z-ai/glm-4.5v".into()),
+        api_key: Some("synthetic-test-key".into()),
+        timeout_secs: 20,
+        retries: 0,
+        min_group: 5,
+        temperature_zero: true,
+        custom_admin_approved: false,
+        routing: RoutingOptions::default(),
+    };
+    let dir = Scratch::new();
+    let server = MockServer::start().await;
+    let gw = Gateway::for_test(&server, &dir.0, 0);
+    let err = gw
+        .reconfigure_with_catalog(cfg, &entries)
+        .await
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("structured JSON output"));
 }

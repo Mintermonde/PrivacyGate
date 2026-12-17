@@ -1,0 +1,121 @@
+import { chromium } from "@playwright/test"
+import { DatabaseSync } from "node:sqlite"
+import { mkdirSync, readFileSync } from "node:fs"
+
+const [, , pass, profile, url, busy] = process.argv
+if (pass === "seed") {
+  mkdirSync(`${profile}/databases`, { recursive: true })
+  const db = new DatabaseSync(`${profile}/databases/synthetic.sqlite`)
+  const schema = readFileSync("src/data.rs", "utf8").split("];")[0]
+  const tables = [...schema.matchAll(/\(\s*"([^"]+)",\s*"([^"]+)"/g)]
+  if (tables.length !== 15) throw Error("Unexpected schema")
+  for (const [, table, fields] of tables)
+    db.exec(`CREATE TABLE "${table}" (${fields.split(" ").map(f => `"${f}" TEXT`).join(",")})`)
+  db.exec(`INSERT INTO Catalog_Склады VALUES ('w','Основной');
+    INSERT INTO Catalog_Номенклатура(Ref_Key,Description,Группа,DeletionMark) VALUES('p','Пример','Тест',0);
+    INSERT INTO AccumulationRegister_ТоварыНаСкладах VALUES('2026-10-01','r','Receipt','p','w',4)`)
+  for(let i=1;i<=5;i++){
+    db.prepare("INSERT INTO Catalog_Контрагенты(Ref_Key,Description,ТипКонтрагента,DeletionMark) VALUES(?,?,'Юридическое лицо',0)").run(`c${i}`,`Тест ${i}`)
+    db.prepare("INSERT INTO Document_РеализацияТоваровУслуг VALUES(?,?,'2026-09-10',1,0,'','org',?,?)").run(`r${i}`,`n${i}`,`c${i}`,String(i*100))
+  }
+  db.close()
+  process.exit()
+}
+
+let stage = "connect"
+try {
+  const port = Number(readFileSync(`${profile}/WebView2/EBWebView/DevToolsActivePort`, "utf8").split("\n")[0])
+  const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`, { timeout: 10000 })
+  const page = browser.contexts()[0].pages().find(p => p.url() === `${url}/`)
+  stage = "sign-in"
+  page.setDefaultTimeout(15000)
+  const button = name => page.getByRole("button", { name, exact: true })
+  const input = page.getByLabel("Новый запрос")
+  await input.waitFor()
+  if (pass === "1") {
+    stage = "window controls"
+    const bar = page.locator(".bar")
+    await bar.getByRole("button", { name: "Развернуть", exact: true }).click()
+    stage = "maximize"
+    await button("Восстановить").waitFor()
+    stage = "double-click restore"
+    await bar.dblclick({ position: { x: 16, y: 20 } })
+    await button("Развернуть").waitFor()
+    stage = "light theme"
+    await button("Включить светлую тему").click()
+    await page.locator('.shell[data-theme="light"] .bar .window-controls').waitFor()
+    await button("Включить чёрную тему").click()
+    stage = "reload"
+    await page.reload()
+    stage = "session after reload"
+    await input.waitFor()
+    stage = "popup"
+    const dest = `http://127.0.0.1:${busy}/`
+    await page.evaluate(url => { window.open(url) }, dest)
+    stage = "navigation"
+    await page.evaluate(url => { location.assign(url) }, dest)
+    await button("Настройки").click()
+    await button("Инспектор").waitFor()
+    stage = "origin"
+    if (page.url() !== `${url}/`) throw Error()
+    stage = "window count"
+    if (page.context().pages().length !== 1) throw Error()
+  }
+  if (pass === "2") {
+    stage = "create"
+    await Promise.all([page.waitForResponse(r => r.url() === `${url}/api/chats` && r.request().method() === "POST" && r.ok()), page.locator("button.new:visible").click()])
+    stage = "attach"
+    const [chooser] = await Promise.all([page.waitForEvent("filechooser"), button("Прикрепить текстовый файл").click()])
+    await chooser.setFiles({ name: "test.txt", mimeType: "text/plain", buffer: Buffer.from("synthetic") })
+    await page.waitForFunction(() => document.querySelector("textarea")?.value.includes("synthetic"))
+    stage = "database"
+    await button("Подключить базу данных").click()
+    await page.locator(".db-option").filter({ hasText: "synthetic.sqlite" }).click()
+    await button("База данных synthetic.sqlite").waitFor()
+    stage = "query"
+    await input.fill("Какая выручка за ноябрь 2026 года?")
+    await Promise.all([page.waitForResponse(r => r.url() === `${url}/api/chat/query` && r.ok()), button("Отправить").click()])
+    async function query(text) {
+      await input.fill(text)
+      const [response]=await Promise.all([page.waitForResponse(r=>r.url()===`${url}/api/chat/query` && r.ok()),button("Отправить").click()])
+      const result=await response.json()
+      if(result.trace.coverage!=="COMPLETE"||result.llm.network_calls)throw Error()
+      return result
+    }
+    stage="sections"
+    await query("Выручка за сентябрь 2026 года; топ-3 должников; остатки ниже 10 единиц")
+    for(const name of ["Продажи","Задолженность","Складские риски"])await page.getByRole("table",{name,exact:true}).waitFor()
+    stage="dialogue"
+    const first=await query("Топ-5 должников")
+    const next=await query("А теперь только первых трёх и посчитай их общий долг")
+    if(first.structured_data.rows.length!==5||next.structured_data.rows.length!==3||!next.answer.includes("1200.00"))throw Error()
+    stage = "providers"
+    await button("Настройки").click()
+    await button("LLM-провайдеры").click()
+    await page.getByRole("heading", { name: "Параметры модели" }).waitFor()
+    stage = "inspector"
+    await button("Инспектор").click()
+    await button("Перейти в журнал").click()
+    stage = "audit"
+    await page.getByLabel("Поиск по журналу").waitFor()
+    stage = "minimize from settings"
+    await button("Свернуть").click()
+  }
+  if (pass === "3") {
+    stage = "scaled controls"
+    if (!await page.locator(".bar .window-controls").evaluate(el =>
+      devicePixelRatio === 1.25 && el.getBoundingClientRect().right <= innerWidth)) throw Error()
+    stage = "history"
+    await page.getByRole("navigation", { name: "Список чатов" }).getByText(/выручка/).first().click()
+    await button("База данных synthetic.sqlite").waitFor()
+    await page.getByText("Какая выручка за ноябрь 2026 года?", { exact: true }).last().waitFor()
+    stage = "close"
+    await button("Закрыть окно").click()
+  }
+  await browser.close()
+  console.log(`WebView2 pass ${pass}: OK`)
+} catch (error) {
+  console.error(error.message.match(/net::ERR_[A-Z_]+|Timeout|Target closed|Protocol error|interrupted|not supported|closed|detached/)?.[0] ?? "assertion")
+  console.error(`WebView2 pass ${pass}: failed at ${stage}`)
+  process.exit(1)
+}

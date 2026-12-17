@@ -55,6 +55,15 @@ kbd { font: 500 11px var(--font-sans); color: var(--color-muted); margin-left: a
 .bar .chat-theme { margin-left:auto; border-radius:50%; }
 .bar .chat-theme:hover svg { transform:rotate(25deg); }
 .bar strong { font-weight: 630; letter-spacing: -.02em; }
+.bar:has(.window-controls) { padding-right: 10px; }
+.window-controls { display: flex; flex: none; align-items: center; gap: 2px; color: inherit; }
+.window-controls button { display: grid; place-items: center; width: clamp(32px, 4vw, 42px); height: 34px; border-radius: 8px; }
+.window-controls button:hover { background: color-mix(in srgb, currentColor 9%, transparent); }
+.window-controls button:last-child:hover { background: #c42b1c; color: white; }
+.window-controls svg { width: 15px; height: 15px; }
+.window-controls button:nth-child(2) svg { width: 13px; height: 13px; }
+.login > .window-controls, .center > .window-controls { position: fixed; top: 16px; right: 10px; z-index: 1; }
+.login:has(.window-controls) .access-theme { top: 13px; right: calc(26px + clamp(96px, 12vw, 126px)); }
 .mobile { display: none; }
 .drawer { width: min(320px,90vw); height: 100dvh; max-height: 100dvh; margin: 0; }
 .drawer[open] { animation: slide .22s ease-out; }
@@ -131,6 +140,8 @@ kbd { font: 500 11px var(--font-sans); color: var(--color-muted); margin-left: a
 .stream { padding: 36px 0 22px; position: relative; z-index: -1; }
 .bubble { margin-left: auto; width: fit-content; max-width: 70%; padding: 10px 16px; background: #1a1a1c; white-space: pre-wrap; border-radius: 22px; overflow-wrap:anywhere; }
 .response { display: grid; grid-template-columns: minmax(0,1fr); gap: 14px; margin: 14px 0 34px; line-height: 1.75; }
+.response [role="region"] { max-height: 48vh; }
+.response td { min-width: 7rem; }
 .shell[data-theme=light] .bubble { background:#ebecef; }
 .answer-text { overflow-wrap:anywhere; white-space:pre-wrap; }
 .answer-text > * + * { margin-top:.96em; }
@@ -138,6 +149,9 @@ kbd { font: 500 11px var(--font-sans); color: var(--color-muted); margin-left: a
 .answer-text ul { list-style:disc; }
 .answer-text ol { list-style:decimal; }
 .answer-text strong { font-weight:750; }
+.response [role="region"] { max-height: min(60vh, 36rem); }
+.response th { position:sticky; top:0; z-index:1; }
+.response td { font-variant-numeric:tabular-nums; }
 .answer-tools { position:relative; display:flex; align-items:center; gap:3px; margin:-6px 0 0 -6px; color:var(--color-muted); }
 .answer-tools .icon { width:27px; height:28px; color:inherit; border-radius:7px; }
 .answer-tools .icon svg { width:15px; height:15px; stroke-width:1.65; }

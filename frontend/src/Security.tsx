@@ -4,8 +4,33 @@ import { Braces, ClipboardList, Download, ScanLine, Search, ShieldCheck } from "
 import { useApi, useAudit, useHistory, type Audit, type Result } from "./api"
 import { Button, Card, Facts, Failure, Loading, Status } from "./components/ui"
 
+const rejectionLabel: Record<string, string> = {
+  auth_failed: "Ошибка авторизации у провайдера",
+  insufficient_balance: "Недостаточный баланс у провайдера",
+  access_forbidden: "Доступ запрещён провайдером",
+  model_unavailable: "Модель недоступна у провайдера",
+  route_unavailable: "Маршрут поставщика недоступен",
+  price_limit_exceeded: "Превышен лимит стоимости max_price",
+  incompatible_parameter: "Несовместимый параметр запроса для модели",
+  rate_limited: "Превышен лимит запросов (Rate Limit)",
+  provider_http_5xx: "Временная ошибка сервера провайдера",
+  provider_timeout: "Таймаут обращения к провайдеру",
+  provider_error: "Неизвестная ошибка провайдера",
+  duplicate_or_missing_fact: "Дубль или пропуск ссылки на факт",
+  unknown_predicate: "Неизвестный предикат модели",
+  schema_mismatch: "Нарушение схемы ответа модели",
+  invalid_json: "Невалидный JSON ответа модели",
+  payload_blocked: "Заблокировано исходящей политикой",
+  provider_rejected: "Провайдер отклонил ответ",
+  provider_unavailable: "Провайдер недоступен",
+  validation_failed: "Ошибка валидации ответа",
+}
+
 function Payload({ item }: { item: Audit }) {
-  if (!item.request_body) return <p>{item.method === "GET" ? "GET · без тела" : `HTTP: ${item.http_status ?? "нет ответа"}`}</p>
+  if (!item.request_body) {
+    const code = item.error_code ? ` · ${rejectionLabel[item.error_code] ?? item.error_code} (${item.error_code})` : ""
+    return <p>{item.method === "GET" ? `GET · без тела${item.http_status ? ` · HTTP ${item.http_status}` : ""}${code}` : `HTTP: ${item.http_status ?? "нет ответа"}${code}`}</p>
+  }
   return <details>
     <summary>Тело запроса · JSON</summary>
     <pre>{JSON.stringify(item.request_body, null, 2)}</pre>
@@ -28,10 +53,26 @@ function Trace({ result, audit }: { result: Result; audit: (request: string) => 
       <dl className="timeline">
         <dt>Исходный вопрос</dt><dd>{result.question}</dd>
         <dt>Категории чувствительных данных</dt><dd>{trace.categories.join(", ") || "Не указаны"}</dd>
-        <dt>Безопасное представление задачи</dt><dd>{trace.intent || "Нет данных"}</dd>
+        <dt>Безопасное представление задачи</dt><dd>{trace.intent || "Нет данных"}{trace.goals?.length ? ` · Цели: ${trace.goals.join(", ")}` : ""}</dd>
+        {trace.unsupported?.length ? <><dt>Неподдерживаемые фрагменты</dt><dd>{trace.unsupported.join(" ")}</dd></> : null}
         <dt>Выбранный план</dt><dd><Steps values={trace.plan} /></dd>
         <dt>Локальные операции</dt><dd><Steps values={trace.operations} /></dd>
         <dt>Решение политики</dt><dd><strong>{trace.decision}</strong><p className="mt-1 text-muted">{result.privacy_summary}</p></dd>
+        <dt>Полнота и статус ответа</dt><dd>{trace.coverage || "Не оценивалась"}{trace.obligations?.some(o => !o.satisfied) ? ` · не подтверждено: ${trace.obligations.filter(o => !o.satisfied).map(o => `${o.operation}:${o.requirement}`).join(", ")}` : ""}</dd>
+        {trace.execution && <>
+          <dt>Исполнение</dt><dd>{trace.execution}</dd>
+          <dt>Проверка ответа модели</dt><dd>{trace.validation}</dd>
+          <dt>Передача данных</dt><dd>{trace.security}</dd>
+        </>}
+        {!!trace.obligations?.length && <><dt>Проверка условий</dt><dd>
+          <Steps values={trace.obligations.map(o => `${o.branch+1}. ${o.operation}: ${o.requirement} — ${o.satisfied ? "подтверждено" : "не подтверждено"}`)} />
+        </dd></>}
+        <dt>Режим ИИ и сеть</dt><dd>{result.llm?.mode_label || result.llm?.source || "Local deterministic answer"}{result.llm?.provider ? ` (${result.llm.provider}${result.llm.model ? ` · ${result.llm.model}` : ""})` : ""} · сетевых запросов: {result.llm?.network_calls ?? 0}</dd>
+        {result.llm?.model_contribution ? <><dt>Вклад модели</dt><dd>{result.llm.model_contribution}</dd></> : null}
+        <dt>Утверждения и fallback</dt><dd>{trace.fallback_used
+          ? `Использован локальный fallback (${trace.failure_stage ?? "этап"}${trace.http_status ? ` · HTTP ${trace.http_status}` : ""}: ${trace.rejection_reason ? `${rejectionLabel[trace.rejection_reason] ?? trace.rejection_reason} [${trace.rejection_reason}]` : "ошибка"})`
+          : !result.llm?.network_calls ? (result.llm?.source === "mock" ? "Симулятор без вызова модели" : "Модель не вызывалась")
+          : result.llm.answer_valid ? "Утверждения проверены" : "Утверждения не подтверждены"}</dd>
         <dt>Результат локальной подстановки</dt><dd>{trace.binding || "Нет данных"}</dd>
       </dl>
       <Status value={result.status} /><p className="whitespace-pre-wrap">{result.answer}</p>
@@ -78,10 +119,12 @@ export function Inspector({ id, setId, audit }: {
 
 export function AuditLog({ request, inspect }: { request: string; inspect: (id: string) => void }) {
   const log = useAudit()
+  const security = useQuery({ queryKey: ["security"], queryFn: useApi().security })
   const [search, setSearch] = useState(request)
   const [status, setStatus] = useState("")
   const download = useMutation({ mutationFn: useApi().exportLog })
   const term = search.trim().toLowerCase()
+  const events = security.data?.filter(e => !status && (!term || `${e.request_id} ${e.reason}`.toLowerCase().includes(term)))
   const items = log.data?.filter(item => (!status || item.delivery_status === status) &&
     (request && search === request ? item.request_id === request : !term || JSON.stringify(item).toLowerCase().includes(term)))
   return <div className="stack">
@@ -102,7 +145,14 @@ export function AuditLog({ request, inspect }: { request: string; inspect: (id: 
     {download.isError && <Failure error={download.error} />}
     {log.isPending && <Loading />}
     {log.isError && <Failure error={log.error} retry={log.refetch} />}
-    {items?.length === 0 && <Card>{log.data?.length ? "Нет совпадений" : "Журнал пока пуст"}</Card>}
+    {security.isError && <Failure error={security.error} retry={security.refetch} />}
+    {events?.map(e => <Card key={e.request_id}>
+      <h2>Локальная блокировка</h2>
+      <p>{e.reason}. Модель не вызывалась. Сетевых запросов: {e.network_calls}.</p>
+      <Facts items={[["Время", e.timestamp], ["ID запроса", e.request_id]]} />
+      <Button variant="link" onClick={() => inspect(e.request_id)}>Открыть в инспекторе</Button>
+    </Card>)}
+    {items?.length === 0 && !events?.length && <Card>{log.data?.length ? "Нет совпадений" : "Журнал пока пуст"}</Card>}
     {items?.map(item => <Card key={`${item.audit_id}-${item.delivery_status}`}>
       <div className="row flex-wrap justify-between">
         <h2>{item.provider}</h2><Status value={item.delivery_status} />

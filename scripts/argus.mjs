@@ -382,7 +382,7 @@ function build(db) {
 function api(path, question, revision) {
   return new Promise((resolve, reject) => {
     const req = request({
-      hostname: '127.0.0.1', port: 8787, agent: false, path,
+      hostname: '127.0.0.1', port: Number(process.env.PRIVACYGATE_PORT || 8787), agent: false, path,
       method: question ? 'POST' : 'GET',
       headers: { Authorization: `Bearer ${process.env.PRIVACYGATE_TOKEN}`, 'Content-Type': 'application/json',
         ...(revision && {'X-Provider-Revision': revision}) },

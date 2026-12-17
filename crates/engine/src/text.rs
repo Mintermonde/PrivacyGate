@@ -184,7 +184,7 @@ async fn invoice(db: &SqlitePool, q: &Request) -> anyhow::Result<LocalFact> {
     let (id, customer, body, from_inline) = if let Some(Some(inline)) = inline_body {
         (String::new(), String::new(), inline, true)
     } else {
-        let (from, to) = q.range();
+        let (from, to) = q.range_for(Operation::Invoice);
         let letters = sqlx::query_as::<_, (String, String, String, String, String)>(
             "
             SELECT CAST(m.Номер AS TEXT),m.Канал,m.Направление,coalesce(c.Description,''),m.Текст
@@ -320,7 +320,8 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> anyhow::Result<
     }
     let text = &q.text;
     let target = topic(text);
-    let summary = has(text, &["чаще", "частые", "частот", "распростран", "типичн"]);
+    let analysis = q.semantic.group == crate::Group::Reason;
+    let summary = analysis || has(text, &["чаще", "частые", "частот", "распростран", "типичн"]);
     let complaints = summary || target == COMPLAINT;
     let specific = matches!(
         target,
@@ -333,10 +334,11 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> anyhow::Result<
     let reference = message_number(text);
     let comments = text.contains("комментар");
     let payments = text.contains("назначени");
-    let incoming_only = has(text, &["входящ"]);
+    let incoming_only = analysis || has(text, &["входящ"]);
     let outgoing_only = has(text, &["исходящ"]) && !incoming_only;
-    let search_all =
-        (specific || complaints) && !has(text, &["сообщен", "обращен", "письм", "звонк", "заметк"]);
+    let search_all = !analysis
+        && (specific || complaints)
+        && !has(text, &["сообщен", "обращен", "письм", "звонк", "заметк"]);
     let mut fact = LocalFact::table(
         &[
             "Заказ",
@@ -389,7 +391,8 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> anyhow::Result<
     let mut counts = BTreeMap::new();
     for row in rows {
         let day: String = row.try_get("day")?;
-        if !q.periods.is_empty() && !q.periods.iter().any(|(a, b)| a <= &day && &day <= b) {
+        let msg_periods = q.periods_for(Operation::Messages);
+        if !msg_periods.is_empty() && !msg_periods.iter().any(|(a, b)| a <= &day && &day <= b) {
             continue;
         }
         let channel: &str = row.try_get("channel")?;
@@ -402,6 +405,14 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> anyhow::Result<
         }
         let body: &str = row.try_get("body")?;
         let normalized = norm(body);
+        if q.semantic.delivery
+            && !has(
+                &normalized,
+                &["достав", "курьер", "привез", "приех", "привоз"],
+            )
+        {
+            continue;
+        }
         let label = topic(&normalized);
         let direction = norm(row.try_get("direction")?);
         if ((specific || complaints || sender) && direction.starts_with("исх"))
@@ -410,6 +421,10 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> anyhow::Result<
             || (specific && label != target)
             || (complaints && !matches!(label, DELAY | QUALITY | COMPLAINT))
         {
+            continue;
+        }
+        *counts.entry(label).or_insert(0usize) += 1;
+        if summary {
             continue;
         }
         let mut customer: String = row.try_get("customer")?;
@@ -427,7 +442,6 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> anyhow::Result<
             }
             fact.answer = format!("Вероятный отправитель: {customer}. Личность не подтверждена.");
         }
-        *counts.entry(label).or_insert(0usize) += 1;
         let id: &str = row.try_get("id")?;
         fact.rows.push(vec![
             row.try_get("ord")?,
@@ -443,14 +457,40 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> anyhow::Result<
         ]);
     }
     if summary {
+        let total: usize = counts.values().sum();
         let mut ranked: Vec<_> = counts.into_iter().collect();
-        ranked.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+        if q.semantic.ascending() {
+            ranked.sort_by_key(|(_, n)| *n);
+        } else {
+            ranked.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+        }
+        fact.matched = Some(ranked.len());
+        fact.metric = Some(1);
         fact.columns = vec!["Проблема".into(), "Обращений".into()];
         fact.rows = ranked
             .into_iter()
             .map(|(label, n)| vec![label.into(), n.to_string()])
             .collect();
-        if let Some(first) = fact.rows.first() {
+        if q.semantic.recommend {
+            fact.columns.push("Рекомендация".into());
+            for row in &mut fact.rows {
+                row.push(
+                    match row[0].as_str() {
+                        DELAY => "Проверять сроки передачи курьеру и предупреждать о переносах.",
+                        QUALITY => "Проверять комплектность и упаковку при отгрузке и вручении.",
+                        _ => {
+                            "Уточнить обстоятельства у клиента и разобрать обращение с диспетчером."
+                        }
+                    }
+                    .into(),
+                );
+            }
+        }
+        if analysis {
+            fact.answer = format!(
+                "Найдено обращений: {total}. Темы по тексту жалоб — возможные причины, а не установленные факты."
+            );
+        } else if let Some(first) = fact.rows.first() {
             fact.answer = format!("Чаще всего: {} — {}.", first[0], first[1]);
         }
     } else if q.count {

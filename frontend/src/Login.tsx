@@ -2,6 +2,7 @@ import { useState } from "react"
 import { ChevronDown, Eye, EyeOff, KeyRound, LockKeyhole } from "lucide-react"
 import { useReducedMotion } from "motion/react"
 import { ThemeToggle, useAppearance } from "./Appearance"
+import { WindowControls } from "./WindowControls"
 import { Backdrop } from "./Backdrop"
 import { Loading } from "./components/ui"
 import "./login.css"
@@ -25,6 +26,7 @@ export function Login({ enter, message }: { enter: (token: string) => void; mess
       <Backdrop prefs={prefs} still={still} />
     </div>}
     <ThemeToggle className="access-theme" prefs={prefs} change={change} />
+    <WindowControls />
     <section aria-labelledby="access-heading">
       <Gate />
       <h1 id="access-heading">Вход в PrivacyGate</h1>
@@ -51,8 +53,8 @@ export function Login({ enter, message }: { enter: (token: string) => void; mess
       </form>
       <details>
         <summary>Где взять токен? <ChevronDown size={15} /></summary>
-        <p>Для автоматического входа запустите <strong>PrivacyGate.cmd</strong> в папке приложения.</p>
-        <p>Для ручного входа скопируйте токен из файла <code>.private/access-token</code> или запросите его у администратора.</p>
+          <p>Для автоматического входа перезапустите настольный <strong>PrivacyGate.exe</strong>. При запуске через <strong>PrivacyGate.cmd</strong> используйте токен из .private/access-token или заданный оператором.</p>
+          <p>Для ручного входа нужен токен локального сервера. Это не API-ключ нейросети.</p>
       </details>
       {failed && <p className="access-error" role="status">Браузер не сохранил выбор темы.</p>}
     </section>
@@ -62,6 +64,7 @@ export function Login({ enter, message }: { enter: (token: string) => void; mess
 export function AccessStatus({ error, retry, back }: { error?: Error; retry?: () => void; back?: () => void }) {
   const { prefs, style } = useAppearance()
   return <main className="login" style={style} data-theme={prefs.theme} data-motion={prefs.motion}>
+    <WindowControls />
     <section>
       {error ? <>
         <Gate />

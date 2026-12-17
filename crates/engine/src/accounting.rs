@@ -15,7 +15,7 @@ const WAREHOUSES: &str = "Catalog_Склады";
 const STOCK: &str = "AccumulationRegister_ТоварыНаСкладах";
 const PAYROLL: &str = "Document_НачислениеЗарплаты";
 
-async fn active(db: &SqlitePool, table: &str, alias: &str) -> Result<String> {
+pub(crate) async fn active(db: &SqlitePool, table: &str, alias: &str) -> Result<String> {
     let columns = sqlx::query_scalar::<_, String>("SELECT lower(name) FROM pragma_table_info(?)")
         .bind(table)
         .fetch_all(db)
@@ -45,34 +45,43 @@ fn money(value: Decimal) -> String {
     )
 }
 
-fn periods(q: &Request) -> Vec<(&str, &str)> {
-    if q.periods.is_empty() {
-        vec![q.range()]
+fn periods(q: &Request, op: Operation) -> Vec<(&str, &str)> {
+    let list = q.periods_for(op);
+    if list.is_empty() {
+        vec![q.range_for(op)]
     } else {
-        q.periods
-            .iter()
-            .map(|(a, b)| (a.as_str(), b.as_str()))
-            .collect()
+        list.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect()
     }
 }
 
 fn summary(fact: &mut LocalFact, definition: &str) {
-    let mut lines = vec![definition.to_owned()];
+    let mut lines = Vec::new();
     if fact.rows.is_empty() {
-        lines.push("Нет подходящих записей.".into());
-    }
-    for row in fact.rows.iter().take(5) {
-        lines.push(
-            fact.columns
-                .iter()
-                .zip(row)
-                .map(|(k, v)| format!("{k}: {v}"))
-                .collect::<Vec<_>>()
-                .join("; "),
-        );
-    }
-    if fact.rows.len() > 5 {
-        lines.push(format!("Всего строк в таблице: {}.", fact.rows.len()));
+        lines.push(definition.to_owned());
+        lines.push("За выбранный период подходящих записей не найдено.".into());
+    } else if fact.rows.len() == 1 {
+        let row = &fact.rows[0];
+        let mut parts = Vec::new();
+        for (k, v) in fact.columns.iter().zip(row) {
+            parts.push(format!("{k}: {v}"));
+        }
+        lines.push(parts.join("; "));
+        lines.push(definition.to_owned());
+    } else {
+        lines.push(definition.to_owned());
+        for row in fact.rows.iter().take(5) {
+            lines.push(
+                fact.columns
+                    .iter()
+                    .zip(row)
+                    .map(|(k, v)| format!("{k}: {v}"))
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            );
+        }
+        if fact.rows.len() > 5 {
+            lines.push(format!("Всего строк в таблице: {}.", fact.rows.len()));
+        }
     }
     fact.answer = lines.join("\n");
 }
@@ -97,7 +106,7 @@ fn by_org(q: &Request) -> bool {
             &[
                 "по организац",
                 "организациям",
-                "по компани",
+                "по компаниям",
                 "обеих организац",
                 "каждой организац",
                 "между организац",
@@ -121,8 +130,8 @@ fn bucket(q: &Request, op: Operation) -> &'static str {
     }
 }
 
-fn period_label(q: &Request, from: &str, to: &str) -> String {
-    if q.periods.is_empty() {
+pub(crate) fn period_label(q: &Request, op: Operation, from: &str, to: &str) -> String {
+    if q.periods_for(op).is_empty() {
         "Всё время".into()
     } else if let (Ok(a), Ok(b)) = (
         NaiveDate::parse_from_str(from, "%Y-%m-%d"),
@@ -138,11 +147,13 @@ fn period_label(q: &Request, from: &str, to: &str) -> String {
     }
 }
 
-fn change(before: Decimal, now: Decimal) -> String {
+pub(crate) fn change(before: Decimal, now: Decimal) -> String {
     let delta = now - before;
     let mut result = money(delta);
     if let Some(percent) = (delta * Decimal::ONE_HUNDRED).checked_div(before) {
         result.push_str(&format!(" ({}%)", money(percent)));
+    } else {
+        result.push_str(" (процент не определён: база равна нулю)");
     }
     result
 }
@@ -154,6 +165,7 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFac
     if op == Payroll {
         return payroll(db, q).await;
     }
+    let orig_op = op;
     let bucket = bucket(q, op);
     let op = if op == Trend && q.text.contains("прибыл") {
         Profit
@@ -169,7 +181,7 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFac
         Revenue | Trend => ("Выручка, ₽", "По дате проведённых реализаций."),
         Profit => (
             "Валовая прибыль, ₽",
-            "Сумма строк реализаций минус стоимость закупки.",
+            "По строкам связанных заказов на дату реализации, за вычетом закупочной стоимости.",
         ),
         Margin => ("Маржинальность, %", "Валовая прибыль / выручка × 100%."),
         Markup => ("Наценка, %", "Валовая прибыль / стоимость закупки × 100%."),
@@ -198,16 +210,18 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFac
             "d.Description",
             ORGANIZATIONS,
         )
-    } else if has(
-        q,
-        &[
-            "по клиент",
-            "по контрагент",
-            "топ клиент",
-            "топ контрагент",
-            "покупателям",
-        ],
-    ) {
+    } else if q.semantic.group == crate::Group::Customer
+        || has(
+            q,
+            &[
+                "по клиент",
+                "по контрагент",
+                "топ клиент",
+                "топ контрагент",
+                "покупателям",
+            ],
+        )
+    {
         (
             "Контрагент",
             "r.Контрагент_Key",
@@ -248,18 +262,47 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFac
         || q.warehouse.is_some()
         || matches!(dimension, "Товар" | "Группа" | "Склад");
     let ordered = lines || q.order.is_some() || q.employee.is_some() || catalog == EMPLOYEES;
-    let compare = q.periods.len() > 1 || bucket != "''";
+    let compare = q.periods_for(orig_op).len() > 1 || bucket != "''";
+    let show_doc_count = op == Revenue && q.is_count(Revenue);
     let mut fact = LocalFact::table(&["Период"], &[REALIZATIONS]);
+    let main_unit = match op {
+        Margin | Markup => crate::ColumnUnit::Percent,
+        Sales if by_qty => crate::ColumnUnit::Quantity,
+        _ => crate::ColumnUnit::Rubles,
+    };
+    let delta_unit = if op == Margin {
+        crate::ColumnUnit::PercentPoints
+    } else {
+        crate::ColumnUnit::Text
+    };
+    fact.column_units.push(crate::ColumnUnit::Text);
     if grouped {
         fact.columns.push(dimension.into());
+        fact.column_units.push(crate::ColumnUnit::Text);
     }
     fact.metric = Some(fact.columns.len() + usize::from(op == Sales && by_qty));
     fact.columns.push(title.into());
+    fact.column_units.push(main_unit);
+    if show_doc_count {
+        fact.columns.push("Количество реализаций".into());
+        fact.column_units.push(crate::ColumnUnit::Count);
+    }
     if op == Sales {
         fact.columns.push("Количество".into());
+        fact.column_units.push(crate::ColumnUnit::Quantity);
     }
     if compare {
-        fact.columns.push("Изменение к предыдущему периоду".into());
+        fact.columns.push(format!("Изменение ({title})"));
+        fact.column_units.push(delta_unit);
+    }
+    let cost = q.semantic.cost && op == Profit;
+    if cost {
+        fact.columns.push("Себестоимость, ₽".into());
+        fact.column_units.push(crate::ColumnUnit::Rubles);
+        if compare {
+            fact.columns.push("Изменение (себестоимость, ₽)".into());
+            fact.column_units.push(crate::ColumnUnit::Text);
+        }
     }
 
     // Keep header measures independent of the number of order lines.
@@ -281,7 +324,7 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFac
         predicates.push_str(&active(db, LINES, "l").await?);
         predicates.push_str(&active(db, ITEMS, "i").await?);
         predicates.push_str(" AND (?7 IS NULL OR i.Ref_Key=?7) AND (?8 IS NULL OR i.Группа=?8) AND (?9 IS NULL OR l.Склад_Key=?9)");
-        fields = "CAST(l.Сумма AS TEXT) amount, CAST(l.Количество AS TEXT) qty, CAST(i.ЦенаЗакупки AS TEXT) cost";
+        fields = "CAST(l.Сумма AS TEXT) amount, CAST(l.Количество AS TEXT) qty, NULLIF(TRIM(COALESCE(CAST(i.ЦенаЗакупки AS TEXT), '')), '') cost, CAST(i.Ref_Key AS TEXT) item_key";
     }
     if !catalog.is_empty() {
         fact.sources.push(catalog.into());
@@ -293,8 +336,17 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFac
         FROM {REALIZATIONS} r {joins} WHERE substr(r.Date,1,10) BETWEEN ?1 AND ?2
         AND (?3 IS NULL OR r.Организация_Key=?3) AND (?4 IS NULL OR r.Контрагент_Key=?4) {predicates}");
     let mut previous = BTreeMap::new();
+    let mut previous_cost = BTreeMap::new();
+    let mut margins = Vec::new();
+    let mut period_totals = BTreeMap::<(String, String), (String, Decimal, Decimal)>::new();
+    let mut matched = 0;
     let mut group_parties = Vec::new();
-    for (from, to) in periods(q) {
+    let mut null_cost_skus = std::collections::BTreeSet::<String>::new();
+    let mut zero_cost_skus = std::collections::BTreeSet::<String>::new();
+    let mut null_cost_lines: usize = 0;
+    let mut zero_cost_lines: usize = 0;
+    let mut total_cost_lines: usize = 0;
+    for (from, to) in periods(q, orig_op) {
         let mut query = sqlx::query(&sql)
             .bind(from)
             .bind(to)
@@ -307,9 +359,14 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFac
             query = query.bind(&q.product).bind(&q.group).bind(&q.warehouse);
         }
         let mut totals = BTreeMap::<(String, String, String), Totals>::new();
-        if !grouped && bucket == "''" {
-            totals.entry(Default::default()).or_default();
-        }
+        let mut linked = BTreeMap::<String, Decimal>::new();
+        let reconcile = matches!(op, Profit | Margin | Markup)
+            && (!grouped || dimension == "Контрагент")
+            && q.product.is_none()
+            && q.group.is_none()
+            && q.warehouse.is_none()
+            && q.order.is_none()
+            && q.employee.is_none();
         for row in query.fetch_all(db).await? {
             let key = (
                 row.try_get("period")?,
@@ -318,22 +375,77 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFac
             );
             let total = totals.entry(key).or_default();
             let row_amount = number(&row, "amount")?;
+            if reconcile {
+                *linked.entry(row.try_get("doc")?).or_default() += row_amount;
+            }
             total.amount += row_amount;
             let party: String = row.try_get("party")?;
             *total.parties.entry(party).or_default() += row_amount.abs();
-            if op == Average {
+            if op == Average || show_doc_count {
                 total.documents.insert(row.try_get("doc")?);
             }
             if lines {
                 let qty = number(&row, "qty")?;
                 total.quantity += qty;
                 if matches!(op, Profit | Margin | Markup) {
-                    total.cost += qty * number(&row, "cost")?;
+                    total_cost_lines += 1;
+                    let item_key: String = row.try_get("item_key")?;
+                    match row.try_get::<Option<&str>, _>("cost")? {
+                        None => {
+                            null_cost_lines += 1;
+                            null_cost_skus.insert(item_key);
+                            fact.incomplete = true;
+                        }
+                        Some(raw_price) => {
+                            if let Ok(price) = raw_price.parse::<Decimal>() {
+                                if price <= Decimal::ZERO {
+                                    zero_cost_lines += 1;
+                                    zero_cost_skus.insert(item_key);
+                                }
+                                total.cost += qty * price;
+                            } else {
+                                null_cost_lines += 1;
+                                null_cost_skus.insert(item_key);
+                                fact.incomplete = true;
+                            }
+                        }
+                    }
                 }
             }
         }
+        if reconcile {
+            let headers=sqlx::query_as::<_,(String,String)>(&format!("SELECT CAST(r.Ref_Key AS TEXT), CAST(r.СуммаДокумента AS TEXT)
+                FROM {REALIZATIONS} r WHERE substr(r.Date,1,10) BETWEEN ?1 AND ?2
+                AND (?3 IS NULL OR r.Организация_Key=?3) AND (?4 IS NULL OR r.Контрагент_Key=?4) {}",active(db,REALIZATIONS,"r").await?))
+                .bind(from).bind(to).bind(&q.org).bind(&q.customer).fetch_all(db).await?;
+            if headers.len() != linked.len()
+                || headers.iter().any(|(id, amount)| {
+                    !linked.contains_key(id)
+                        || linked.get(id) != amount.parse::<Decimal>().ok().as_ref()
+                })
+            {
+                fact.incomplete = true;
+            }
+        }
+        if totals.is_empty() && compare {
+            previous.clear();
+            previous_cost.clear();
+        }
         let mut ranked = Vec::new();
+        let mut customers = Vec::new();
         for ((period, label, id), total) in totals {
+            let lbl = if period.is_empty() {
+                period_label(q, orig_op, from, to)
+            } else {
+                period.clone()
+            };
+            if !grouped {
+                let entry = period_totals
+                    .entry((from.to_string(), to.to_string()))
+                    .or_insert_with(|| (lbl.clone(), Decimal::ZERO, Decimal::ZERO));
+                entry.1 += total.amount;
+                entry.2 += total.cost;
+            }
             let profit = total.amount - total.cost;
             let value = match op {
                 Average => total
@@ -345,7 +457,7 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFac
                 _ => Some(total.amount),
             };
             let mut cells = vec![if period.is_empty() {
-                period_label(q, from, to)
+                period_label(q, orig_op, from, to)
             } else {
                 period
             }];
@@ -353,16 +465,43 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFac
                 cells.push(label);
             }
             cells.push(value.map_or_else(|| "не определено".into(), money));
+            if show_doc_count {
+                cells.push(total.documents.len().to_string());
+            }
             if op == Sales {
                 cells.push(total.quantity.normalize().to_string());
             }
             if compare {
-                cells.push(match (previous.insert(id, value), value) {
+                cells.push(match (previous.insert(id.clone(), value), value) {
+                    (Some(Some(before)), Some(now)) if op == Margin => {
+                        change(before, now).replacen(" (", " п.п. (", 1)
+                    }
                     (Some(Some(before)), Some(now)) => change(before, now),
                     _ => "—".into(),
                 });
             }
+            if cost {
+                cells.push(money(total.cost));
+                if compare {
+                    cells.push(
+                        previous_cost
+                            .insert(id.clone(), total.cost)
+                            .map_or_else(|| "—".into(), |before| change(before, total.cost)),
+                    );
+                }
+            }
+            if op == Margin && !grouped {
+                margins.push((cells[0].clone(), value));
+            }
             group_parties.push(total.parties);
+            if dimension == "Контрагент" && !compare {
+                if let Some(n) = value {
+                    customers.push((id, n, cells));
+                } else {
+                    fact.incomplete = true;
+                }
+                continue;
+            }
             ranked.push((
                 if op == Sales && by_qty {
                     Some(total.quantity)
@@ -372,8 +511,27 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFac
                 cells,
             ));
         }
+        if dimension == "Контрагент" && !compare {
+            let unit = if matches!(op, Margin | Markup) {
+                crate::plan::Unit::Percent
+            } else {
+                crate::plan::Unit::Rubles
+            };
+            let result = crate::plan::rank(q, unit, customers, Some(crate::Sort::Desc))?;
+            matched += result.selection.matched;
+            fact.selection = Some(result.selection);
+            fact.rows.extend(result.values);
+            continue;
+        }
+        matched += ranked.len();
         if grouped {
-            ranked.sort_by(|a, b| a.1[0].cmp(&b.1[0]).then(b.0.cmp(&a.0)));
+            ranked.sort_by(|a, b| {
+                a.1[0].cmp(&b.1[0]).then(if q.semantic.ascending() {
+                    a.0.cmp(&b.0)
+                } else {
+                    b.0.cmp(&a.0)
+                })
+            });
             if let Some(n) = q.limit {
                 ranked.truncate(n);
             }
@@ -389,11 +547,277 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFac
         || q.employee.is_some()
         || q.order.is_some()
         || q.product.is_some()
-        || q.periods.iter().any(|(a, b)| a == b);
+        || q.periods_for(orig_op).iter().any(|(a, b)| a == b);
     fact.disclosure =
         crate::aggregate_disclosure(op, q, &group_parties, has_pii_scope, has_narrow_filter);
-    summary(&mut fact, definition);
+    fact.matched = Some(matched);
+    if lines && matches!(op, Profit | Margin | Markup) {
+        fact.derived_values
+            .insert("null_cost_lines".into(), null_cost_lines.to_string());
+        fact.derived_values
+            .insert("null_cost_skus".into(), null_cost_skus.len().to_string());
+        fact.derived_values
+            .insert("zero_cost_lines".into(), zero_cost_lines.to_string());
+        fact.derived_values
+            .insert("zero_cost_skus".into(), zero_cost_skus.len().to_string());
+        fact.derived_values
+            .insert("total_cost_lines".into(), total_cost_lines.to_string());
+    }
+    if fact.incomplete {
+        fact.rows.clear();
+        let audit_detail = if null_cost_lines > 0 {
+            format!(
+                " Обнаружены строки без закупочной цены (NULL): {} строк по {} позициям номенклатуры (нулевых цен: {} строк / {} SKU).",
+                null_cost_lines,
+                null_cost_skus.len(),
+                zero_cost_lines,
+                zero_cost_skus.len()
+            )
+        } else {
+            String::new()
+        };
+        fact.answer = format!(
+            "{title}: недостаточно данных о связанных строках или закупочных ценах.{audit_detail}"
+        );
+        fact.warnings.push(fact.answer.clone());
+    } else {
+        summary(&mut fact, definition);
+        if q.semantic.cost_price_audit {
+            let cat_rows = sqlx::query(&format!(
+                "SELECT NULLIF(TRIM(COALESCE(CAST(ЦенаЗакупки AS TEXT), '')), '') cost FROM {ITEMS} i WHERE 1=1 {}",
+                active(db, ITEMS, "i").await?
+            ))
+            .fetch_all(db)
+            .await?;
+            let (mut ok_sku, mut zero_sku, mut null_sku) = (0usize, 0usize, 0usize);
+            for r in cat_rows {
+                match r.try_get::<Option<&str>, _>("cost")? {
+                    None => null_sku += 1,
+                    Some(v) => match v.parse::<Decimal>() {
+                        Ok(d) if d > Decimal::ZERO => ok_sku += 1,
+                        Ok(_) => zero_sku += 1,
+                        Err(_) => null_sku += 1,
+                    },
+                }
+            }
+            fact.derived_values
+                .insert("catalog_ok_cost_skus".into(), ok_sku.to_string());
+            fact.derived_values
+                .insert("catalog_zero_cost_skus".into(), zero_sku.to_string());
+            fact.derived_values
+                .insert("catalog_null_cost_skus".into(), null_sku.to_string());
+            fact.answer.push_str(&format!(
+                "\nАудит закупочных цен ({ITEMS}): заполненных (>0): {ok_sku}, нулевых (0): {zero_sku}, отсутствующих (NULL): {null_sku}. По строкам реализаций: нулевых {zero_cost_lines} ({} SKU), отсутствующих {null_cost_lines} ({} SKU).",
+                zero_cost_skus.len(),
+                null_cost_skus.len()
+            ));
+        }
+        if compare && !grouped && q.semantic.explain && op == Margin {
+            fact.answer = match margins.as_slice() {
+                [(a, Some(x)), (b, Some(y))] if x == y => format!(
+                    "Эффективность одинакова: доля валовой прибыли в выручке за {a} и {b} совпадает."
+                ),
+                [(a, Some(x)), (b, Some(y))] => format!(
+                    "Эффективнее {}: на каждый рубль выручки получено больше валовой прибыли (разница {} п.п.). Это сравнение валовой, а не чистой рентабельности.",
+                    if x > y { a } else { b },
+                    money((x - y).abs())
+                ),
+                _ => "Недостаточно данных для сравнения эффективности по валовой рентабельности."
+                    .into(),
+            };
+        }
+        if !grouped {
+            apply_accounting_expressions(q, &mut fact, &period_totals)?;
+        }
+    }
     Ok(fact)
+}
+
+fn apply_accounting_expressions(
+    q: &Request,
+    fact: &mut LocalFact,
+    period_totals: &BTreeMap<(String, String), (String, Decimal, Decimal)>,
+) -> Result<()> {
+    use crate::expr::{Expr, ExprEnv, MetricRef, ScopeLevel, eval};
+    if q.semantic.unit_ratio.is_none()
+        && !matches!(
+            q.semantic.scenario.as_ref().map(|s| &s.kind),
+            Some(crate::ScenarioKind::MarginCounterfactual { .. })
+        )
+    {
+        return Ok(());
+    }
+    let mut notes = Vec::new();
+
+    if let Some(ratio) = &q.semantic.unit_ratio {
+        let tgt_key = match q.semantic.scenario.as_ref().map(|s| &s.kind) {
+            Some(crate::ScenarioKind::MarginCounterfactual {
+                target_period: Some(tp),
+                ..
+            }) => Some(tp),
+            _ => None,
+        };
+        let target = tgt_key
+            .and_then(|k| period_totals.get(k))
+            .or_else(|| period_totals.values().last());
+        if let Some((lbl, rev, cost)) = target {
+            if rev.is_zero() {
+                fact.warnings.push(
+                    "Невозможно рассчитать себестоимость на единицу выручки при нулевой выручке."
+                        .into(),
+                );
+            } else {
+                let mut env = ExprEnv::default();
+                env.set(MetricRef::Cost, ScopeLevel::Population, *cost);
+                env.set(MetricRef::Revenue, ScopeLevel::Population, *rev);
+                let per_val = eval(
+                    &Expr::Ratio {
+                        num: Box::new(Expr::Metric(MetricRef::Cost, ScopeLevel::Population)),
+                        den: Box::new(Expr::Metric(MetricRef::Revenue, ScopeLevel::Population)),
+                        per: ratio.per,
+                    },
+                    &env,
+                )?;
+                let formatted = money(per_val);
+                let col_name = format!(
+                    "Себестоимость на {} ₽ {}, ₽",
+                    ratio.per.normalize(),
+                    ratio.base_label
+                );
+                fact.columns.push(col_name);
+                fact.column_units.push(crate::ColumnUnit::Rubles);
+                for row in &mut fact.rows {
+                    if row.first().is_some_and(|c| c == lbl) {
+                        row.push(formatted.clone());
+                    } else {
+                        row.push("—".into());
+                    }
+                }
+                fact.derived_values
+                    .insert("unit_ratio_cost".into(), formatted.clone());
+                notes.push(format!(
+                    "За {lbl} на каждые {} ₽ {} приходилось {formatted} ₽ себестоимости (выручка: {} ₽, себестоимость: {} ₽).",
+                    ratio.per.normalize(),
+                    ratio.base_label,
+                    money(*rev),
+                    money(*cost)
+                ));
+            }
+        }
+    }
+
+    if let Some(crate::ScenarioSpec {
+        kind:
+            crate::ScenarioKind::MarginCounterfactual {
+                metric,
+                target_period,
+                ref_period,
+            },
+    }) = &q.semantic.scenario
+    {
+        let tgt = target_period
+            .as_ref()
+            .and_then(|k| period_totals.get(k))
+            .or_else(|| period_totals.values().last());
+        let rfp = ref_period
+            .as_ref()
+            .and_then(|k| period_totals.get(k))
+            .or_else(|| {
+                let vals: Vec<_> = period_totals.values().collect();
+                (vals.len() >= 2).then_some(vals[0])
+            });
+        match (tgt, rfp) {
+            (Some((t_lbl, t_rev, t_cost)), Some((r_lbl, r_rev, r_cost)))
+                if !t_rev.is_zero() && !r_rev.is_zero() =>
+            {
+                let t_profit = *t_rev - *t_cost;
+                let r_profit = *r_rev - *r_cost;
+                let r_margin_ratio = r_profit / *r_rev;
+                let r_margin_pct = r_margin_ratio * Decimal::ONE_HUNDRED;
+                let t_margin_pct = (t_profit / *t_rev) * Decimal::ONE_HUNDRED;
+                let mut env = ExprEnv::default();
+                env.set(MetricRef::Revenue, ScopeLevel::Population, *t_rev);
+                env.set(MetricRef::Profit, ScopeLevel::Population, t_profit);
+                match metric {
+                    crate::CounterfactualTarget::ProfitAtRefMargin => {
+                        let projected = eval(
+                            &Expr::ScenarioProjection {
+                                base: Box::new(Expr::Metric(
+                                    MetricRef::Revenue,
+                                    ScopeLevel::Population,
+                                )),
+                                factor: r_margin_ratio,
+                                label: r_lbl.clone(),
+                            },
+                            &env,
+                        )?;
+                        let r_cost_ratio = *r_cost / *r_rev;
+                        let projected_cost = *t_rev * r_cost_ratio;
+                        let r_cost_pct = r_cost_ratio * Decimal::ONE_HUNDRED;
+                        let t_cost_pct = (*t_cost / *t_rev) * Decimal::ONE_HUNDRED;
+                        let delta = projected - t_profit;
+                        let cost_delta = projected_cost - *t_cost;
+                        fact.derived_values
+                            .insert("counterfactual_profit".into(), money(projected));
+                        fact.derived_values
+                            .insert("counterfactual_cost".into(), money(projected_cost));
+                        fact.derived_values
+                            .insert("ref_cost_pct".into(), money(r_cost_pct));
+                        fact.derived_values
+                            .insert("actual_cost_pct".into(), money(t_cost_pct));
+                        fact.derived_values
+                            .insert("ref_margin_pct".into(), money(r_margin_pct));
+                        fact.derived_values
+                            .insert("actual_margin_pct".into(), money(t_margin_pct));
+                        fact.derived_values
+                            .insert("counterfactual_delta".into(), money(delta));
+                        notes.push(format!(
+                            "При сохранении структуры затрат и маржи периода {r_lbl} (доля себестоимости {}%, маржа {}%) гипотетическая себестоимость за {t_lbl} составила бы {} ₽ (факт: {} ₽, отклонение: {:+} ₽; факт доли затрат: {}%), а валовая прибыль — {} ₽ (факт: {} ₽, отклонение: {:+} ₽).",
+                            money(r_cost_pct),
+                            money(r_margin_pct),
+                            money(projected_cost),
+                            money(*t_cost),
+                            crate::expr::round2(cost_delta),
+                            money(t_cost_pct),
+                            money(projected),
+                            money(t_profit),
+                            crate::expr::round2(delta)
+                        ));
+                    }
+                    crate::CounterfactualTarget::RevenueForRefProfit => {
+                        if t_profit <= Decimal::ZERO {
+                            fact.warnings.push(
+                                "Невозможно оценить необходимую выручку при неположительной марже целевого периода."
+                                    .into(),
+                            );
+                        } else {
+                            let t_margin_ratio = t_profit / *t_rev;
+                            let needed_rev = r_profit / t_margin_ratio;
+                            fact.derived_values
+                                .insert("needed_revenue".into(), money(needed_rev));
+                            notes.push(format!(
+                                "Для получения прибыли периода {r_lbl} ({} ₽) при марже {t_lbl} ({}%) потребовалась бы выручка {} ₽.",
+                                money(r_profit),
+                                money(t_margin_pct),
+                                money(needed_rev)
+                            ));
+                        }
+                    }
+                }
+            }
+            _ => {
+                fact.warnings.push(
+                    "Недостаточно данных по базовому или целевому периоду для контрфактического расчёта."
+                        .into(),
+                );
+            }
+        }
+    }
+
+    if !notes.is_empty() {
+        fact.answer = format!("{}\n{}", fact.answer, notes.join("\n"));
+    }
+    Ok(())
 }
 
 async fn payroll(db: &SqlitePool, q: &Request) -> Result<LocalFact> {
@@ -429,7 +853,7 @@ async fn payroll(db: &SqlitePool, q: &Request) -> Result<LocalFact> {
         );
     }
     let bucket = bucket(q, Payroll).replace("r.Date", "r.Период");
-    let compare = q.periods.len() > 1 || bucket != "''";
+    let compare = q.periods_for(Payroll).len() > 1 || bucket != "''";
     let titles = ["Начислено, ₽", "НДФЛ, ₽", "К выплате, ₽"];
     let metric = if has(q, &["на руки", "к выплат"]) {
         2
@@ -452,7 +876,7 @@ async fn payroll(db: &SqlitePool, q: &Request) -> Result<LocalFact> {
     );
     let mut previous = BTreeMap::new();
     let mut group_parties = Vec::new();
-    for (from, to) in periods(q) {
+    for (from, to) in periods(q, Payroll) {
         let mut totals =
             BTreeMap::<(String, String, String), ([Decimal; 3], BTreeMap<String, Decimal>)>::new();
         let rows = sqlx::query(&sql)
@@ -479,7 +903,7 @@ async fn payroll(db: &SqlitePool, q: &Request) -> Result<LocalFact> {
         let mut ranked = Vec::new();
         for ((period, label, id), (total, parties)) in totals {
             let mut cells = vec![if period.is_empty() {
-                period_label(q, from, to)
+                period_label(q, Payroll, from, to)
             } else {
                 period
             }];
@@ -568,8 +992,9 @@ async fn inventory(db: &SqlitePool, q: &Request, shortage: bool) -> Result<Local
     let mut definition = if shortage {
         "К закупке — положительная разница потребности и общего остатка по товару на каждом складе. Учитываются открытые заказы без проведённой реализации по текущему статусу, без услуг и страхового запаса."
     } else {"Остаток на конец дня: приход минус расход."}.to_owned();
-    for (_, end) in periods(q) {
-        let day = if q.periods.is_empty() {
+    let inv_op = if shortage { Shortage } else { Stock };
+    for (_, end) in periods(q, inv_op) {
+        let day = if q.periods_for(inv_op).is_empty() {
             today.as_str()
         } else {
             end
@@ -604,9 +1029,10 @@ async fn inventory(db: &SqlitePool, q: &Request, shortage: bool) -> Result<Local
             }
         }
         let mut rows = Vec::new();
-        let mut sum = Decimal::ZERO;
-        for ((place, item, _, _), (on_hand, need)) in balances {
-            if shortage && (need <= Decimal::ZERO || need <= on_hand) {
+        for ((place, item, warehouse, product), (on_hand, need)) in balances {
+            if q.semantic.exclude_warehouse.as_ref() == Some(&warehouse)
+                || shortage && (need <= Decimal::ZERO || need <= on_hand)
+            {
                 continue;
             }
             let mut cells = vec![day.into(), place, item, on_hand.normalize().to_string()];
@@ -616,23 +1042,89 @@ async fn inventory(db: &SqlitePool, q: &Request, shortage: bool) -> Result<Local
                     (need - on_hand).normalize().to_string(),
                 ]);
             }
-            sum += on_hand;
-            rows.push((if shortage { need - on_hand } else { on_hand }, cells));
+            rows.push((
+                format!("{}:{warehouse}{product}", warehouse.len()),
+                if shortage { need - on_hand } else { on_hand },
+                cells,
+            ));
         }
-        if shortage || q.limit.is_some() {
-            rows.sort_by_key(|r| std::cmp::Reverse(r.0));
-        }
-        if let Some(n) = q.limit {
-            rows.truncate(n);
+        let count_only = !shortage
+            && !q.ops.contains(&Shortage)
+            && q.product.is_none()
+            && (q.is_count(Stock)
+                || (q.semantic.goals.count && has(q, &["позици", "наименован", "видов", "товар"])))
+            && q.limit.is_none()
+            && !q.semantic.goals.selected_sum
+            && !has(
+                q,
+                &[
+                    "список",
+                    "таблиц",
+                    "какие",
+                    "каких",
+                    "перечисли",
+                    "покажи позиц",
+                    "выведи позиц",
+                    "не хват",
+                    "закуп",
+                ],
+            );
+        let ranked = crate::plan::rank(
+            q,
+            crate::plan::Unit::Quantity,
+            rows,
+            (shortage || q.limit.is_some()).then_some(crate::Sort::Desc),
+        )?;
+        *fact.matched.get_or_insert(0) += ranked.selection.matched;
+        let sum = ranked.selection.matched_sum;
+        let matched_day = ranked.selection.matched;
+        if q.periods_for(inv_op).len() <= 1 {
+            fact.selection = Some(ranked.selection);
         }
         if !shortage && q.product.is_some() {
             definition.push_str(&format!(" Всего на {day}: {}.", sum.normalize()));
         }
-        fact.rows.extend(rows.into_iter().map(|(_, cells)| cells));
+        if count_only {
+            fact.columns = vec![
+                "Дата".into(),
+                "Количество позиций".into(),
+                "Суммарный остаток".into(),
+            ];
+            fact.column_units = vec![
+                crate::ColumnUnit::Text,
+                crate::ColumnUnit::Count,
+                crate::ColumnUnit::Quantity,
+            ];
+            fact.rows.push(vec![
+                day.into(),
+                matched_day.to_string(),
+                sum.normalize().to_string(),
+            ]);
+            fact.metric = Some(1);
+        } else {
+            fact.column_units = if shortage {
+                vec![
+                    crate::ColumnUnit::Text,
+                    crate::ColumnUnit::Text,
+                    crate::ColumnUnit::Text,
+                    crate::ColumnUnit::Quantity,
+                    crate::ColumnUnit::Quantity,
+                    crate::ColumnUnit::Quantity,
+                ]
+            } else {
+                vec![
+                    crate::ColumnUnit::Text,
+                    crate::ColumnUnit::Text,
+                    crate::ColumnUnit::Text,
+                    crate::ColumnUnit::Quantity,
+                ]
+            };
+            fact.rows.extend(ranked.values);
+        }
     }
     fact.disclosure = crate::DisclosureMeta {
         is_aggregate: true,
-        min_group_size: fact.rows.len(),
+        min_group_size: fact.matched.unwrap_or(fact.rows.len()),
         max_contributor_share: None,
         has_narrow_filter: q.warehouse.is_some()
             || q.product.is_some()
@@ -645,7 +1137,25 @@ async fn inventory(db: &SqlitePool, q: &Request, shortage: bool) -> Result<Local
             q,
         )),
     };
-    fact.metric = Some(if shortage { 5 } else { 3 });
+    if fact.metric.is_none() {
+        fact.metric = Some(if shortage { 5 } else { 3 });
+    }
+    if !shortage && q.semantic.filtered() {
+        let shown_count = if fact
+            .columns
+            .get(1)
+            .is_some_and(|c| c == "Количество позиций")
+        {
+            fact.matched.unwrap_or(0)
+        } else {
+            fact.rows.len()
+        };
+        definition = format!(
+            "Найдено позиций: {} (товар на конкретном складе). Показано: {}.",
+            fact.matched.unwrap_or(0),
+            shown_count
+        );
+    }
     summary(&mut fact, &definition);
     Ok(fact)
 }
@@ -656,12 +1166,16 @@ mod tests {
 
     fn request(text: &str) -> Request {
         Request {
+            semantic: Default::default(),
             text: text.into(),
             raw: crate::Sensitive::new(text.into()),
             ops: vec![],
             categories: vec![],
             today: "2025-02-01".parse().unwrap(),
             periods: vec![("2025-01-01".into(), "2025-01-31".into())],
+            op_periods: vec![],
+            op_counts: vec![],
+            unsupported: vec![],
             org: None,
             customer: None,
             employee: None,
@@ -728,7 +1242,29 @@ mod tests {
         q.group = Some("Услуги".into());
         assert!(run(&db, &q, Markup).await?.answer.contains("не определено"));
         q.warehouse = Some("w".into());
-        assert!(run(&db, &q, Revenue).await?.answer.contains("0.00"));
+        let n:i64=sqlx::query_scalar("SELECT count(*) FROM Document_ЗаказКлиента_Товары l JOIN Catalog_Номенклатура i ON i.Ref_Key=l.Номенклатура_Key WHERE i.Группа='Услуги' AND l.Склад_Key='w'").fetch_one(&db).await?;
+        assert_eq!(n, 0);
+        assert!(run(&db, &q, Revenue).await?.rows.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn empty_period_is_not_a_zero_amount() -> Result<()> {
+        let db = database(SALES).await?;
+        let today = "2026-01-01".parse()?;
+        for text in [
+            "Оборот за май 2030",
+            "Выручка за 2031 год",
+            "Средний чек за ноябрь 2035",
+        ] {
+            let q = crate::parse(text.into(), today);
+            assert_eq!(run(&db, &q, q.ops[0]).await?.matched, Some(0));
+        }
+        sqlx::query("UPDATE Document_РеализацияТоваровУслуг SET СуммаДокумента=0 WHERE Date LIKE '2025-01%'").execute(&db).await?;
+        let q = crate::parse("Выручка за январь и февраль 2025 года".into(), today);
+        let f = run(&db, &q, Revenue).await?;
+        assert_eq!(f.rows[0][1], "0.00");
+        assert!(f.rows[1][2].contains("не определён"));
         Ok(())
     }
 
@@ -773,6 +1309,15 @@ mod tests {
         q.warehouse = Some("w".into());
         q.periods.clear();
         assert!(run(&db, &q, Stock).await?.answer.contains("92.75"));
+        sqlx::raw_sql("INSERT INTO Catalog_Склады VALUES ('third','Третий');
+        INSERT INTO AccumulationRegister_ТоварыНаСкладах VALUES
+        ('2025-02-01','Expense','p','w',92.75),('2025-02-01','Expense','p','z',30),('2025-02-01','Expense','p','third',1);").execute(&db).await?;
+        let q = crate::parse("Остатки меньше 10 по возрастанию".into(), q.today);
+        let f = run(&db, &q, Stock).await?;
+        assert_eq!(
+            f.rows.iter().map(|r| r[3].as_str()).collect::<Vec<_>>(),
+            ["-1", "0"]
+        );
         Ok(())
     }
 

@@ -26,6 +26,9 @@ async function mock(page: Page) {
         return route.fulfill({ json: result })
       case "GET /api/queries/r-1/trace": return route.fulfill({ json: result })
       case "GET /api/audit": return route.fulfill({ json: audit })
+      case "GET /api/audit/security": return route.fulfill({ json: [
+        { request_id: "blocked-test", timestamp: "2030-01-01", reason: "Запрещена передача данных", network_calls: 0 },
+      ] })
       case "GET /api/audit/export": return route.fulfill({ body: jsonl, contentType: "application/x-ndjson" })
       case "GET /api/data/schema":
       case "GET /api/data/statistics": return route.fulfill({ json: source })
@@ -107,6 +110,8 @@ test("вход, ответ, источники, инспектор, журнал
   await page.getByLabel("Поиск по журналу").fill("unknown")
   await expect(page.getByText("Нет совпадений")).toBeVisible()
   await page.getByLabel("Поиск по журналу").clear()
+  await expect(page.getByText("Локальная блокировка")).toBeVisible()
+  await expect(page.getByText(/Модель не вызывалась. Сетевых запросов: 0/)).toBeVisible()
   await page.getByLabel("Статус отправки").selectOption("failed")
   await expect(page.getByText("a-2", { exact: true })).toBeVisible()
   await expect(page.getByText("a-1", { exact: true })).toHaveCount(0)

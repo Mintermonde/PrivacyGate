@@ -3,8 +3,28 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 mod dates;
+pub mod dialogue;
+pub mod expr;
 mod intake;
+pub mod plan;
+mod semantic;
 pub use intake::{parse, prohibited};
+pub use semantic::{
+    Aggregate, CounterfactualTarget, Group, MetricFilter, MetricTarget, ScenarioKind, ScenarioSpec,
+    Semantics, Sort, UnitRatioSpec,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColumnUnit {
+    Text,
+    Rubles,
+    Percent,
+    PercentPoints,
+    Count,
+    Quantity,
+    Date,
+}
 mod accounting;
 mod customers;
 mod entities;
@@ -62,13 +82,18 @@ pub enum Operation {
     Invoice,
 }
 
+#[derive(Clone)]
 pub struct Request {
+    pub semantic: Semantics,
     pub text: String, // normalized lowercase
     pub raw: RawUserQuery,
     pub ops: Vec<Operation>,
     pub categories: Vec<String>,
     pub today: NaiveDate,
     pub periods: Vec<(String, String)>, // inclusive YYYY-MM-DD; empty = all
+    pub op_periods: Vec<(Operation, Vec<(String, String)>)>,
+    pub op_counts: Vec<Operation>,
+    pub unsupported: Vec<String>,
     pub org: Option<String>,
     pub customer: Option<String>,
     pub employee: Option<String>,
@@ -82,17 +107,24 @@ pub struct Request {
     pub missing_entity: bool,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct LocalFact {
+    pub selection: Option<plan::Selection>,
+    pub matched: Option<usize>,
+    pub incomplete: bool,
     pub answer: String,
     pub metric: Option<usize>,
     pub reminder: Option<String>,
     pub columns: Vec<String>,
+    pub column_units: Vec<ColumnUnit>,
+    pub detail_columns: Vec<usize>,
     pub rows: Vec<Vec<String>>,
     pub sources: Vec<String>,
     pub warnings: Vec<String>,
     pub clarify: bool,
     pub disclosure: DisclosureMeta,
+    pub item_rows: Vec<(String, String, rust_decimal::Decimal)>,
+    pub derived_values: std::collections::BTreeMap<String, String>,
 }
 
 impl fmt::Debug for LocalFact {
@@ -126,9 +158,26 @@ impl LocalFact {
 }
 
 impl Request {
+    pub fn periods_for(&self, op: Operation) -> &[(String, String)] {
+        self.op_periods
+            .iter()
+            .find(|(o, _)| *o == op)
+            .map_or(self.periods.as_slice(), |(_, p)| p.as_slice())
+    }
+
     pub fn range(&self) -> (&str, &str) {
         self.periods
             .first()
             .map_or(("0001-01-01", "9999-12-31"), |(a, b)| (a, b))
+    }
+
+    pub fn range_for(&self, op: Operation) -> (&str, &str) {
+        self.periods_for(op)
+            .first()
+            .map_or(("0001-01-01", "9999-12-31"), |(a, b)| (a, b))
+    }
+
+    pub fn is_count(&self, op: Operation) -> bool {
+        self.op_counts.contains(&op) || (self.op_counts.is_empty() && self.count)
     }
 }

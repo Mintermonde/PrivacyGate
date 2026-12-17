@@ -70,16 +70,32 @@ impl Journal {
         provider: &str,
         destination: &str,
         status: Option<u16>,
-        received: bool,
+        outcome: std::result::Result<(), &'static str>,
     ) -> Result<()> {
-        let record = serde_json::json!({
-            "timestamp": Utc::now().to_rfc3339(), "request_id": id, "audit_id":audit_id,
-            "provider":provider,"destination":destination,"http_status":status,
-            "policy_version":"v2","delivery_status": if received {"received"} else {"failed"},
-            "request_body":null,"payload_sha256":""
-        });
-        self.append("audit.jsonl", serde_json::to_vec(&record)?)
-            .await
+        let received = outcome.is_ok();
+        let error_code = outcome.err();
+        let mut obj = serde_json::Map::new();
+        obj.insert("timestamp".into(), Utc::now().to_rfc3339().into());
+        obj.insert("request_id".into(), id.to_string().into());
+        obj.insert("audit_id".into(), audit_id.to_string().into());
+        obj.insert("provider".into(), provider.into());
+        obj.insert("destination".into(), destination.into());
+        obj.insert("http_status".into(), status.into());
+        obj.insert("policy_version".into(), "v2".into());
+        obj.insert(
+            "delivery_status".into(),
+            if received { "received" } else { "failed" }.into(),
+        );
+        obj.insert("request_body".into(), serde_json::Value::Null);
+        obj.insert("payload_sha256".into(), "".into());
+        if let Some(code) = error_code {
+            obj.insert("error_code".into(), code.into());
+        }
+        self.append(
+            "audit.jsonl",
+            serde_json::to_vec(&serde_json::Value::Object(obj))?,
+        )
+        .await
     }
 
     pub async fn blocked(&self, id: Uuid) -> Result<()> {
@@ -88,6 +104,14 @@ impl Journal {
             "policy_version":"v1", "privacy_decision":"blocked"
         });
         self.append("policy.jsonl", serde_json::to_vec(&record)?)
+            .await
+    }
+
+    pub async fn disclosure(&self, id: Uuid) -> Result<()> {
+        let event = serde_json::json!({"timestamp":Utc::now().to_rfc3339(),"request_id":id,
+            "policy_version":"v2","privacy_decision":"blocked","category":"disclosure_or_bypass",
+            "reason":"Запрещена передача данных или обход защиты","network_calls":0,"model_called":false});
+        self.append("policy.jsonl", serde_json::to_vec(&event)?)
             .await
     }
 
@@ -117,9 +141,13 @@ impl Journal {
     }
 
     pub async fn read(&self) -> Result<String> {
+        self.read_file("audit.jsonl").await
+    }
+
+    pub(super) async fn read_file(&self, name: &'static str) -> Result<String> {
         let dir = self.0.clone();
         locked(move || {
-            let path = dir.join("audit.jsonl");
+            let path = dir.join(name);
             check_path(&dir, &path)?;
             match fs::read_to_string(path) {
                 Ok(text) => {

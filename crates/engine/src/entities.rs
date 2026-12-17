@@ -305,9 +305,6 @@ async fn people(db: &SqlitePool, q: &mut Request, text: &str) -> anyhow::Result<
         }
         return Ok(());
     }
-    if !names.is_empty() {
-        mark(q, "ФИО / наименование");
-    }
     let sql = if employee {
         "SELECT s.Ref_Key,s.Description,'',p.Телефон,'',CAST(p.ИНН AS TEXT),p.СНИЛС
          FROM Catalog_Сотрудники s LEFT JOIN Catalog_ФизическиеЛица p ON p.Ref_Key=s.ФизическоеЛицо_Key"
@@ -386,6 +383,9 @@ async fn people(db: &SqlitePool, q: &mut Request, text: &str) -> anyhow::Result<
     }
     if matches.is_empty() && !entity_clue {
         return Ok(());
+    }
+    if !names.is_empty() {
+        mark(q, "ФИО / наименование");
     }
     let none_found = matches.is_empty();
     if employee {
@@ -503,6 +503,17 @@ async fn inventory(db: &SqlitePool, q: &mut Request, tokens: &[String]) -> anyho
             sqlx::query_as::<_, (String, String)>("SELECT Ref_Key,Description FROM Catalog_Склады")
                 .fetch_all(db)
                 .await?;
+        if let Some(excluded) = q.semantic.exclude_warehouse.take() {
+            let matches = stores
+                .iter()
+                .filter(|(_, name)| normalized(name).replace("склад", "").trim() == excluded);
+            q.semantic.exclude_warehouse = pick(
+                matches.map(|(key, _)| key.clone()),
+                true,
+                "исключаемый склад",
+                q,
+            );
+        }
         let matches = stores.into_iter().filter_map(|(key, name)| {
             let mut store = words(&normalized(&name));
             store.retain(|s| s != "склад");
@@ -649,12 +660,16 @@ mod tests {
 
     async fn ask(db: &SqlitePool, op: Operation, text: &str) -> Request {
         let mut q = Request {
+            semantic: Default::default(),
             text: text.to_lowercase().replace('ё', "е"),
             raw: Sensitive::new(text.to_string()),
             ops: vec![op],
             categories: vec![],
             today: Default::default(),
             periods: vec![],
+            op_periods: vec![],
+            op_counts: vec![],
+            unsupported: vec![],
             org: None,
             customer: None,
             employee: None,

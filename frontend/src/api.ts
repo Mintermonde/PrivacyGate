@@ -1,11 +1,12 @@
 import { createContext, useContext } from "react"
 import { useQuery } from "@tanstack/react-query"
+import { invoke, isTauri } from "@tauri-apps/api/core"
 
 // Контракт v1: docs/API_CONTRACT.md
 export type Credential = string | { tab: string }
 export type Chat = { archived?: boolean; id: string; title: string; source: string | null; pinned: boolean; created: string }
 export type Change = { archived: boolean } | { source: string | null } | { pinned: boolean } | { title: string }
-export type Health = { sources?: Record<string, string>; provider: string; model?: string; attempts?: number; connected: boolean; reference_date: string }
+export type Health = { revision?: string; sources?: Record<string, string>; provider: string; model?: string; attempts?: number; connected: boolean; reference_date: string }
 export type LlmMetrics = {
   provider: string
   model: string
@@ -20,6 +21,10 @@ export type LlmMetrics = {
   failures: number
   fallback: boolean
   payload_verified: boolean
+  plan_valid?: boolean
+  answer_valid?: boolean
+  mode_label?: string
+  model_contribution?: string
 }
 export type ProviderProfile = {
   id: string
@@ -44,6 +49,48 @@ export type ProviderProfile = {
   compatibility_status: "verified" | "contract_tested" | "configured_unverified"
   supports_models_endpoint: boolean
 }
+export type SupportLevel = "supported" | "unsupported" | "unknown"
+export type CatalogRoute = {
+  name: string
+  prompt_per_million?: string | null
+  completion_per_million?: string | null
+  stores_data_in_russia?: boolean | null
+  is_fz152_compliant?: boolean | null
+  is_unofficial?: boolean | null
+  max_tokens: boolean
+  max_completion_tokens: boolean
+  temperature: boolean
+  json_schema: SupportLevel
+  json_object: SupportLevel
+  reasoning: boolean
+  reasoning_efforts: string[]
+}
+export type CatalogEntry = {
+  id: string
+  name: string
+  curated: boolean
+  stores_data_in_russia?: boolean | null
+  is_fz152_compliant?: boolean | null
+  prompt_per_million?: string | null
+  completion_per_million?: string | null
+  max_tokens: boolean
+  max_completion_tokens: boolean
+  temperature: boolean
+  json_schema: SupportLevel
+  json_object: SupportLevel
+  reasoning: boolean
+  reasoning_efforts: string[]
+  routes: CatalogRoute[]
+}
+export type RoutingOptions = {
+  only_providers: string[]
+  allow_fallbacks: boolean
+  price_limit_enabled: boolean
+  max_prompt_rub: number
+  max_completion_rub: number
+  max_request_rub: number
+  data_residency_ru: boolean
+}
 export type GatewayStatus = {
   revision: string
   provider: string
@@ -57,8 +104,20 @@ export type GatewayStatus = {
   retention_policy: string
   compatibility_status: string
   attempts: number
+  routing?: RoutingOptions
+  model_json_schema?: SupportLevel
+  model_json_object?: SupportLevel
+  active_routes?: string[]
 }
-export type ProvidersState = { persistent?: boolean; restore_failed?: boolean; connected?: GatewayStatus[]; active: GatewayStatus; registry: ProviderProfile[] }
+export type ProvidersState = {
+  persistent?: boolean
+  restore_failed?: boolean
+  connected?: GatewayStatus[]
+  active: GatewayStatus
+  registry: ProviderProfile[]
+  catalog?: CatalogEntry[]
+  polza_catalog?: CatalogEntry[]
+}
 export type SelectProviderInput = {
   provider_id: string
   base_url?: string
@@ -68,8 +127,10 @@ export type SelectProviderInput = {
   retries?: number
   temperature_zero?: boolean
   custom_admin_approved?: boolean
+  routing?: RoutingOptions
 }
 export type ConnectionTestResult = {
+  cost_rub?: number | null
   ok: boolean
   provider: string
   model: string
@@ -77,6 +138,14 @@ export type ConnectionTestResult = {
   prompt_tokens?: number | null
   completion_tokens?: number | null
   message: string
+}
+export type ColumnUnit = "text" | "rubles" | "percent" | "percent_points" | "count" | "quantity" | "date"
+export type Grid = {
+  columns: string[]
+  column_units?: ColumnUnit[]
+  detail_columns?: number[]
+  no_table?: boolean
+  rows: string[][]
 }
 export type Policy = { version: string; description: string; min_group: number }
 export type Result = {
@@ -87,7 +156,8 @@ export type Result = {
   question: string
   status: "ok" | "clarify" | "unsupported" | "blocked" | "partial"
   answer: string
-  structured_data: { columns: string[]; rows: string[][] }
+  structured_data: Grid
+  sections?: { title: string; summary: string; grid: Grid; metrics: {kind:string;value:string;unit:string}[] }[]
   local_sources: string[]
   warnings: string[]
   clarification_required: boolean
@@ -95,6 +165,11 @@ export type Result = {
   trace_id: string
   llm?: LlmMetrics
   trace: {
+    coverage?: string
+    execution?: string
+    validation?: string
+    security?: string
+    obligations?: {branch:number;operation:string;requirement:string;satisfied:boolean}[]
     categories: string[]
     intent: string
     plan: string[]
@@ -102,6 +177,14 @@ export type Result = {
     decision: string
     audit_ids: string[]
     binding: string
+    focus?: string
+    goals?: string[]
+    relation?: string
+    unsupported?: string[]
+    failure_stage?: string | null
+    http_status?: number | null
+    rejection_reason?: string | null
+    fallback_used?: boolean
   }
 }
 export type Audit = {
@@ -115,6 +198,7 @@ export type Audit = {
   request_body: object | null
   method?: string
   http_status?: number | null
+  error_code?: string | null
 }
 export type Source = {
   connected: boolean
@@ -177,7 +261,7 @@ export function createApi(token: Credential, expired: () => void) {
         throw new Error("Не удалось открыть базу. Проверьте права на чтение и совместимость схемы SQLite с PrivacyGate.")
       }
       if (response.status === 409 && path === "chat/query") {
-        throw new Error("Проверьте выбранную базу и дождитесь завершения тестирования. Затем повторите запрос.")
+        throw new Error("Проверьте выбранную модель, базу и состояние чата. Дождитесь завершения тестирования.")
       }
       const error = await response.json().catch(() => null)
       const message = error?.message ?? error?.error
@@ -209,11 +293,12 @@ export function createApi(token: Credential, expired: () => void) {
     update: (id: string, change: Change) =>
       json<Chat>("chats/" + encodeURIComponent(id), { method: "PATCH", body: JSON.stringify(change) }),
     messages: (chat: Chat) => json<Result[]>("chat/history", { headers: scope(chat) }),
-    ask: (question: string, chat: Chat) => json<Result>("chat/query", {
-      method: "POST", headers: scope(chat), body: JSON.stringify({ question }),
+    ask: (question: string, chat: Chat, revision?: string) => json<Result>("chat/query", {
+      method: "POST", headers: { ...scope(chat), ...(revision && { "X-Provider-Revision": revision }) }, body: JSON.stringify({ question }),
     }),
     trace: (id: string) => json<Result>(`queries/${encodeURIComponent(id)}/trace`),
     audit: () => json<Audit[]>("audit"),
+    security: () => json<{ request_id: string; timestamp: string; reason: string; network_calls: number }[]>("audit/security"),
     exportLog: async () => {
       const response = await request("audit/export")
       const payload = await response.blob()
@@ -229,20 +314,54 @@ export function createApi(token: Credential, expired: () => void) {
     schema: (chat: Chat) => json<Source>("data/schema", { headers: scope(chat) }),
     stats: (chat: Chat) => json<Source>("data/statistics", { headers: scope(chat) }),
     report: () => json<Report | null>("benchmark/results"),
-    run: () => json<Report>("benchmark/run", { method: "POST" }),
+    run: (revision?: string) => json<Report>("benchmark/run", { method: "POST", headers: revision ? { "X-Provider-Revision": revision } : {} }),
     providers: () => json<ProvidersState>("providers"),
     selectProvider: (body: SelectProviderInput, revision: string) =>
       json<GatewayStatus>("providers/select", { method: "POST", headers: { "X-Provider-Revision": revision }, body: JSON.stringify(body) }),
     testProvider: (revision: string) => json<ConnectionTestResult>("providers/test", {
       method: "POST", headers: { "X-Provider-Revision": revision },
     }),
-    providerModels: (revision: string) => json<{ models: string[]; provider: string; base_url: string }>("providers/models", {
-      headers: { "X-Provider-Revision": revision },
-    }),
+    providerModels: (revision: string, providerId?: string) =>
+      json<{ models: string[]; catalog?: CatalogEntry[]; provider: string; base_url: string }>(
+        providerId === "polza" ? "providers/models?provider_id=polza" : "providers/models",
+        { headers: { "X-Provider-Revision": revision } },
+      ),
+    sources: () => json<DataSourceItem[]>("sources"),
+    checkSource: (id: string) => json<SourceCheckResult>(`sources/${encodeURIComponent(id)}/check`, { method: "POST" }),
+    renameSource: (id: string, name: string) =>
+      json<DataSourceItem>(`sources/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ name }) }),
+    removeSource: (id: string) => request(`sources/${encodeURIComponent(id)}`, { method: "DELETE" }),
   }
 }
 
 export const Api = createContext<ReturnType<typeof createApi> | null>(null)
+
+export type DataSourceItem = {
+  id: string
+  name: string
+  kind: string
+  read_only: boolean
+  available: boolean
+  schema_valid?: boolean | null
+  managed: boolean
+}
+export type SourceCheckResult = {
+  ok: boolean
+  available: boolean
+  schema_valid: boolean
+  message: string
+}
+
+export async function pickDatabase(): Promise<string | null> {
+  if (!isTauri()) {
+    throw new Error("Выбор локального файла SQLite доступен в desktop-приложении PrivacyGate.")
+  }
+  try {
+    return await invoke<string | null>("pick_database")
+  } catch (error) {
+    throw new Error(typeof error === "string" ? error : "Не удалось подключить выбранный файл SQLite.")
+  }
+}
 export const useApi = () => useContext(Api)!
 export function useHistory() {
   return useQuery({ queryKey: ["history"], queryFn: useApi().history })

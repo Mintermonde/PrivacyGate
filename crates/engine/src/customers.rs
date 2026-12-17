@@ -1,4 +1,4 @@
-use crate::{LocalFact, Operation, Request};
+use crate::{ColumnUnit, LocalFact, Operation, Request};
 use anyhow::{Context, Result};
 use chrono::{Datelike, Days, NaiveDate};
 use rust_decimal::Decimal;
@@ -12,6 +12,9 @@ const RECEIPTS: &str = "Document_ПоступлениеДенежныхСред�
 
 pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFact> {
     use Operation::*;
+    if op == Debt && q.semantic.customer_orders_debt_join {
+        return customer_orders_and_debt(db, q).await;
+    }
     match op {
         Orders | Largest => orders(db, q, op == Largest).await,
         Debt | Reconciliation | Reminder => ledger(db, q, op).await,
@@ -21,6 +24,164 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFac
     }
 }
 
+async fn customer_orders_and_debt(db: &SqlitePool, q: &Request) -> Result<LocalFact> {
+    use crate::MetricTarget::*;
+    let (ord_from, ord_to) = q.range_for(Operation::Orders);
+    let (_, debt_to) = q.range_for(Operation::Debt);
+    let debt_as_of = if debt_to == "9999-12-31" {
+        q.today.to_string()
+    } else {
+        debt_to.to_owned()
+    };
+    let active_o = crate::accounting::active(db, ORDERS, "o").await?;
+    let active_r = crate::accounting::active(db, SALES, "r").await?;
+    let active_p = crate::accounting::active(db, RECEIPTS, "p").await?;
+    let active_c = crate::accounting::active(db, CUSTOMERS, "c").await?;
+
+    let order_rows = sqlx::query(&format!(
+        "SELECT CAST(o.Контрагент_Key AS TEXT) id, COUNT(*) cnt, COALESCE(SUM(CAST(o.СуммаДокумента AS REAL)), 0),
+                GROUP_CONCAT(CAST(o.СуммаДокумента AS TEXT), '|') amounts
+         FROM {ORDERS} o
+         WHERE substr(o.Date,1,10) BETWEEN ?1 AND ?2
+           AND (?3 IS NULL OR o.Организация_Key=?3) {active_o}
+         GROUP BY o.Контрагент_Key"
+    ))
+    .bind(ord_from)
+    .bind(ord_to)
+    .bind(&q.org)
+    .fetch_all(db)
+    .await?;
+
+    let mut ord_map: BTreeMap<String, (usize, Decimal)> = BTreeMap::new();
+    for r in order_rows {
+        let id: String = r.try_get("id")?;
+        let cnt: i64 = r.try_get("cnt")?;
+        let amounts_raw: String = r.try_get("amounts")?;
+        let mut sum = Decimal::ZERO;
+        for part in amounts_raw.split('|').filter(|p| !p.is_empty()) {
+            add(&mut sum, part.parse::<Decimal>()?)?;
+        }
+        ord_map.insert(id, (cnt as usize, sum));
+    }
+
+    let ledger_rows = sqlx::query(&format!(
+        "WITH docs AS (
+            SELECT Контрагент_Key, Организация_Key, 0 AS is_pay, CAST(СуммаДокумента AS TEXT) amt, Date
+            FROM {SALES} r WHERE 1=1 {active_r}
+            UNION ALL
+            SELECT Контрагент_Key, Организация_Key, 1 AS is_pay, CAST(СуммаДокумента AS TEXT) amt, Date
+            FROM {RECEIPTS} p WHERE 1=1 {active_p}
+        )
+        SELECT CAST(c.Ref_Key AS TEXT) id, c.Description name, d.is_pay, d.amt
+        FROM docs d JOIN {CUSTOMERS} c ON c.Ref_Key=d.Контрагент_Key
+        WHERE substr(d.Date,1,10)<=?1 AND (?2 IS NULL OR d.Организация_Key=?2)
+          AND c.ТипКонтрагента LIKE ?3 {active_c}"
+    ))
+    .bind(&debt_as_of)
+    .bind(&q.org)
+    .bind(customer_kind(q))
+    .fetch_all(db)
+    .await?;
+
+    let mut debt_map: BTreeMap<String, (String, Decimal)> = BTreeMap::new();
+    for r in ledger_rows {
+        let id: String = r.try_get("id")?;
+        let name: String = r.try_get("name")?;
+        let is_pay: bool = r.try_get("is_pay")?;
+        let amt = Decimal::from_str_exact(r.try_get("amt")?)?;
+        let entry = debt_map.entry(id).or_insert((name, Decimal::ZERO));
+        add(&mut entry.1, if is_pay { -amt } else { amt })?;
+    }
+
+    let cust_names: BTreeMap<String, String> = sqlx::query_as::<_, (String, String)>(&format!(
+        "SELECT CAST(Ref_Key AS TEXT), Description FROM {CUSTOMERS} c WHERE ТипКонтрагента LIKE ?1 {active_c}"
+    ))
+    .bind(customer_kind(q))
+    .fetch_all(db)
+    .await?
+    .into_iter()
+    .collect();
+
+    let mut joined = Vec::new();
+    for (id, name) in cust_names {
+        let (ord_cnt, ord_sum) = ord_map.get(&id).copied().unwrap_or((0, Decimal::ZERO));
+        let debt_net = debt_map.get(&id).map_or(Decimal::ZERO, |x| x.1);
+        let ok = q.semantic.metric_filters.iter().all(|mf| match mf.target {
+            OrdersSum => mf.pred.eval(ord_sum),
+            OrdersCount => mf.pred.eval(Decimal::from(ord_cnt)),
+            Debt => mf.pred.eval(debt_net),
+            _ => true,
+        });
+        if !ok {
+            continue;
+        }
+        let ratio_pct = if ord_sum > Decimal::ZERO {
+            crate::expr::round2((debt_net * Decimal::ONE_HUNDRED) / ord_sum)
+        } else {
+            Decimal::ZERO
+        };
+        joined.push((
+            id,
+            debt_net,
+            vec![
+                name,
+                ord_cnt.to_string(),
+                format!("{ord_sum:.2}"),
+                format!("{debt_net:.2}"),
+                format!("{ratio_pct:.2}"),
+            ],
+        ));
+    }
+
+    let ranked = crate::plan::rank(
+        q,
+        crate::plan::Unit::Rubles,
+        joined,
+        Some(crate::Sort::Desc),
+    )?;
+    let mut fact = LocalFact::table(
+        &[
+            "Контрагент",
+            "Заказов",
+            "Сумма заказов, ₽",
+            "Текущий долг, ₽",
+            "Долг к заказам, %",
+        ],
+        &[ORDERS, SALES, RECEIPTS, CUSTOMERS],
+    );
+    fact.column_units = vec![
+        ColumnUnit::Text,
+        ColumnUnit::Count,
+        ColumnUnit::Rubles,
+        ColumnUnit::Rubles,
+        ColumnUnit::Percent,
+    ];
+    fact.metric = Some(3);
+    fact.matched = Some(ranked.selection.matched);
+    let shown_count = ranked.values.len();
+    let shown_sum = ranked.selection.shown_sum;
+    let total_matched = ranked.selection.matched;
+    let matched_sum = ranked.selection.matched_sum;
+    fact.rows = ranked.values;
+    fact.selection = Some(ranked.selection);
+    fact.disclosure = crate::DisclosureMeta {
+        is_aggregate: true,
+        min_group_size: total_matched,
+        max_contributor_share: None,
+        has_narrow_filter: q.org.is_some() || !q.semantic.metric_filters.is_empty(),
+        has_pii_scope: q.customer.is_some(),
+        scope_key: Some(crate::ScopeFingerprint::new(Operation::Debt, q)),
+    };
+    fact.answer = if total_matched == 0 {
+        "По заданному сочетанию фильтров по заказам и задолженности контрагенты не найдены.".into()
+    } else {
+        format!(
+            "Найдено контрагентов по независимым фильтрам: {total_matched} (показано: {shown_count}). Совокупный долг отобранных: {matched_sum:.2} ₽ (по показанным: {shown_sum:.2} ₽)."
+        )
+    };
+    Ok(fact)
+}
+
 fn contains(q: &Request, words: &[&str]) -> bool {
     words.iter().any(|w| q.text.contains(w))
 }
@@ -28,14 +189,14 @@ fn contains(q: &Request, words: &[&str]) -> bool {
 fn customer_kind(q: &Request) -> &'static str {
     if contains(
         q,
+        &["юридич", "юрлиц", "юр лиц", "юр.лиц", "юр. лиц", "фирм"],
+    ) || contains(
+        q,
         &[
-            "юридич",
-            "юрлиц",
-            "юр лиц",
-            "юр.лиц",
-            "юр. лиц",
-            "компани",
-            "фирм",
+            "среди компаний",
+            "заказы компаний",
+            "заказ компании",
+            "для компаний",
         ],
     ) || (q.text.contains("организац") && contains(q, &["покупател", "клиент"]))
         || (q.org.is_none()
@@ -57,10 +218,22 @@ fn customer_kind(q: &Request) -> &'static str {
     }
 }
 
+fn count_period(q: &Request, op: Operation) -> Option<String> {
+    let (from, to) = q.periods_for(op).first()?;
+    Some(crate::accounting::period_label(q, op, from, to))
+}
+
 fn count(fact: &mut LocalFact, op: Operation, q: &Request, label: &str, n: usize) {
-    fact.answer = format!("{label}: {n}.");
     fact.columns = vec![label.into()];
     fact.rows = vec![vec![n.to_string()]];
+    fact.answer = format!("{label}: {n}.");
+    if let Some(period) = count_period(q, op) {
+        fact.answer = format!("Период {period} · {}", fact.answer);
+        if !q.op_periods.is_empty() || q.semantic.group == crate::Group::Period {
+            fact.columns.insert(0, "Период".into());
+            fact.rows[0].insert(0, period);
+        }
+    }
     fact.disclosure = crate::DisclosureMeta {
         is_aggregate: true,
         min_group_size: n,
@@ -79,10 +252,110 @@ fn add(sum: &mut Decimal, amount: Decimal) -> Result<()> {
     Ok(())
 }
 
+async fn customer_totals(db: &SqlitePool, q: &Request) -> Result<LocalFact> {
+    use crate::Aggregate::*;
+    let ir = &q.semantic;
+    let (a, b) = q.range_for(Operation::Orders);
+    let data=sqlx::query("SELECT c.Ref_Key id, c.Description name,
+        coalesce(nullif(trim(c.Телефон),''),'нет данных') phone,
+        coalesce(nullif(trim(c.ЭлектроннаяПочта),''),'нет данных') email,
+        cast(o.СуммаДокумента as text) amount
+        FROM Document_ЗаказКлиента o JOIN Catalog_Контрагенты c ON c.Ref_Key=o.Контрагент_Key
+        WHERE lower(cast(o.Posted as text)) IN ('1','true')
+          AND lower(cast(o.DeletionMark as text)) IN ('0','false')
+          AND lower(cast(c.DeletionMark as text)) IN ('0','false')
+          AND substr(o.Date,1,10) BETWEEN ?1 AND ?2 AND (?3 IS NULL OR o.Организация_Key=?3)
+          AND (?4 IS NULL OR c.Ref_Key=?4) AND (?5 IS NULL OR o.Number=?5) AND c.ТипКонтрагента LIKE ?6
+        ORDER BY c.Ref_Key")
+        .bind(a).bind(b).bind(&q.org).bind(&q.customer).bind(&q.order).bind(customer_kind(q)).fetch_all(db).await?;
+    let mut fact = LocalFact::table(&["Клиент (ФИО / наименование)"], &[ORDERS, CUSTOMERS]);
+    fact.disclosure.has_pii_scope = true;
+    if ir.phone {
+        fact.columns.push("Телефон".into());
+    }
+    if ir.email {
+        fact.columns.push("Электронная почта".into());
+    }
+    fact.metric = Some(fact.columns.len());
+    fact.columns.push(
+        match ir.aggregate {
+            Sum => "Сумма заказов, ₽",
+            Count => "Заказов",
+            Average => "Средняя сумма заказа, ₽",
+            Min => "Минимальный заказ, ₽",
+            Max => "Максимальный заказ, ₽",
+        }
+        .into(),
+    );
+    let mut groups = BTreeMap::new();
+    for r in data {
+        let value = Decimal::from_str_exact(r.try_get("amount")?)?;
+        let id: String = r.try_get("id")?;
+        let (row, v, n) = groups
+            .entry(id)
+            .or_insert((Vec::<String>::new(), Decimal::ZERO, 0u64));
+        if *n == 0 {
+            row.push(r.try_get("name")?);
+            if ir.phone {
+                row.push(r.try_get("phone")?);
+            }
+            if ir.email {
+                row.push(r.try_get("email")?);
+            }
+        }
+        match ir.aggregate {
+            Min if *n > 0 => *v = (*v).min(value),
+            Max if *n > 0 => *v = (*v).max(value),
+            Count => add(v, Decimal::ONE)?,
+            _ => add(v, value)?,
+        }
+        *n += 1;
+    }
+    let mut ranking = Vec::new();
+    for (id, (mut row, mut value, n)) in groups {
+        if ir.aggregate == Average {
+            value /= Decimal::from(n);
+        }
+        row.push(if ir.aggregate == Count {
+            n.to_string()
+        } else {
+            format!("{value:.2}")
+        });
+        ranking.push((id, value, row));
+    }
+    let ranked = crate::plan::rank(
+        q,
+        if ir.aggregate == Count {
+            crate::plan::Unit::Count
+        } else {
+            crate::plan::Unit::Rubles
+        },
+        ranking,
+        Some(crate::Sort::Desc),
+    )?;
+    let n = ranked.selection.matched;
+    fact.matched = Some(n);
+    fact.rows = ranked.values;
+    fact.selection = Some(ranked.selection);
+    fact.answer = format!(
+        "Клиентов с проведёнными заказами: {n}. Показано: {}. {}",
+        fact.rows.len(),
+        count_period(q, Operation::Orders).unwrap_or_default()
+    );
+    Ok(fact)
+}
+
 async fn orders(db: &SqlitePool, q: &Request, largest: bool) -> Result<LocalFact> {
-    let (from, to) = q.range();
-    let rows = sqlx::query(
-        "
+    if q.semantic.group == crate::Group::Customer {
+        return customer_totals(db, q).await;
+    }
+    let op = if largest {
+        Operation::Largest
+    } else {
+        Operation::Orders
+    };
+    let (from, to) = q.range_for(op);
+    let sql = "
         SELECT o.Number, substr(o.Date,1,10) AS day, c.Description, coalesce(o.Статус,'') AS status,
                cast(o.СуммаДокумента AS TEXT) AS amount,
                coalesce(c.КонтактноеЛицо,'') AS contact, coalesce(c.Телефон,'') AS phone
@@ -93,22 +366,56 @@ async fn orders(db: &SqlitePool, q: &Request, largest: bool) -> Result<LocalFact
           AND substr(o.Date,1,10) BETWEEN ?1 AND ?2
           AND (?3 IS NULL OR o.Организация_Key=?3) AND (?4 IS NULL OR c.Ref_Key=?4)
           AND (?5 IS NULL OR o.Number=?5) AND c.ТипКонтрагента LIKE ?6
-        ORDER BY o.Date DESC, o.Number",
-    )
-    .bind(from)
-    .bind(to)
-    .bind(&q.org)
-    .bind(&q.customer)
-    .bind(&q.order)
-    .bind(customer_kind(q))
-    .fetch_all(db)
-    .await?;
+        ORDER BY o.Date DESC, o.Number";
+    if !largest && q.is_count(op) && q.periods_for(op).len() > 1 {
+        let mut f = LocalFact::table(
+            &["Период", "Проведено заказов", "Изменение (заказы)"],
+            &[ORDERS, CUSTOMERS],
+        );
+        let mut previous = None;
+        let mut matched = 0;
+        for (start, end) in q.periods_for(op) {
+            let n: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM ({sql})"))
+                .bind(start)
+                .bind(end)
+                .bind(&q.org)
+                .bind(&q.customer)
+                .bind(&q.order)
+                .bind(customer_kind(q))
+                .fetch_one(db)
+                .await?;
+            matched += n as usize;
+            let diff = previous.replace(Decimal::from(n)).map_or_else(
+                || "—".into(),
+                |before| crate::accounting::change(before, n.into()),
+            );
+            f.rows.push(vec![
+                crate::accounting::period_label(q, op, start, end),
+                n.to_string(),
+                diff,
+            ]);
+        }
+        f.matched = Some(matched);
+        f.metric = Some(1);
+        f.answer = format!("Проведено заказов за выбранные периоды: {matched}.");
+        return Ok(f);
+    }
+    let rows = sqlx::query(sql)
+        .bind(from)
+        .bind(to)
+        .bind(&q.org)
+        .bind(&q.customer)
+        .bind(&q.order)
+        .bind(customer_kind(q))
+        .fetch_all(db)
+        .await?;
     let mut fact = LocalFact::table(
         &["Заказ", "Дата", "Контрагент", "Статус", "Сумма"],
         &[ORDERS, CUSTOMERS],
     );
     fact.disclosure.has_pii_scope = true;
-    if q.count && !largest {
+    if q.is_count(Operation::Orders) && !largest {
+        fact.matched = Some(rows.len());
         count(
             &mut fact,
             Operation::Orders,
@@ -145,7 +452,9 @@ async fn orders(db: &SqlitePool, q: &Request, largest: bool) -> Result<LocalFact
         }
         orders.push((amount, row));
     }
-    if largest {
+    if q.semantic.ascending() {
+        orders.sort_by_key(|r| r.0);
+    } else if largest || q.semantic.sort.is_some() {
         orders.sort_by_key(|r| std::cmp::Reverse(r.0));
     }
     let n = orders.len();
@@ -249,9 +558,10 @@ async fn ledger(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFact
     let (from, to) = if op == Operation::Orders {
         ("0001-01-01", "9999-12-31")
     } else {
-        q.range()
+        q.range_for(op)
     };
-    let rows = sqlx::query("
+    let payments = crate::accounting::active(db, RECEIPTS, "p").await?;
+    let rows = sqlx::query(&format!("
         WITH docs AS (
             SELECT Контрагент_Key, Организация_Key, ЗаказКлиента_Key, Number, Date, 0 AS payment,
                    cast(СуммаДокумента AS TEXT) AS amount
@@ -261,8 +571,8 @@ async fn ledger(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFact
             UNION ALL
             SELECT Контрагент_Key, Организация_Key, ЗаказКлиента_Key, Number, Date, 1,
                    cast(СуммаДокумента AS TEXT)
-            FROM Document_ПоступлениеДенежныхСредств
-            WHERE lower(cast(Posted AS TEXT)) IN ('1','true')
+            FROM Document_ПоступлениеДенежныхСредств p
+            WHERE 1=1 {payments}
         )
         SELECT c.Ref_Key, c.Description, coalesce(c.Телефон,'') AS phone,
                substr(d.Date,1,10) AS day, d.Number, d.payment, d.amount, coalesce(o.Number,'') AS ord
@@ -274,7 +584,7 @@ async fn ledger(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFact
           AND substr(d.Date,1,10)<=?1 AND (?2 IS NULL OR d.Организация_Key=?2)
           AND (?3 IS NULL OR c.Ref_Key=?3) AND (?4 IS NULL OR o.Number=?4)
           AND c.ТипКонтрагента LIKE ?5
-        ORDER BY d.Date,d.payment,d.Number")
+        ORDER BY d.Date,d.payment,d.Number"))
         .bind(to).bind(&q.org).bind(&q.customer).bind(&q.order).bind(customer_kind(q))
         .fetch_all(db).await?;
     let act = op == Operation::Orders
@@ -333,9 +643,9 @@ async fn ledger(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFact
         ));
     }
     let credit = contains(q, &["переплат", "аванс"]);
-    let mut selected: Vec<_> = balances
-        .into_values()
-        .filter(|b| {
+    let selected = balances
+        .into_iter()
+        .filter(|(_, b)| {
             specific
                 || if credit {
                     b.net < Decimal::ZERO
@@ -343,14 +653,107 @@ async fn ledger(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFact
                     b.net > Decimal::ZERO
                 }
         })
-        .collect();
-    selected.sort_by_key(|b| std::cmp::Reverse(b.net.abs()));
+        .map(|(id, b)| (id, b.net.abs(), b));
+    let ranked = crate::plan::rank(
+        q,
+        crate::plan::Unit::Rubles,
+        selected,
+        Some(crate::Sort::Desc),
+    )?;
+    let mut selected = ranked.values;
+    let mut selection = ranked.selection;
+    let total = selection.matched_sum;
+    let mut matched = selection.matched;
+    let mut shown = selection.shown_sum;
+    if !specific {
+        fact.item_rows = selection
+            .keys
+            .iter()
+            .zip(&selected)
+            .map(|(k, b)| {
+                (
+                    k.clone(),
+                    b.name.clone(),
+                    if credit { b.net.abs() } else { b.net },
+                )
+            })
+            .collect();
+        fact.derived_values.insert(
+            "population_sum".into(),
+            format!("{:.2}", crate::expr::round2(selection.total)),
+        );
+        fact.derived_values
+            .insert("population_count".into(), selection.population.to_string());
+    }
+    let mut scenario_applied: Option<(String, Decimal, crate::expr::ScenarioSummary)> = None;
+    if !specific
+        && !act
+        && !q.is_count(op)
+        && let Some(crate::ScenarioSpec {
+            kind: crate::ScenarioKind::DebtRepayment { rate, rate_label },
+        }) = &q.semantic.scenario
+    {
+        let summary =
+            crate::expr::apply_scenario(&fact.item_rows, *rate, q.semantic.post_filter.as_ref())?;
+        let surviving_keys: std::collections::BTreeSet<&str> =
+            summary.rows.iter().map(|r| r.key.as_str()).collect();
+        let mut filtered_selected = Vec::new();
+        let mut filtered_keys = Vec::new();
+        for (k, b) in selection.keys.into_iter().zip(selected) {
+            if surviving_keys.contains(k.as_str()) {
+                filtered_keys.push(k);
+                filtered_selected.push(b);
+            }
+        }
+        selected = filtered_selected;
+        selection.keys = filtered_keys;
+        selection.shown_sum = summary.base_sum;
+        if q.semantic.post_filter.is_some() {
+            selection.matched = selected.len();
+            selection.matched_sum = summary.base_sum;
+        }
+        matched = selection.matched;
+        shown = selection.shown_sum;
+        fact.item_rows = summary
+            .rows
+            .iter()
+            .map(|r| (r.key.clone(), r.label.clone(), r.base))
+            .collect();
+        fact.derived_values
+            .insert("scenario_rate".into(), rate_label.clone());
+        fact.derived_values.insert(
+            "expected_payment_sum".into(),
+            format!("{:.2}", summary.projected_sum),
+        );
+        fact.derived_values.insert(
+            "remaining_debt_sum".into(),
+            format!("{:.2}", summary.remaining_sum),
+        );
+        fact.derived_values
+            .insert("scenario_count".into(), summary.rows.len().to_string());
+        if !selection.total.is_zero() {
+            let exp_share = crate::expr::round2(
+                (summary.projected_sum / selection.total) * Decimal::ONE_HUNDRED,
+            );
+            fact.derived_values.insert(
+                "expected_share_of_population_pct".into(),
+                format!("{exp_share:.2}"),
+            );
+        }
+        scenario_applied = Some((rate_label.clone(), *rate, summary));
+    }
+    if !specific {
+        fact.selection = Some(selection.clone());
+    }
+    if !specific && !q.is_count(op) {
+        fact.matched = Some(matched);
+    }
     let label = if credit {
         "Переплата"
     } else {
         "Задолженность"
     };
-    if !specific && q.count {
+    if !specific && q.is_count(op) {
         count(
             &mut fact,
             op,
@@ -360,28 +763,76 @@ async fn ledger(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFact
             } else {
                 "Должников"
             },
-            selected.len(),
+            matched,
         );
         return Ok(fact);
     }
     if selected.is_empty() {
         fact.answer = if specific {
             "Проведённых документов не найдено.".into()
+        } else if scenario_applied.is_some() && q.semantic.post_filter.is_some() {
+            format!(
+                "После применения сценарного фильтра ни один контрагент не удовлетворяет условию (общая задолженность по базе: {:.2} ₽).",
+                crate::expr::round2(selection.total)
+            )
         } else {
             format!("{label} не обнаружена.")
         };
         return Ok(fact);
     }
-    let phones = contains(q, &["телефон", "контакт", "позвон"]);
+    let phones = q.semantic.phone
+        || contains(q, &["позвон", "контактное лицо", "с телефонами"])
+            && !contains(q, &["без телефон", "не показывай телефон", "без контакт"]);
     let credit_view = !act && credit && selected.iter().all(|b| b.net <= Decimal::ZERO);
+    if !specific && !act && !phones && !selected.is_empty() {
+        let mut group_map = BTreeMap::<String, Decimal>::new();
+        for (idx, b) in selected.iter().enumerate() {
+            let amt = if credit_view { b.net.abs() } else { b.net };
+            if amt > Decimal::ZERO {
+                group_map.insert(format!("{idx}:{}", b.name), amt);
+            }
+        }
+        fact.disclosure = crate::aggregate_disclosure(op, q, &[group_map], false, false);
+    }
     if !act {
+        fact.metric = Some(4);
         if credit_view {
             fact.columns[4] = "Переплата".into();
         }
+        fact.column_units = vec![
+            ColumnUnit::Text,
+            ColumnUnit::Rubles,
+            ColumnUnit::Rubles,
+            ColumnUnit::Rubles,
+            ColumnUnit::Rubles,
+        ];
+        if !specific
+            && !contains(
+                q,
+                &[
+                    "с сальдо",
+                    "начальное сальдо",
+                    "акт сверки",
+                    "детально",
+                    "подробно",
+                    "реализации и оплаты",
+                ],
+            )
+        {
+            fact.detail_columns = vec![1, 2, 3];
+        }
+        if let Some((ref label, _, _)) = scenario_applied {
+            fact.columns
+                .push(format!("Ожидаемое погашение ({label}), ₽"));
+            fact.column_units.push(ColumnUnit::Rubles);
+            fact.columns.push("Остаток после погашения, ₽".into());
+            fact.column_units.push(ColumnUnit::Rubles);
+        }
         if phones {
             fact.columns.push("Телефон".into());
+            fact.column_units.push(ColumnUnit::Text);
         }
-        for b in selected.iter().take(q.limit.unwrap_or(selected.len())) {
+        for (idx, b) in selected.iter().enumerate() {
             let amount = if credit_view { b.net.abs() } else { b.net };
             let mut row = vec![
                 b.name.clone(),
@@ -390,6 +841,12 @@ async fn ledger(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFact
                 format!("{:.2}", b.paid),
                 format!("{:.2}", amount),
             ];
+            if let Some((_, _, ref scen)) = scenario_applied
+                && let Some(srow) = scen.rows.get(idx)
+            {
+                row.push(format!("{:.2}", srow.projected));
+                row.push(format!("{:.2}", srow.remaining));
+            }
             if phones {
                 row.push(b.phone.clone());
             }
@@ -397,11 +854,35 @@ async fn ledger(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFact
         }
     }
     if !specific {
-        let mut total = Decimal::ZERO;
-        for b in &selected {
-            add(&mut total, b.net.abs())?;
+        if let Some((ref label, _, ref scen)) = scenario_applied {
+            let share_note = fact
+                .derived_values
+                .get("expected_share_of_population_pct")
+                .map(|pct| {
+                    format!(
+                        " Это {pct}% от всей задолженности компании ({:.2} ₽ по {} контрагентам).",
+                        crate::expr::round2(selection.total),
+                        selection.population
+                    )
+                })
+                .unwrap_or_default();
+            fact.answer = format!(
+                "Выбрано контрагентов: {}. Базовый долг: {:.2} ₽. Ожидаемое погашение ({label}): {:.2} ₽; остаток после погашения: {:.2} ₽.{share_note}",
+                scen.rows.len(),
+                scen.base_sum,
+                scen.projected_sum,
+                scen.remaining_sum
+            );
+        } else {
+            fact.answer = format!("{label}: {total:.2} ₽. Контрагентов: {matched}.");
+            if q.limit.is_some() {
+                fact.answer = format!(
+                    "Показано контрагентов: {}. Сумма по ним: {shown:.2} ₽. По всей выборке: {total:.2} ₽ ({} контрагентов).",
+                    fact.rows.len(),
+                    matched
+                );
+            }
         }
-        fact.answer = format!("{label}: {total:.2} ₽. Контрагентов: {}.", selected.len());
         return Ok(fact);
     }
     let b = &selected[0];
@@ -457,8 +938,8 @@ fn birthday_range(q: &Request) -> Result<(NaiveDate, NaiveDate)> {
             .context("Некорректный диапазон дат")?;
         return Ok((q.today, end));
     }
-    if !q.periods.is_empty() {
-        let (a, b) = q.range();
+    if !q.periods_for(Operation::Birthdays).is_empty() {
+        let (a, b) = q.range_for(Operation::Birthdays);
         return Ok((a.parse()?, b.parse()?));
     }
     let days = if contains(q, &["ближай", "скоро"]) {
@@ -475,6 +956,41 @@ fn birthday_range(q: &Request) -> Result<(NaiveDate, NaiveDate)> {
 }
 
 async fn directory(db: &SqlitePool, q: &Request, birthdays: bool) -> Result<LocalFact> {
+    if !birthdays
+        && q.is_count(Operation::Contacts)
+        && (q.text.contains("уникальн")
+            || !q.periods_for(Operation::Contacts).is_empty()
+            || q.ops.contains(&Operation::Orders))
+    {
+        let (from, to) = q.range_for(Operation::Contacts);
+        let n: i64 = sqlx::query_scalar(
+            "
+            SELECT COUNT(DISTINCT o.Контрагент_Key)
+            FROM Document_ЗаказКлиента o
+            JOIN Catalog_Контрагенты c ON c.Ref_Key=o.Контрагент_Key
+            WHERE lower(cast(o.Posted AS TEXT)) IN ('1','true')
+              AND lower(cast(o.DeletionMark AS TEXT)) IN ('0','false')
+              AND lower(cast(c.DeletionMark AS TEXT)) IN ('0','false')
+              AND substr(o.Date,1,10) BETWEEN ?1 AND ?2
+              AND (?3 IS NULL OR o.Организация_Key=?3)
+              AND c.ТипКонтрагента LIKE ?4",
+        )
+        .bind(from)
+        .bind(to)
+        .bind(&q.org)
+        .bind(customer_kind(q))
+        .fetch_one(db)
+        .await?;
+        let mut fact = LocalFact::table(&["Уникальных клиентов"], &[ORDERS, CUSTOMERS]);
+        count(
+            &mut fact,
+            Operation::Contacts,
+            q,
+            "Уникальных клиентов",
+            n.max(0) as usize,
+        );
+        return Ok(fact);
+    }
     let address =
         !birthdays && q.text.contains("адрес") && !contains(q, &["почт", "email", "e-mail"]);
     if address && q.customer.is_none() {
@@ -609,7 +1125,11 @@ async fn directory(db: &SqlitePool, q: &Request, birthdays: bool) -> Result<Loca
         }
         fact.answer = format!("Найдено контактов: {}.", fact.rows.len());
     }
-    if q.count {
+    if q.is_count(if birthdays {
+        Operation::Birthdays
+    } else {
+        Operation::Contacts
+    }) {
         let n = fact.rows.len();
         count(
             &mut fact,
@@ -753,12 +1273,16 @@ mod tests {
 
     fn request(text: &str) -> Request {
         Request {
+            semantic: Default::default(),
             text: text.into(),
             raw: Sensitive::new(text.into()),
             ops: vec![],
             categories: vec![],
             today: "2030-12-30".parse().unwrap(),
             periods: vec![],
+            op_periods: vec![],
+            op_counts: vec![],
+            unsupported: vec![],
             org: None,
             customer: None,
             employee: None,
@@ -799,6 +1323,35 @@ mod tests {
                 ('6','A5','2030-12-04',1,0,'y','a','open',300);
         ").execute(&db).await?;
         Ok(db)
+    }
+
+    #[tokio::test]
+    async fn customer_ties_missing_contacts_and_having() -> Result<()> {
+        let db = fixture().await?;
+        sqlx::raw_sql(
+            "UPDATE Catalog_Контрагенты SET Телефон=NULL WHERE Ref_Key='b';
+          UPDATE Document_ЗаказКлиента SET СуммаДокумента='200.20' WHERE Ref_Key='3';",
+        )
+        .execute(&db)
+        .await?;
+        let mut q = crate::parse(
+            "Первые пять клиентов по сумме заказов не менее 200, телефон и почта".into(),
+            "2030-12-31".parse()?,
+        );
+        q.org = Some("x".into());
+        let f = run(&db, &q, Operation::Orders).await?;
+        assert_eq!(f.rows.len(), 2);
+        assert_eq!(f.rows[0][0], "Alpha");
+        assert_eq!(f.rows[1], ["Beta", "нет данных", "нет данных", "200.20"]);
+        let q = crate::parse(
+            "Сравни количество заказов и выручку за ноябрь и декабрь 2030 года".into(),
+            "2030-12-31".parse()?,
+        );
+        let f = run(&db, &q, Operation::Orders).await?;
+        assert_eq!(f.rows[0][1], "0");
+        assert_eq!(f.rows[1][1], "4");
+        assert!(f.rows[1][2].contains("не определён"));
+        Ok(())
     }
 
     #[tokio::test]

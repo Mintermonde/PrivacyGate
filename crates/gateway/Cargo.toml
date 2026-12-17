@@ -3,6 +3,9 @@ name = "gateway"
 edition = "2024"
 version = "0.1.0"
 
+[features]
+test-utils = []
+
 [dependencies]
 engine = { path = "../engine" }
 anyhow = "1"

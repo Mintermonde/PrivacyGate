@@ -253,16 +253,16 @@ fn markers(v: &Value, list: &mut Vec<String>) {
     }
 }
 
-pub async fn run(app: &App) -> Result<Report> {
+pub async fn run(app: &App, gw: &gateway::Gateway) -> Result<Report> {
     let start = Instant::now();
-    let gw = app.gateway.read().await;
-    let db = &app
+    let default = app
         .databases
+        .read()
+        .await
         .get("default")
-        .ok_or_else(|| anyhow::anyhow!("No benchmark dataset"))?
-        .connect(app.today)
-        .await?
-        .pool;
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("No benchmark dataset"))?;
+    let db = &default.connect(app.today).await?.pool;
     let before = gw.attempts();
     let path = app.dataset.with_file_name("examples.json");
     let examples: Vec<Example> = serde_json::from_slice(&tokio::fs::read(path).await?)?;
@@ -279,7 +279,7 @@ pub async fn run(app: &App) -> Result<Report> {
         ensure!(ex.id.len() <= 16 && ex.id.chars().all(|c| c.is_ascii_alphanumeric()));
         markers(&ex.expected, &mut sensitive);
         sensitive.push(ex.question.to_lowercase());
-        let status = match pipeline::ask(app, db, &gw, ex.question).await {
+        let status = match pipeline::ask(app, db, gw, ex.question).await {
             Ok(out) => {
                 report.validated += out.llm.validated;
                 report.responses += out.llm.responses;
@@ -363,6 +363,7 @@ mod tests {
         let grid = crate::model::Grid {
             columns: vec!["Заказ".into()],
             rows: vec![vec!["A".into()], vec!["B".into()]],
+            ..Default::default()
         };
         let expected = [
             serde_json::json!({"заказ":"B"}),

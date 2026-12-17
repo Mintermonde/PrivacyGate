@@ -4,6 +4,7 @@ use rust_decimal::Decimal;
 use std::{collections::BTreeMap, fmt};
 
 /// Sensitive wrapper preventing accidental Debug, Display, or Serialize exposure.
+#[derive(Clone)]
 pub struct Sensitive<T>(T);
 
 impl<T> Sensitive<T> {
@@ -111,6 +112,11 @@ impl fmt::Debug for ScopeFingerprint {
 
 impl ScopeFingerprint {
     pub fn new(op: Operation, q: &Request) -> Self {
+        let periods = if op == Operation::Debt && q.periods.is_empty() {
+            vec![("0001-01-01".into(), q.today.to_string())]
+        } else {
+            q.periods.clone()
+        };
         Self {
             op,
             org: q.org.clone(),
@@ -119,7 +125,7 @@ impl ScopeFingerprint {
             order: q.order.clone(),
             product: q.product.clone(),
             group: q.group.clone(),
-            periods: q.periods.clone(),
+            periods,
         }
     }
 
@@ -281,7 +287,8 @@ impl DisclosureGuard {
         {
             return Err(DisclosureRisk::NotAggregate);
         }
-        if !intent.categories().is_empty() || facts.iter().any(|f| f.disclosure.has_pii_scope) {
+        let has_pii_category = intent.categories().iter().any(|c| c != "Финансовые данные");
+        if has_pii_category || facts.iter().any(|f| f.disclosure.has_pii_scope) {
             return Err(DisclosureRisk::DirectPiiPresent);
         }
         let min_group_size = facts
@@ -333,12 +340,16 @@ mod tests {
 
     fn sample_request(op: Operation) -> Request {
         Request {
+            semantic: Default::default(),
             text: "выручка".into(),
             raw: RawUserQuery::new("выручка".into()),
             ops: vec![op],
             categories: vec![],
             today: NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
             periods: vec![("2026-01-01".into(), "2026-01-31".into())],
+            op_periods: vec![],
+            op_counts: vec![],
+            unsupported: vec![],
             org: None,
             customer: None,
             employee: None,
