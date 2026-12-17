@@ -106,6 +106,12 @@ fn build_safe_semantic_request(requests: &[Request], has_ctx: bool) -> SafeSeman
         has_unit_ratio: requests.iter().any(|r| r.semantic.unit_ratio.is_some()),
         has_cost_price_audit: requests.iter().any(|r| r.semantic.cost_price_audit),
         has_dialogue_context: has_ctx,
+        asks_cost: requests
+            .iter()
+            .any(|r| r.semantic.asks_cost || r.semantic.cost),
+        asks_efficiency: requests.iter().any(|r| r.semantic.asks_efficiency),
+        asks_financial_result: requests.iter().any(|r| r.semantic.asks_financial_result),
+        asks_divergence: requests.iter().any(|r| r.semantic.asks_divergence),
         wants_explanation: requests.iter().any(|r| r.semantic.explain),
         wants_recommendation: requests.iter().any(|r| r.semantic.recommend),
         wants_risks: requests.iter().any(|r| r.semantic.wants_risks),
@@ -114,11 +120,25 @@ fn build_safe_semantic_request(requests: &[Request], has_ctx: bool) -> SafeSeman
     }
 }
 
-fn apply_cloud_plan(requests: &mut [Request], plan: &ValidatedCloudPlan) {
+fn apply_cloud_plan(
+    requests: &mut [Request],
+    plan: &ValidatedCloudPlan,
+    safe_req: &SafeSemanticRequest,
+) {
     if requests.len() == 1 {
         let q = &mut requests[0];
+        let permitted = safe_req.permitted_ops();
+        if !plan.ordered_ops.is_empty()
+            && plan.ordered_ops.iter().all(|op| permitted.contains(op))
+            && q.ops.iter().all(|op| plan.ordered_ops.contains(op))
+        {
+            q.ops = plan.ordered_ops.clone();
+        }
         if plan.join_customer_orders_debt && q.ops.contains(&Orders) && q.ops.contains(&Debt) {
             q.semantic.customer_orders_debt_join = true;
+        }
+        if plan.include_cost_breakdown && q.ops.iter().any(|op| matches!(op, Revenue | Profit)) {
+            q.semantic.cost = true;
         }
         if plan.include_cost_audit && q.ops.contains(&Profit) && q.semantic.explain {
             q.semantic.cost_price_audit = true;
@@ -126,10 +146,8 @@ fn apply_cloud_plan(requests: &mut [Request], plan: &ValidatedCloudPlan) {
         if plan.include_counterfactual && q.periods.len() == 2 && q.ops.contains(&Profit) {
             q.semantic.counterfactual_cost_structure = true;
         }
-        if plan.ordered_ops.len() == q.ops.len()
-            && q.ops.iter().all(|op| plan.ordered_ops.contains(op))
-        {
-            q.ops = plan.ordered_ops.clone();
+        if plan.requests_efficiency_analysis || plan.requests_divergence {
+            q.semantic.explain = true;
         }
     }
     if matches!(plan.table_preference, TablePreference::Compact) {
@@ -235,7 +253,7 @@ async fn execute(
         let safe_req = build_safe_semantic_request(&requests, prior.is_some());
         match gw.interpret_semantic_plan(id, &safe_req, &mut stats).await {
             Ok(plan) => {
-                apply_cloud_plan(&mut requests, &plan);
+                apply_cloud_plan(&mut requests, &plan, &safe_req);
                 out.trace.focus = format!("{:?}", plan.focus);
                 cloud_plan = Some(plan);
             }
@@ -617,13 +635,15 @@ async fn execute(
         let _ = err;
     }
 
-    if out.trace.obligations.iter().any(|o| !o.satisfied) {
+    if !overall_ok || out.trace.obligations.iter().any(|o| !o.satisfied) {
         out.status = Status::Partial;
         out.trace.coverage = "PARTIAL".into();
-        push_unique(
-            &mut out.warnings,
-            "Часть условий запроса не подтверждена.".into(),
-        );
+        if overall_ok {
+            push_unique(
+                &mut out.warnings,
+                "Часть условий запроса не подтверждена.".into(),
+            );
+        }
     }
 
     Ok(Some(context))
@@ -671,6 +691,8 @@ fn build_safe_evidence(
         wants_recommendation: branches.iter().any(|b| b.request.semantic.recommend),
         wants_risks: branches.iter().any(|b| b.request.semantic.wants_risks),
         wants_no_table: branches.iter().any(|b| b.request.semantic.wants_no_table),
+        wants_efficiency: branches.iter().any(|b| b.request.semantic.asks_efficiency),
+        wants_divergence: branches.iter().any(|b| b.request.semantic.asks_divergence),
         is_partial: out.trace.coverage == "PARTIAL",
         ..Default::default()
     };
@@ -717,6 +739,46 @@ fn build_safe_evidence(
             && q.semantic.group == Group::Period
         {
             let prev = (f.rows.len() == 2).then(|| &f.rows[0]);
+            if let Some(pr) = prev {
+                for (idx, col) in f.columns.iter().enumerate() {
+                    let raw = &pr[idx];
+                    match col.as_str() {
+                        "Выручка, ₽" => push_placeholder(
+                            &mut bundle.placeholders,
+                            &mut values,
+                            &mut seen,
+                            EvidenceRole::ReferenceRevenue,
+                            EvidenceTrend::Neutral,
+                            format_rub_or_pct(raw, false),
+                        ),
+                        "Себестоимость, ₽" => push_placeholder(
+                            &mut bundle.placeholders,
+                            &mut values,
+                            &mut seen,
+                            EvidenceRole::ReferenceCost,
+                            EvidenceTrend::Neutral,
+                            format_rub_or_pct(raw, false),
+                        ),
+                        "Валовая прибыль, ₽" => push_placeholder(
+                            &mut bundle.placeholders,
+                            &mut values,
+                            &mut seen,
+                            EvidenceRole::ReferenceProfit,
+                            EvidenceTrend::Neutral,
+                            format_rub_or_pct(raw, false),
+                        ),
+                        "Маржинальность, %" | "Маржа, %" => push_placeholder(
+                            &mut bundle.placeholders,
+                            &mut values,
+                            &mut seen,
+                            EvidenceRole::ReferenceMarginPct,
+                            EvidenceTrend::Neutral,
+                            format_rub_or_pct(raw, true),
+                        ),
+                        _ => {}
+                    }
+                }
+            }
             for (idx, col) in f.columns.iter().enumerate() {
                 let raw = &last[idx];
                 let trend = prev
@@ -1846,12 +1908,10 @@ mod rc7_tests {
         let server = tokio::spawn(async move {
             let responses = [
                 serde_json::json!({
-                    "ordered_indices": [0],
+                    "sources": [{"id": "s0", "metric": "Revenue"}],
+                    "steps": [{"id": "n0", "kind": "Select", "inputs": ["s0"]}],
                     "focus": "FinancialPerformance",
                     "table_preference": "Compact",
-                    "join_customer_orders_debt": false,
-                    "include_cost_audit": true,
-                    "include_counterfactual": false,
                     "extra_checks": ["CheckCancelledOrders"]
                 })
                 .to_string(),
@@ -1866,12 +1926,10 @@ mod rc7_tests {
                 .to_string(),
                 // Second query: plan OK, synthesis tries hallucinated currency figure -> MUST BE REJECTED!
                 serde_json::json!({
-                    "ordered_indices": [0],
+                    "sources": [{"id": "s0", "metric": "Profit"}],
+                    "steps": [{"id": "n0", "kind": "Select", "inputs": ["s0"]}],
                     "focus": "FinancialPerformance",
                     "table_preference": "Compact",
-                    "join_customer_orders_debt": false,
-                    "include_cost_audit": false,
-                    "include_counterfactual": false,
                     "extra_checks": []
                 })
                 .to_string(),
@@ -1963,6 +2021,8 @@ mod rc7_tests {
         )
         .await;
         assert_eq!(rej_res.trace.validation, "REJECTED");
+        assert_eq!(rej_res.trace.coverage, "PARTIAL");
+        assert!(matches!(rej_res.status, Status::Partial));
         assert!(rej_res.llm.fallback);
         assert!(
             rej_res.answer.contains("8400000.00"),
@@ -1996,6 +2056,204 @@ mod rc7_tests {
                 "raw user question leaked to cloud: {raw_http}"
             );
         }
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rc11_desktop_polza_json_mode_efficiency_and_divergence_dag_no_false_complete()
+    -> anyhow::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let captured = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let captured_srv = captured.clone();
+
+        let server = tokio::spawn(async move {
+            let dag_fenced = format!(
+                "```json\n{}\n```",
+                serde_json::json!({
+                    "sources": [
+                        {"id": "s_rev", "metric": "Revenue"},
+                        {"id": "s_prof", "metric": "Profit"},
+                        {"id": "s_mar", "metric": "Margin"}
+                    ],
+                    "steps": [
+                        {"id": "cmp", "kind": "ComparePeriods", "inputs": ["s_rev", "s_prof", "s_mar"]},
+                        {"id": "cost", "kind": "ComputeCostBreakdown", "inputs": ["cmp"]},
+                        {"id": "eff", "kind": "ComputeMarginEfficiency", "inputs": ["cost"]},
+                        {"id": "div", "kind": "DetectDivergence", "inputs": ["eff"]}
+                    ],
+                    "focus": "ComparativeDynamics",
+                    "table_preference": "TransposedComparison",
+                    "extra_checks": ["CheckZeroCostPrices"]
+                })
+            );
+            let synth_ok = serde_json::json!({
+                "headline": "За {{F1}} выручка составила {{F4}} против {{F2}} в {{F0}}, а маржинальность снизилась с {{F8}} до {{F9}}.",
+                "facts": [
+                    "{{F0}}: выручка {{F2}}, себестоимость {{F3}}, прибыль {{F6}}, маржинальность {{F8}}.",
+                    "{{F1}}: выручка {{F4}}, себестоимость {{F5}}, прибыль {{F7}}, маржинальность {{F9}}."
+                ],
+                "analysis": "Рост выручки до {{F4}} сопровождался опережающим ростом себестоимости до {{F5}}, поэтому прибыль {{F7}} и эффективность {{F9}} ухудшились относительно {{F6}} и {{F8}}.",
+                "hypotheses": ["Проверьте структуру номенклатуры с низкой наценкой за {{F1}}."],
+                "recommendations": ["Сопоставьте закупочные цены и скидки по ключевым позициям между {{F0}} и {{F1}}."],
+                "data_gaps": []
+            })
+            .to_string();
+            let responses = [
+                (true, dag_fenced),
+                (true, synth_ok),
+                // Turn 2: plan ok, malformed synthesis JSON -> must downgrade to PARTIAL (never COMPLETE)
+                (
+                    true,
+                    serde_json::json!({
+                        "sources": [
+                            {"id": "s0", "metric": "Revenue"},
+                            {"id": "s1", "metric": "Profit"},
+                            {"id": "s2", "metric": "Margin"}
+                        ],
+                        "steps": [
+                            {"id": "n0", "kind": "ComparePeriods", "inputs": ["s0", "s1", "s2"]}
+                        ],
+                        "focus": "ComparativeDynamics",
+                        "table_preference": "Compact",
+                        "extra_checks": []
+                    })
+                    .to_string(),
+                ),
+                (
+                    false,
+                    r#"{"unexpected_key": "not valid schema"}"#.to_owned(),
+                ),
+            ];
+            for (empty_tools, content) in responses {
+                let (mut sock, _) = match listener.accept().await {
+                    Ok(pair) => pair,
+                    Err(_) => break,
+                };
+                let mut buf = vec![0u8; 32768];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                captured_srv
+                    .lock()
+                    .await
+                    .push(String::from_utf8_lossy(&buf[..n]).to_string());
+                let body = if empty_tools {
+                    serde_json::json!({
+                        "choices": [{
+                            "message": {"role": "assistant", "content": content, "refusal": "", "tool_calls": []},
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {"prompt_tokens": 180, "completion_tokens": 95, "total_tokens": 275, "cost_rub": 0.0042}
+                    })
+                } else {
+                    serde_json::json!({
+                        "choices": [{"message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 150, "completion_tokens": 40, "total_tokens": 190}
+                    })
+                }
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let (mut app, pool) = setup_test_app().await?;
+        // Ensure >=5 distinct customers in Sep (2026-09, high margin 50%) and Nov (2026-11, higher revenue but lower margin 33.33%)
+        for k in 2..=6 {
+            sqlx::query(&format!(
+                "INSERT INTO Document_ЗаказКлиента VALUES ('ord_s{k}','ОС-{k}','2026-09-10T10:00:00',1,0,'o1','c{k}','e1','Закрыт','1000000.00','','');
+                 INSERT INTO Document_ЗаказКлиента_Товары VALUES ('ord_s{k}',1,'i2','w1','1000','1000','0','1000000.00');
+                 INSERT INTO Document_РеализацияТоваровУслуг VALUES ('r_s{k}','РС-{k}','2026-09-12T10:00:00',1,0,'ord_s{k}','o1','c{k}','1000000.00');"
+            ))
+            .execute(&pool)
+            .await?;
+        }
+        for k in 1..=6 {
+            sqlx::query(&format!(
+                "INSERT INTO Document_ЗаказКлиента VALUES ('ord_n{k}','ОН-{k}','2026-11-10T10:00:00',1,0,'o1','c{k}','e1','Закрыт','1500000.00','','');
+                 INSERT INTO Document_ЗаказКлиента_Товары VALUES ('ord_n{k}',1,'i1','w1','1500','1000','0','1500000.00');
+                 INSERT INTO Document_РеализацияТоваровУслуг VALUES ('r_n{k}','РН-{k}','2026-11-12T10:00:00',1,0,'ord_n{k}','o1','c{k}','1500000.00');"
+            ))
+            .execute(&pool)
+            .await?;
+        }
+        let dir = std::env::temp_dir().join(format!("pg_rc11_polza_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+        let gw = Gateway::for_test_loopback(
+            "polza",
+            "deepseek/deepseek-v4.1-flash-1214",
+            format!("http://127.0.0.1:{port}/api/v1/chat/completions"),
+            &dir,
+        )?;
+        app.gateway = tokio::sync::RwLock::new(gw);
+        let gw_ref = app.gateway.read().await;
+
+        let (res, _) = answer(
+            &app,
+            &pool,
+            &gw_ref,
+            "Сравни сентябрь и ноябрь. Стала ли компания эффективнее зарабатывать деньги? Может ли рост выручки сопровождаться ухудшением финансового результата? Объясни на наших показателях.",
+            None,
+        )
+        .await;
+
+        assert!(
+            matches!(res.status, Status::Ok),
+            "coverage={} warnings={:?} rej={:?}",
+            res.trace.coverage,
+            res.warnings,
+            res.trace.rejection_reason
+        );
+        assert_eq!(res.trace.coverage, "COMPLETE");
+        assert!(res.llm.plan_valid && res.llm.answer_valid && !res.llm.fallback);
+        assert_eq!(res.llm.network_calls, 2);
+        assert!(res.trace.plan.iter().any(|p| p == "Revenue"));
+        assert!(res.trace.plan.iter().any(|p| p == "Profit"));
+        assert!(res.trace.plan.iter().any(|p| p == "Margin"));
+        assert!(
+            res.answer.contains("2026-09") && res.answer.contains("2026-11"),
+            "answer={}",
+            res.answer
+        );
+        assert!(!res.answer.contains("{{F"), "answer={}", res.answer);
+
+        let (rej, _) = answer(
+            &app,
+            &pool,
+            &gw_ref,
+            "Сопоставь сентябрь и ноябрь: выросла ли отдача бизнеса и почему доходность падает при увеличении оборота?",
+            None,
+        )
+        .await;
+        assert!(matches!(rej.status, Status::Partial));
+        assert_eq!(rej.trace.coverage, "PARTIAL");
+        assert_eq!(rej.trace.validation, "REJECTED");
+        assert!(rej.llm.fallback);
+
+        let reqs = captured.lock().await;
+        assert_eq!(reqs.len(), 4);
+        // Uncached DeepSeek on Polza uses json_object mode with full DAG keys/enums in system prompt
+        assert!(reqs[0].contains("sources"));
+        assert!(reqs[0].contains("steps"));
+        assert!(reqs[0].contains("json_object"));
+        assert!(reqs[0].contains("eff=true"));
+        assert!(reqs[0].contains("fin=true"));
+        assert!(reqs[0].contains("div=true"));
+        assert!(reqs[0].contains("Profit") && reqs[0].contains("Margin"));
+        assert!(reqs[1].contains("ReferenceRevenue") || reqs[1].contains("ReferenceMarginPct"));
+        for raw in reqs.iter() {
+            assert!(!raw.contains("сентябрь") && !raw.contains("ноябрь"));
+            assert!(!raw.contains("2026-09") && !raw.contains("2026-11"));
+            assert!(!raw.contains("7000000") && !raw.contains("9000000"));
+        }
+
         server.abort();
         Ok(())
     }

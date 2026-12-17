@@ -352,6 +352,15 @@ fn intent(s: &str) -> Vec<Operation> {
 
     let stripped = PAREN.replace_all(s, " ");
     let metric_source = |source: &str| {
+        let has_fin_res = (source.contains("финансов") && source.contains("результат"))
+            || source.contains("итог работ")
+            || source.contains("результативност");
+        let has_eff = source.contains("эффективн")
+            || source.contains("зарабатыв")
+            || source.contains("окупаем")
+            || source.contains("отдач")
+            || source.contains("доходност")
+            || source.contains("прибыльност");
         let mut out = Vec::new();
         for (op, hit) in [
             (
@@ -363,6 +372,8 @@ fn intent(s: &str) -> Vec<Operation> {
             (
                 Profit,
                 source.contains("прибыл")
+                    || has_fin_res
+                    || has_eff
                     || (source.contains("закупоч")
                         && [
                             "цен",
@@ -380,7 +391,7 @@ fn intent(s: &str) -> Vec<Operation> {
             ),
             (
                 Margin,
-                source.contains("марж") || source.contains("рентабельн"),
+                source.contains("марж") || source.contains("рентабельн") || has_eff || has_fin_res,
             ),
             (Markup, source.contains("нацен")),
             (
@@ -391,9 +402,13 @@ fn intent(s: &str) -> Vec<Operation> {
                         .any(|p| source.contains(p)),
             ),
         ] {
-            if hit {
+            if hit && !out.contains(&op) {
                 out.push(op);
             }
+        }
+        if out.is_empty() && source.contains("себестоим") && !source.contains("нацен")
+        {
+            out.push(Profit);
         }
         out
     };
@@ -525,7 +540,16 @@ fn unsupported_clauses(s: &str, ops: &[Operation]) -> Vec<String> {
             || clause.contains("без таблиц")
             || clause.starts_with("что можно ожида")
             || clause.starts_with("как измен")
-            || clause.starts_with("в чем причин");
+            || clause.starts_with("в чем причин")
+            || clause.starts_with("стала ли")
+            || clause.starts_with("стал ли")
+            || clause.starts_with("стали ли")
+            || clause.starts_with("может ли")
+            || clause.starts_with("могут ли")
+            || clause.starts_with("почему")
+            || clause.starts_with("объясн")
+            || clause.contains("улучш")
+            || clause.contains("ухудш");
         let independent_question = clause.split_whitespace().count() >= 2
             && [
                 "какой",
@@ -866,5 +890,17 @@ mod tests {
         let q5 = ask("Выручка за сентябрь 2026 и какой сегодня курс доллара?");
         assert_eq!(q5.ops, [Revenue]);
         assert!(!q5.unsupported.is_empty());
+
+        let q6 = ask(
+            "Сравни сентябрь и ноябрь. Стала ли компания эффективнее зарабатывать деньги? Может ли рост выручки сопровождаться ухудшением финансового результата? Объясни на наших показателях.",
+        );
+        assert_eq!(q6.ops, [Revenue, Profit, Margin]);
+        assert!(q6.unsupported.is_empty());
+
+        let q7 = ask(
+            "Сопоставь август и октябрь: выросла ли отдача бизнеса и не падает ли доходность при росте оборота?",
+        );
+        assert_eq!(q7.ops, [Revenue, Profit, Margin]);
+        assert!(q7.unsupported.is_empty());
     }
 }

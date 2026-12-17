@@ -1079,7 +1079,7 @@ impl Gateway {
         let meta = self
             .send_cloud_phase(
                 id,
-                Some(512),
+                Some(768),
                 |opts| cloud::build_plan_payload(opts, req),
                 || cloud::mock_plan_response(req),
                 stats,

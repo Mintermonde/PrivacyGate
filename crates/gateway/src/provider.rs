@@ -985,12 +985,21 @@ fn read_completion(bytes: &[u8], stats: &mut GatewayCallStats) -> Result<Complet
     };
     // Providers can bill a truncated or refused completion.
     stats.add_meta(&meta);
+    let no_refusal = msg.refusal.as_deref().is_none_or(str::is_empty);
+    let no_tools = msg
+        .tool_calls
+        .as_ref()
+        .is_none_or(|v| v.is_null() || v.as_array().is_some_and(Vec::is_empty));
+    let no_func = msg
+        .function_call
+        .as_ref()
+        .is_none_or(|v| v.is_null() || v.as_object().is_some_and(|m| m.is_empty()));
     ensure!(
         choice.finish_reason == "stop"
             && msg.role == "assistant"
-            && msg.refusal.is_none()
-            && msg.tool_calls.is_none()
-            && msg.function_call.is_none(),
+            && no_refusal
+            && no_tools
+            && no_func,
         "invalid completion"
     );
     Ok(meta)
