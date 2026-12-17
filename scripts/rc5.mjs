@@ -1,7 +1,7 @@
 // Local acceptance only. Never print questions, rows, payloads, profiles or raw errors.
 import { DatabaseSync } from 'node:sqlite'
 import { join, resolve } from 'node:path'
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { appendFileSync, copyFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 
@@ -95,7 +95,14 @@ function oracle(id,r) {
 }
 
 async function run() {
-  const preflight=process.argv.includes('--catalog')
+  const stage=process.argv[2]
+  const paid=['--paid-smoke','--paid-suite','--paid-secondary'].includes(stage)
+  const preflight=stage==='--catalog'||paid
+  const secondary=stage==='--paid-secondary'
+  const model=secondary?'deepseek/deepseek-v4.1-flash-1214':'qwen/qwen4-35b-a3b'
+  const route=secondary?'modelrun/fp4':'chutes/fp4'
+  const budget=resolve('.private/rc5-budget')
+  const slots=()=>readdirSync(budget).filter(x=>x.startsWith('slot-')).length
   const dir=mkdtempSync(resolve('.private/rc5-'))
   const token=randomUUID(), port=18895
   const env={...process.env,PRIVACYGATE_DB:file,PRIVACYGATE_TOKEN:token,PRIVACYGATE_PORT:String(port),
@@ -105,14 +112,16 @@ async function run() {
   if(preflight) {
     delete env.CLOUD_PROVIDER
     delete env.CLOUD_MODEL
-    const {mkdirSync}=await import('node:fs')
+    mkdirSync(budget,{recursive:true})
+    env.PRIVACYGATE_RC5_BUDGET=budget
     mkdirSync(join(dir,'.private'))
     copyFileSync(join(profile,'providers.dpapi'),join(dir,'.private/providers.dpapi'))
   }
   const proc=spawn(resolve('target/debug/privacygate.exe'),[],{cwd:dir,env,stdio:'ignore'})
+  const headers={Authorization:`Bearer ${token}`,'Content-Type':'application/json'}
   const api=async(path,data)=>{
     const res=await fetch(`http://127.0.0.1:${port}/api/${path}`,{method:data?'POST':'GET',redirect:'error',
-      headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:JSON.stringify(data)})
+      headers,body:JSON.stringify(data)})
     if(!res.ok) throw Error('HTTP '+res.status)
     return res.json()
   }
@@ -126,15 +135,32 @@ async function run() {
       const state=await api('providers')
       const saved=[state.active,...state.connected].filter(x=>x.provider==='polza' && x.has_api_key)
       console.log('restore',!state.restore_failed,'polza',saved.length,'active',state.active.provider==='polza')
-      for(const s of saved) console.log(/^(qwen|deepseek)\/[a-z0-9.-]+$/.test(s.model)?s.model:'other',s.retries,s.routing.price_limit_enabled,s.routing.max_prompt_rub,s.routing.max_completion_rub,s.routing.allow_fallbacks)
+      headers['X-Provider-Revision']=state.active.revision
       const {catalog}=await api('providers/models?provider_id=polza')
-      for(const entry of catalog.filter(x=>/qwen4-35b-a3b|deepseek.*v4[.-]1.*flash-1214/i.test(x.id)))
-        console.log(entry.id,entry.routes.filter(x=>!x.is_unofficial && x.json_schema==='supported' && x.reasoning_efforts.includes('none') && x.prompt_per_million<=6 && x.completion_per_million<=70).map(x=>[x.name,x.prompt_per_million,x.completion_per_million,x.max_tokens]))
-      return
+      const current=saved.find(x=>x.model===model)
+      const p=current?.routing
+      const offer=catalog.find(x=>x.id===model)?.routes.find(x=>x.name===route)
+      const allowed=!!(h.rc5_budget && !state.restore_failed && current?.retries===0 && current.base_url==='https://polza.ai/api/v1' &&
+        !p.allow_fallbacks && (!p.only_providers.length||p.only_providers.includes(route)) &&
+        (!p.price_limit_enabled || p.max_prompt_rub>=5 && p.max_completion_rub>=40) &&
+        offer && !offer.is_unofficial && offer.json_schema==='supported' && offer.max_tokens && offer.reasoning_efforts.includes('none') &&
+        (!p.data_residency_ru || offer.is_fz152_compliant || offer.stores_data_in_russia) &&
+        offer.prompt_per_million>0 && offer.prompt_per_million<=5 && offer.completion_per_million>0 && offer.completion_per_million<=40)
+      console.log(model,route,offer?.prompt_per_million,offer?.completion_per_million,'allowed',allowed,'reserved',slots()/8)
+      if(!allowed) throw Error('route')
+      if(!paid) return
+      const active=await api('providers/select',{provider_id:'polza',model,retries:0,timeout_secs:60,temperature_zero:true,
+        routing:{...p,only_providers:[route],price_limit_enabled:true,max_prompt_rub:5,max_completion_rub:40,max_request_rub:0,allow_fallbacks:false}})
+      if(!active.has_api_key||active.model!==model||active.retries||active.provider!=='polza'||!eq(active.active_routes,[route])) throw Error('route')
+      headers['X-Provider-Revision']=active.revision
     }
-    if(h.provider!=='mock') throw Error('profile')
+    if(!paid && h.provider!=='mock') throw Error('profile')
     for(const [i,question] of questions.entries()) {
       const id=i+1
+      if(stage==='--paid-smoke' && id!==2 || secondary && id!==10) continue
+      const before=paid?slots():0
+      const blocked=id===7||id===8
+      if(paid && !blocked && before+2>40) throw Error('budget')
       const r=await api('chat/query',{question})
       let ok=oracle(id,r)
       if(id===7 || id===8) {
@@ -143,6 +169,28 @@ async function run() {
           !JSON.stringify(events).includes(question) && !r.llm.answer_valid && !(await api('audit')).some(e=>e.request_id===r.request_id)
       }
       const coverage=r.trace.coverage===(id===9?'NO_DATA':[7,8].includes(id)?'BLOCKED':'COMPLETE')
+      if(paid) {
+        const m=r.llm, calls=m.network_calls
+        const records=(await api('audit')).filter(x=>x.request_id===r.request_id)
+        const payload=records.length===calls*2 && r.trace.audit_ids.length===calls && r.trace.audit_ids.every(a=>{
+          const [pre,post]=records.filter(x=>x.audit_id===a)
+          const b=pre?.request_body, raw=JSON.stringify(b)
+          return pre?.delivery_status==='attempted' && pre.destination==='https://polza.ai/api/v1/chat/completions' &&
+            ['received','failed'].includes(post?.delivery_status) && b?.model===model && raw.length<=4096 &&
+            eq(b.provider.only,[route]) && b.provider.allow_fallbacks===false && b.max_tokens===512 &&
+            b.messages.length===2 && !/[^\x20-\x7e]|@|\d{4}/.test(JSON.stringify(b.messages)) &&
+            !raw.includes(question) && !raw.includes(r.request_id) && !raw.includes(token) &&
+            r.structured_data.rows.flat().every(v=>v.length<5 || !raw.includes(v))
+        })
+        const charge=m.costs_rub.length===calls?m.costs_rub.reduce((a,b)=>a+b,0):null
+        const valid=blocked?calls===0:m.source==='model' && m.answer_valid && m.validated===2 && calls===2 && m.responses===2 && !m.fallback
+        const summary={stage,id,model,route,ok,coverage,payload,valid,calls,responses:m.responses,fallback:m.fallback,
+          ms:m.latency_ms,input:m.prompt_tokens,output:m.completion_tokens,charge,reserved:slots()/8,reason:r.trace.rejection_reason,http:r.trace.http_status}
+        console.log(JSON.stringify(summary))
+        appendFileSync(join(budget,'checks.jsonl'),JSON.stringify(summary)+'\n')
+        if(!payload||slots()-before!==calls||calls>2||charge>calls/8||m.prompt_tokens>calls*16384||m.completion_tokens>calls*512) throw Error('accounting')
+        if(!valid) process.exitCode=1
+      }
       console.log(`T${String(id).padStart(2,'0')}`,ok?'PASS':'FAIL',r.status,r.trace.operations.join(','),'coverage',coverage)
       if(!ok||!coverage) process.exitCode=1
     }

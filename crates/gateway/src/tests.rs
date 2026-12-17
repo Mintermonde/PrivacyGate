@@ -11,6 +11,31 @@ use wiremock::{
 
 struct Scratch(PathBuf);
 
+#[test]
+fn rc5_budget_persists_across_attempts_and_models() {
+    let dir = Scratch::new();
+    let mut body = json!({"model":"qwen/qwen4-35b-a3b","max_tokens":512,
+        "provider":{"allow_fallbacks":false,"only":["chutes/fp4"],"require_parameters":true,
+        "max_price":{"prompt":5,"completion":40,"request":0}}});
+    let reserve = |v: &Value| provider::reserve(&dir.0, &v.to_string());
+    for (field, v) in [("max_tokens", json!(513)), ("model", json!("unknown"))] {
+        let mut bad = body.clone();
+        bad[field] = v;
+        assert!(reserve(&bad).is_err());
+    }
+    let mut bad = body.clone();
+    bad["provider"]["max_price"]["completion"] = json!(41);
+    assert!(reserve(&bad).is_err());
+    for i in 0..40 {
+        if i == 20 {
+            body["model"] = json!("deepseek/deepseek-v4.1-flash-1214");
+            body["provider"]["only"] = json!(["modelrun/fp4"]);
+        }
+        reserve(&body).unwrap();
+    }
+    assert!(reserve(&body).is_err());
+}
+
 #[tokio::test]
 #[ignore = "Explicit opt-in: public catalog GET only, no key or inference"]
 async fn polza_public_catalog() {

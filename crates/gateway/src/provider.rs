@@ -16,6 +16,38 @@ use std::{
 };
 use uuid::Uuid;
 
+// RC5 acceptance: 40 durable slots of 0.125 RUB, shared by both models. Never refund on failure.
+pub(super) fn reserve(dir: &std::path::Path, body: &str) -> Result<()> {
+    let b: serde_json::Value = serde_json::from_str(body)?;
+    let route = match b["model"].as_str() {
+        Some("qwen/qwen4-35b-a3b") => "chutes/fp4",
+        Some("deepseek/deepseek-v4.1-flash-1214") => "modelrun/fp4",
+        _ => bail!("unexpected budget model"),
+    };
+    let p = &b["provider"];
+    ensure!(
+        body.len() <= 4096
+            && body.is_ascii()
+            && b["max_tokens"] == 512
+            && p["only"] == json!([route])
+            && p["allow_fallbacks"] == false
+            && p["require_parameters"] == true
+            && p["max_price"] == json!({"prompt":5,"completion":40,"request":0}),
+        "invalid budget envelope"
+    );
+    for i in 0..40 {
+        match std::fs::File::create_new(dir.join(format!("slot-{i}"))) {
+            Ok(file) => {
+                file.sync_all()?;
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    bail!("RC5 budget exhausted")
+}
+
 const RESPONSE_LIMIT: usize = 32 * 1024;
 const MODELS_LIMIT: usize = 512 * 1024;
 const POLZA_MODELS_LIMIT: usize = 8 * 1024 * 1024;
@@ -413,6 +445,15 @@ impl OpenAiCompatible {
                 request = request
                     .header("HTTP-Referer", "http://127.0.0.1:8787")
                     .header("X-Title", "PrivacyGate");
+            }
+            if let Some(dir) = std::env::var_os("PRIVACYGATE_RC5_BUDGET")
+                && let Some(payload) = body
+            {
+                ensure!(
+                    self.profile.id == "polza" && self.retries == 0,
+                    "unexpected budget provider"
+                );
+                reserve(std::path::Path::new(&dir), payload.text())?;
             }
             let audit_id = journal
                 .record(id, self.profile.id, &destination, body)

@@ -92,6 +92,7 @@ struct ApiDoc;
 
 #[derive(Serialize, ToSchema)]
 struct Health {
+    rc5_budget: bool,
     revision: String,
     sources: std::collections::BTreeMap<String, String>,
     provider: String,
@@ -106,6 +107,7 @@ async fn health(State(app): State<Shared>) -> Json<Health> {
     let gw = app.gateway.read().await;
     let databases = app.databases.read().await;
     Json(Health {
+        rc5_budget: env::var_os("PRIVACYGATE_RC5_BUDGET").is_some(),
         revision: gw.status().revision,
         provider: gw.provider().into(),
         model: gw.model().into(),

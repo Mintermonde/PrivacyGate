@@ -65,6 +65,7 @@ pub enum Status {
 #[derive(Default, Serialize, Deserialize, ToSchema)]
 #[serde(default)]
 pub struct LlmMetrics {
+    pub costs_rub: Vec<f64>,
     pub provider: String,
     pub model: String,
     pub latency_ms: u64,

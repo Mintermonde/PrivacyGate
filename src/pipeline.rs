@@ -651,6 +651,7 @@ pub async fn ask(
     let validated = u64::from(!local) + u64::from(answer_valid);
     let attempts = stats.attempts;
     out.llm = LlmMetrics {
+        costs_rub: stats.costs_rub.iter().filter_map(|n| n.as_f64()).collect(),
         provider: provider_name.clone(),
         model: out.llm.model,
         latency_ms: stats.latency_ms,

@@ -268,6 +268,7 @@ pub fn safe_error_message(code: &str, http_status: Option<u16>) -> String {
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct GatewayCallStats {
+    pub costs_rub: Vec<serde_json::Number>,
     pub attempts: u64,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
@@ -280,6 +281,9 @@ pub struct GatewayCallStats {
 
 impl GatewayCallStats {
     fn add_meta(&mut self, meta: &CompletionMeta) {
+        if let Some(cost) = &meta.cost_rub {
+            self.costs_rub.push(cost.clone());
+        }
         if let Some(p) = meta.prompt_tokens {
             self.prompt_tokens = self.prompt_tokens.saturating_add(p);
         }
