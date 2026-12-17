@@ -150,19 +150,21 @@ fn intent(s: &str) -> Vec<Operation> {
         "оплат труда",
         "оплаты труда",
     ]);
-    let shortage = has(&[
-        "дефицит",
-        "не хват",
-        "нехват",
-        "не достат",
-        "недостат",
-        "докупить",
-        "закуп",
-        "дозаказ",
-        "пополн",
-    ]);
+    let shortage = (has(&["товар", "склад", "запас", "позиц", "материал"])
+        && !has(&[
+            "недостаточно дан",
+            "данных недостат",
+            "данных не хват",
+            "не хватает дан",
+        ])
+        && has(&["дефицит", "не хват", "нехват", "не достат", "недостат"]))
+        || has(&["докупить", "закуп", "дозаказ", "пополн"]);
     let stock = !REMAINING_DEBT.is_match(s)
-        && has(&["остат", "остал", "наличи", "на склад", "складах", "остать"])
+        && s.split(|c: char| !c.is_alphabetic()).any(|w| {
+            ["остат", "остал", "наличи", "склад", "остать"]
+                .iter()
+                .any(|p| w.starts_with(p))
+        })
         && !has(&["оплат", "заплат", "долг", "задолж"]);
     let debt = !reconciliation
         && has(&[
@@ -234,7 +236,10 @@ fn intent(s: &str) -> Vec<Operation> {
                     .any(|p| source.contains(p)),
             ),
             (Profit, source.contains("прибыл")),
-            (Margin, source.contains("марж")),
+            (
+                Margin,
+                source.contains("марж") || source.contains("рентабельн"),
+            ),
             (Markup, source.contains("нацен")),
             (
                 Average,
@@ -382,7 +387,7 @@ fn parse_limit(text: &str) -> Option<usize> {
         LazyLock::new(|| Regex::new(r"(?:топ|первые|первых|top)[ -]?([0-9]{1,3})\b").unwrap());
     static RANK_LIMIT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"\b([0-9]{1,3}|один|одна|два|две|три|четыре|пять|шесть|семь|восемь|девять|десять)\s+(?:крупнейш\w*|наибольш\w*|самых\s+(?:крупн|больш)\w*|должник\w*|лидер\w*|позици\w*)\b",
+            r"\b([0-9]{1,3}|один|одна|два|две|три|четыре|пять|шесть|семь|восемь|девять|десять)\s+(?:крупнейш\w*|наибольш\w*|самых\s+(?:крупн|больш)\w*|клиентов|покупателей|контрагентов|должник\w*|лидер\w*|позици\w*)\b",
         )
         .unwrap()
     });
@@ -460,7 +465,8 @@ pub fn parse(raw: String, today: NaiveDate) -> Request {
     let unsupported = unsupported_clauses(&text, &ops);
     let limit = parse_limit(&text);
     let count = !op_counts.is_empty();
-    Request {
+    let mut request = Request {
+        semantic: Default::default(),
         text,
         raw: Sensitive::new(raw),
         ops,
@@ -481,7 +487,9 @@ pub fn parse(raw: String, today: NaiveDate) -> Request {
         product: None,
         group: None,
         order: None,
-    }
+    };
+    crate::semantic::refine(&mut request);
+    request
 }
 
 #[cfg(test)]
@@ -489,6 +497,59 @@ mod tests {
     use super::*;
     fn ask(s: &str) -> Request {
         parse(s.into(), NaiveDate::from_ymd_opt(2026, 12, 1).unwrap())
+    }
+
+    #[test]
+    fn compositional_constraints() {
+        for text in [
+            "Остатки ниже 10 по возрастанию",
+            "Товары с остатком <10 от меньшего",
+            "Остаток меньше 10, сначала меньшие",
+        ] {
+            let q = ask(text);
+            assert_eq!(q.ops, [Stock]);
+            assert!(
+                q.semantic.ascending()
+                    && q.semantic.accepts(9.into())
+                    && !q.semantic.accepts(10.into())
+            );
+        }
+        let q = ask("Остатки не меньше 10 и не более 11");
+        assert!(
+            q.semantic.accepts(10.into())
+                && q.semantic.accepts(11.into())
+                && !q.semantic.accepts(12.into())
+        );
+        assert!(ask("остатки больше 10 и не более 10").clarify.is_some());
+        assert!(ask("выручка за сентябрь или октябрь").clarify.is_some());
+        for text in [
+            "топ-5 покупателей по сумме заказов",
+            "первые пять клиентов по стоимости заказов",
+            "пять крупнейших контрагентов по объему заказов",
+        ] {
+            let q = ask(text);
+            assert_eq!(q.ops, [Orders]);
+            assert!(q.semantic.group == crate::Group::Customer && q.limit == Some(5));
+        }
+        for text in [
+            "Сравни выручку, прибыль и рентабельность",
+            "Маржинальность, оборот и прибыль в сравнении",
+            "Изменение выручки, валовой прибыли и рентабельности продаж",
+        ] {
+            let q = ask(&format!(
+                "{text} за июль и август, если данных недостаточно"
+            ));
+            assert_eq!(q.ops, [Revenue, Profit, Margin]);
+            assert!(q.semantic.compare);
+        }
+        for text in [
+            "Причины претензий к курьерам",
+            "Разбей жалобы на доставку по темам",
+            "Категории обращений о доставке и рекомендации",
+        ] {
+            let q = ask(text);
+            assert!(q.semantic.group == crate::Group::Reason && q.semantic.delivery);
+        }
     }
 
     #[test]

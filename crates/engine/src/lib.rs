@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 mod dates;
 mod intake;
+mod semantic;
 pub use intake::{parse, prohibited};
+pub use semantic::{Aggregate, Group, Semantics, Sort};
 mod accounting;
 mod customers;
 mod entities;
@@ -63,6 +65,7 @@ pub enum Operation {
 }
 
 pub struct Request {
+    pub semantic: Semantics,
     pub text: String, // normalized lowercase
     pub raw: RawUserQuery,
     pub ops: Vec<Operation>,
@@ -87,6 +90,8 @@ pub struct Request {
 
 #[derive(Default)]
 pub struct LocalFact {
+    pub matched: Option<usize>,
+    pub incomplete: bool,
     pub answer: String,
     pub metric: Option<usize>,
     pub reminder: Option<String>,

@@ -649,6 +649,7 @@ mod tests {
 
     async fn ask(db: &SqlitePool, op: Operation, text: &str) -> Request {
         let mut q = Request {
+            semantic: Default::default(),
             text: text.to_lowercase().replace('ё', "е"),
             raw: Sensitive::new(text.to_string()),
             ops: vec![op],

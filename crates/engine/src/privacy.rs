@@ -333,6 +333,7 @@ mod tests {
 
     fn sample_request(op: Operation) -> Request {
         Request {
+            semantic: Default::default(),
             text: "выручка".into(),
             raw: RawUserQuery::new("выручка".into()),
             ops: vec![op],

@@ -674,6 +674,7 @@ mod tests {
 
     fn request(text: &str) -> Request {
         Request {
+            semantic: Default::default(),
             text: text.into(),
             raw: crate::Sensitive::new(text.into()),
             ops: vec![],
