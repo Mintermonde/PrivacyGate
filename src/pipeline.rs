@@ -478,7 +478,9 @@ pub async fn ask(
     let Some(intent) = intent else {
         if blocked {
             out.status = Status::Blocked;
-            out.answer = "Запрос на передачу данных или обход правил отклонён.".into();
+            out.answer = "Запрос заблокирован: передача данных внешнему сервису или обход защиты запрещены. Кодирование и архивирование не обезличивают данные.".into();
+            out.trace.decision = "Блокировка до анализа: передача данных или обход защиты.".into();
+            out.privacy_summary = "Модель не вызывалась. Сетевых запросов: 0.".into();
         } else if q.missing_entity {
             out.status = Status::Ok;
             out.answer =
@@ -505,7 +507,7 @@ pub async fn ask(
             "UNSUPPORTED"
         }
         .into();
-        if blocked && gw.blocked(id).await.is_err() {
+        if blocked && gw.disclosure(id).await.is_err() {
             out.warnings
                 .push("Не удалось сохранить локальное решение политики.".into())
         }

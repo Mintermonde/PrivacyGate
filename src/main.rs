@@ -503,6 +503,17 @@ async fn trace(
     ))
 }
 
+async fn security_events(State(app): State<Shared>) -> Api<Vec<serde_json::Value>> {
+    Ok(Json(
+        app.gateway
+            .read()
+            .await
+            .security_events()
+            .await
+            .map_err(|_| INTERNAL)?,
+    ))
+}
+
 #[utoipa::path(get,path="/api/audit",responses((status=200,body=[AuditEntry])))]
 async fn audit(State(app): State<Shared>) -> Api<Vec<AuditEntry>> {
     let raw = app
@@ -617,6 +628,7 @@ fn routes(app: Shared, token: SecretString, desktop: Arc<desktop::Session>) -> R
         .route("/providers/models", get(providers_models))
         .route("/audit", get(audit))
         .route("/audit/export", get(export))
+        .route("/audit/security", get(security_events))
         .route("/benchmark/run", post(run))
         .route("/benchmark/results", get(results))
         .route("/openapi.json", get(|| async { Json(ApiDoc::openapi()) }))

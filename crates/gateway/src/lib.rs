@@ -667,6 +667,22 @@ impl Gateway {
         self.journal.blocked(id).await
     }
 
+    pub async fn disclosure(&self, id: Uuid) -> Result<()> {
+        self.journal.disclosure(id).await
+    }
+
+    pub async fn security_events(&self) -> Result<Vec<serde_json::Value>> {
+        let raw = self.journal.read_file("policy.jsonl").await?;
+        let mut events = vec![];
+        for line in raw.lines().rev() {
+            let e: serde_json::Value = serde_json::from_str(line)?;
+            if e["category"] == "disclosure_or_bypass" {
+                events.push(e);
+            }
+        }
+        Ok(events)
+    }
+
     pub async fn list_models(&self) -> Result<Vec<String>> {
         let entries = self.list_catalog().await?;
         Ok(entries.into_iter().map(|e| e.id).collect())

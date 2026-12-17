@@ -267,11 +267,12 @@ function Answer({ report, result, inspect, source, fill, origin }: Links & { rep
             <p className="text-xs">
               <strong>{result.llm.source === "local" ? (result.llm.attempts ? "Локальное уточнение" : "Локальный ответ · LLM не требовалась")
                 : result.llm.fallback ? "Локальный fallback · ответ LLM не принят"
-                : result.llm.source === "model" ? "Ответ LLM · утверждения проверены"
+                : result.llm.source === "model" ? "Локальный расчёт · структура LLM · утверждения проверены"
                 : result.llm.source === "mock" ? "Симулятор · без LLM" : "Источник не зафиксирован"}</strong>
               {result.llm.attempts > 0 && ` · ${result.llm.provider} (${result.llm.model}) · задержка ${result.llm.latency_ms} мс · проверено ${result.llm.validated}/${result.llm.attempts} · ошибок ${result.llm.failures}`}
               {result.llm.total_tokens > 0 && ` · токены: ${result.llm.prompt_tokens} вх / ${result.llm.completion_tokens} вых`}
               {` · сетевых запросов: ${result.llm.network_calls}`}
+              {result.trace?.coverage && ` · полнота: ${result.trace.coverage}`}
             </p>
           )}
       {details && <div className="answer-details text-[13px] text-muted">

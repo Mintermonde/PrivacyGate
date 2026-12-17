@@ -21,6 +21,7 @@ export type LlmMetrics = {
   failures: number
   fallback: boolean
   payload_verified: boolean
+  answer_valid?: boolean
 }
 export type ProviderProfile = {
   id: string
@@ -152,6 +153,7 @@ export type Result = {
   trace_id: string
   llm?: LlmMetrics
   trace: {
+    coverage?: string
     categories: string[]
     intent: string
     plan: string[]
@@ -280,6 +282,7 @@ export function createApi(token: Credential, expired: () => void) {
     }),
     trace: (id: string) => json<Result>(`queries/${encodeURIComponent(id)}/trace`),
     audit: () => json<Audit[]>("audit"),
+    security: () => json<{ request_id: string; timestamp: string; reason: string; network_calls: number }[]>("audit/security"),
     exportLog: async () => {
       const response = await request("audit/export")
       const payload = await response.blob()

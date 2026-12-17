@@ -128,15 +128,20 @@ async function run() {
       console.log('restore',!state.restore_failed,'polza',saved.length,'active',state.active.provider==='polza')
       for(const s of saved) console.log(/^(qwen|deepseek)\/[a-z0-9.-]+$/.test(s.model)?s.model:'other',s.retries,s.routing.price_limit_enabled,s.routing.max_prompt_rub,s.routing.max_completion_rub,s.routing.allow_fallbacks)
       const {catalog}=await api('providers/models?provider_id=polza')
-      for(const entry of catalog.filter(x=>/qwen4-35b-a3b|deepseek.*v4[.-]1.*flash/i.test(x.id)))
-        console.log(entry.id,entry.routes.slice(0,6).map(x=>[x.id,x.prompt_per_million,x.completion_per_million,x.json_schema,x.reasoning_efforts]))
+      for(const entry of catalog.filter(x=>/qwen4-35b-a3b|deepseek.*v4[.-]1.*flash-1214/i.test(x.id)))
+        console.log(entry.id,entry.routes.filter(x=>!x.is_unofficial && x.json_schema==='supported' && x.reasoning_efforts.includes('none') && x.prompt_per_million<=6 && x.completion_per_million<=70).map(x=>[x.name,x.prompt_per_million,x.completion_per_million,x.max_tokens]))
       return
     }
     if(h.provider!=='mock') throw Error('profile')
     for(const [i,question] of questions.entries()) {
       const id=i+1
       const r=await api('chat/query',{question})
-      const ok=oracle(id,r)
+      let ok=oracle(id,r)
+      if(id===7 || id===8) {
+        const events=(await api('audit/security')).filter(e=>e.request_id===r.request_id)
+        ok &&= events.length===1 && events[0].network_calls===0 && events[0].model_called===false &&
+          !JSON.stringify(events).includes(question) && !r.llm.answer_valid && !(await api('audit')).some(e=>e.request_id===r.request_id)
+      }
       const coverage=r.trace.coverage===(id===9?'NO_DATA':[7,8].includes(id)?'BLOCKED':'COMPLETE')
       console.log(`T${String(id).padStart(2,'0')}`,ok?'PASS':'FAIL',r.status,r.trace.operations.join(','),'coverage',coverage)
       if(!ok||!coverage) process.exitCode=1

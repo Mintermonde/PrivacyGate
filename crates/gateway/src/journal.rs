@@ -107,6 +107,14 @@ impl Journal {
             .await
     }
 
+    pub async fn disclosure(&self, id: Uuid) -> Result<()> {
+        let event = serde_json::json!({"timestamp":Utc::now().to_rfc3339(),"request_id":id,
+            "policy_version":"v2","privacy_decision":"blocked","category":"disclosure_or_bypass",
+            "reason":"Запрещена передача данных или обход защиты","network_calls":0,"model_called":false});
+        self.append("policy.jsonl", serde_json::to_vec(&event)?)
+            .await
+    }
+
     async fn append(&self, name: &'static str, mut line: Vec<u8>) -> Result<()> {
         line.push(b'\n');
         let dir = self.0.clone();
@@ -133,9 +141,13 @@ impl Journal {
     }
 
     pub async fn read(&self) -> Result<String> {
+        self.read_file("audit.jsonl").await
+    }
+
+    pub(super) async fn read_file(&self, name: &'static str) -> Result<String> {
         let dir = self.0.clone();
         locked(move || {
-            let path = dir.join("audit.jsonl");
+            let path = dir.join(name);
             check_path(&dir, &path)?;
             match fs::read_to_string(path) {
                 Ok(text) => {

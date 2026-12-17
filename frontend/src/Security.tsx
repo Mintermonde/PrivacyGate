@@ -58,9 +58,12 @@ function Trace({ result, audit }: { result: Result; audit: (request: string) => 
         <dt>Выбранный план</dt><dd><Steps values={trace.plan} /></dd>
         <dt>Локальные операции</dt><dd><Steps values={trace.operations} /></dd>
         <dt>Решение политики</dt><dd><strong>{trace.decision}</strong><p className="mt-1 text-muted">{result.privacy_summary}</p></dd>
-        <dt>Контроль модели и fallback</dt><dd>{trace.fallback_used
+        <dt>Полнота запроса</dt><dd>{trace.coverage || "Не оценивалась"}</dd>
+        <dt>Источник и сеть</dt><dd>{result.llm?.source || "Не указан"} · сетевых запросов: {result.llm?.network_calls ?? "нет сведений"}</dd>
+        <dt>Утверждения и fallback</dt><dd>{trace.fallback_used
           ? `Использован локальный fallback (${trace.failure_stage ?? "этап"}${trace.http_status ? ` · HTTP ${trace.http_status}` : ""}: ${trace.rejection_reason ? `${rejectionLabel[trace.rejection_reason] ?? trace.rejection_reason} [${trace.rejection_reason}]` : "ошибка"})`
-          : "Валидация модели пройдена без fallback"}</dd>
+          : !result.llm?.network_calls ? (result.llm?.source === "mock" ? "Симулятор без вызова модели" : "Модель не вызывалась")
+          : result.llm.answer_valid ? "Утверждения проверены" : "Утверждения не подтверждены"}</dd>
         <dt>Результат локальной подстановки</dt><dd>{trace.binding || "Нет данных"}</dd>
       </dl>
       <Status value={result.status} /><p className="whitespace-pre-wrap">{result.answer}</p>
@@ -107,10 +110,12 @@ export function Inspector({ id, setId, audit }: {
 
 export function AuditLog({ request, inspect }: { request: string; inspect: (id: string) => void }) {
   const log = useAudit()
+  const security = useQuery({ queryKey: ["security"], queryFn: useApi().security })
   const [search, setSearch] = useState(request)
   const [status, setStatus] = useState("")
   const download = useMutation({ mutationFn: useApi().exportLog })
   const term = search.trim().toLowerCase()
+  const events = security.data?.filter(e => !status && (!term || `${e.request_id} ${e.reason}`.toLowerCase().includes(term)))
   const items = log.data?.filter(item => (!status || item.delivery_status === status) &&
     (request && search === request ? item.request_id === request : !term || JSON.stringify(item).toLowerCase().includes(term)))
   return <div className="stack">
@@ -131,7 +136,14 @@ export function AuditLog({ request, inspect }: { request: string; inspect: (id: 
     {download.isError && <Failure error={download.error} />}
     {log.isPending && <Loading />}
     {log.isError && <Failure error={log.error} retry={log.refetch} />}
-    {items?.length === 0 && <Card>{log.data?.length ? "Нет совпадений" : "Журнал пока пуст"}</Card>}
+    {security.isError && <Failure error={security.error} retry={security.refetch} />}
+    {events?.map(e => <Card key={e.request_id}>
+      <h2>Локальная блокировка</h2>
+      <p>{e.reason}. Модель не вызывалась. Сетевых запросов: {e.network_calls}.</p>
+      <Facts items={[["Время", e.timestamp], ["ID запроса", e.request_id]]} />
+      <Button variant="link" onClick={() => inspect(e.request_id)}>Открыть в инспекторе</Button>
+    </Card>)}
+    {items?.length === 0 && !events?.length && <Card>{log.data?.length ? "Нет совпадений" : "Журнал пока пуст"}</Card>}
     {items?.map(item => <Card key={`${item.audit_id}-${item.delivery_status}`}>
       <div className="row flex-wrap justify-between">
         <h2>{item.provider}</h2><Status value={item.delivery_status} />
