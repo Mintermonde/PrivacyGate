@@ -38,6 +38,7 @@ pub struct SafeSemanticRequest {
     pub has_limit: bool,
     pub has_repayment_scenario: bool,
     pub has_cost_counterfactual: bool,
+    pub has_alternative_scenarios: bool,
     pub has_unit_ratio: bool,
     pub has_cost_price_audit: bool,
     pub has_dialogue_context: bool,
@@ -139,10 +140,20 @@ pub enum EvidenceRole {
     MarginPct,
     CostPerUnit,
     CostRatioPct,
+    BaselineRevenue,
+    BaselineCost,
+    BaselineProfit,
+    BaselineMarginPct,
     ProjectedCost,
     ProjectedProfit,
     ProjectedRevenue,
+    ProjectedMarginPct,
     ProfitDelta,
+    AltProjectedRevenue,
+    AltProjectedCost,
+    AltProjectedProfit,
+    AltProjectedMarginPct,
+    AltProfitDelta,
     DebtSelected,
     DebtPopulation,
     ExpectedRepayment,
@@ -228,9 +239,24 @@ pub struct ValidatedSynthesis {
     pub referenced_tokens: Vec<String>,
 }
 
-const PLAN_SYS: &str = "You are the PrivacyGate analytical DAG planner. Build a valid JSON DAG with NO free text, SQL, dates, or numbers. Output EXACT JSON object keys: sources, steps, focus, table_preference, extra_checks. sources is non-empty array of {id,metric}; cover every requested candidate and add permitted companion metrics when eff, fin, div, or cost require profit, margin, or revenue comparisons. steps is acyclic topological array of {id,kind,inputs} where inputs reference only defined prior source or step ids. Valid kind: Select, ComparePeriods, ComputeCostBreakdown, ComputeMarginEfficiency, DetectDivergence, JoinOrdersDebt (only if Orders and Debt both in sources), AuditPurchasePrices, CounterfactualScenario, EvaluateRisks, FormulateRecommendations. Valid focus: FinancialPerformance, CreditRisk, CostStructure, InventoryRisk, ComparativeDynamics, DialogueDrilldown. Valid table_preference: Compact, Detailed, SummaryOnly, TransposedComparison. Valid extra_checks (max 4): CheckZeroCostPrices, CheckMissingCostPrices, CheckCancelledOrders, CheckPopulationDenominator, CheckPaymentAdvances, CheckStockCoverage.";
+pub const MINIMAL_VALID_DAG_EXAMPLE: &str = r#"{"sources":[{"id":"s0","metric":"Revenue"}],"steps":[{"id":"n0","kind":"Select","inputs":["s0"]}],"focus":"FinancialPerformance","table_preference":"Compact","extra_checks":[]}"#;
 
-const SYNTH_SYS: &str = "Write all JSON values in Russian (Cyrillic). Output EXACT JSON keys: headline (string), facts (array of 1 to 6 strings), analysis (string), hypotheses (array of 0 to 4 strings), recommendations (array of 0 to 4 strings), data_gaps (array of 0 to 4 strings). No extra keys. In analysis cite supplied {{F...}} tokens verbatim and explain their business implication, including efficiency, cost vs profit divergence, or period dynamics if Reference and Target tokens exist. Prefer ExpectedRepayment or ProjectedProfit if supplied. Tokens already include units: never append percent or currency signs. No digits outside tokens, formulas, dates, names or IDs. Neutral gives no direction. Do not invent comparisons, causes or gaps. Use only supplied tokens in facts.";
+const PLAN_SYS: &str = concat!(
+    "You are the PrivacyGate analytical DAG planner. Never output free text, SQL, entity names, dates, or corporate business numbers (amounts, counts, or rates). ",
+    "Output ONE valid double-quoted JSON object with EXACT typed fields: ",
+    "sources (non-empty array of objects {id:string, metric:string}), ",
+    "steps (non-empty acyclic topological array of objects {id:string, kind:string, inputs:array of strings}), ",
+    "focus (string), table_preference (string), extra_checks (array of strings, max 4). ",
+    "ID format: 1 to 16 ASCII letters, digits, or underscore (e.g. s0, s1, n0). ",
+    "Cover every metric in candidates and include permitted companion metrics or CounterfactualScenario when cf=true, scen=true, eff=true, fin=true, div=true, or alt=true. ",
+    "Valid step kind: Select, ComparePeriods, ComputeCostBreakdown, ComputeMarginEfficiency, DetectDivergence, JoinOrdersDebt (only if Orders and Debt both in sources), AuditPurchasePrices, CounterfactualScenario, EvaluateRisks, FormulateRecommendations. ",
+    "Valid focus: FinancialPerformance, CreditRisk, CostStructure, InventoryRisk, ComparativeDynamics, DialogueDrilldown. ",
+    "Valid table_preference: Compact, Detailed, SummaryOnly, TransposedComparison. ",
+    "Valid extra_checks: CheckZeroCostPrices, CheckMissingCostPrices, CheckCancelledOrders, CheckPopulationDenominator, CheckPaymentAdvances, CheckStockCoverage. ",
+    "Minimal valid structure (emit standard double quotes): {'sources':[{'id':'s0','metric':'Revenue'}],'steps':[{'id':'n0','kind':'Select','inputs':['s0']}],'focus':'FinancialPerformance','table_preference':'Compact','extra_checks':[]}"
+);
+
+const SYNTH_SYS: &str = "Write all JSON values in Russian (Cyrillic). Output ONE valid JSON object with EXACT keys: headline (string), facts (array of 1 to 6 strings), analysis (string), hypotheses (array of 0 to 4 strings), recommendations (array of 0 to 4 strings), data_gaps (array of 0 to 4 strings). No extra keys. In analysis cite supplied {{F...}} tokens verbatim and explain business implications, including scenario impact (Baseline vs Projected, or Alternative comparisons if AltProjected tokens exist), efficiency, or period dynamics. Neutral only marks baseline reference values or counts without an intrinsic sign; you MAY compare Baseline or Reference tokens against Projected, Target, or Alt tokens. Prefer ExpectedRepayment, ProjectedProfit, or AltProjectedProfit if supplied. Tokens already include units: never append percent or currency signs. No digits outside tokens, formulas, dates, names or IDs. Do not invent causes or gaps. Use only supplied tokens in facts.";
 
 pub fn op_dag_name(op: Operation) -> Option<&'static str> {
     Some(match op {
@@ -329,13 +355,14 @@ impl SafeSemanticRequest {
         let mut s = String::with_capacity(640);
         let _ = write!(
             s,
-            "period={:?};group={:?};filters={};limit={};scen={};cf={};ratio={};audit={};cost={};eff={};fin={};div={};ctx={};explain={};rec={};risk={};compact={};notable={};candidates=",
+            "period={:?};group={:?};filters={};limit={};scen={};cf={};alt={};ratio={};audit={};cost={};eff={};fin={};div={};ctx={};explain={};rec={};risk={};compact={};notable={};candidates=",
             self.period_relation,
             self.grouping,
             self.independent_filters,
             self.has_limit,
-            self.has_repayment_scenario,
+            self.has_repayment_scenario || self.has_cost_counterfactual,
             self.has_cost_counterfactual,
+            self.has_alternative_scenarios,
             self.has_unit_ratio,
             self.has_cost_price_audit,
             self.asks_cost,
@@ -574,20 +601,33 @@ pub fn validate_cloud_plan(
         extra_checks: Vec<RecommendedCheck>,
     }
     let trimmed = strip_json_fences(raw_json);
-    ensure!(trimmed.starts_with('{'), "invalid provider object");
-    let wire: WirePlan = serde_json::from_str(trimmed)
-        .map_err(|_| anyhow!("schema_mismatch: invalid cloud plan"))?;
+    if trimmed.is_empty() {
+        bail!("INVALID_JSON: empty cloud plan");
+    }
+    ensure!(
+        trimmed.starts_with('{'),
+        "INVALID_JSON: expected JSON object"
+    );
+    let wire: WirePlan = serde_json::from_str(trimmed).map_err(|e| {
+        if e.is_eof() {
+            anyhow!("TRUNCATED: incomplete JSON cloud plan")
+        } else if e.is_syntax() {
+            anyhow!("INVALID_JSON: malformed JSON cloud plan")
+        } else {
+            anyhow!("SCHEMA_MISMATCH: invalid cloud plan")
+        }
+    })?;
     ensure!(
         !wire.sources.is_empty() && wire.sources.len() <= 8,
-        "schema_mismatch: invalid DAG sources count"
+        "SCHEMA_MISMATCH: invalid DAG sources count"
     );
     ensure!(
         !wire.steps.is_empty() && wire.steps.len() <= 10,
-        "schema_mismatch: invalid DAG steps count"
+        "SCHEMA_MISMATCH: invalid DAG steps count"
     );
     ensure!(
         wire.extra_checks.len() <= 4,
-        "schema_mismatch: too many checks"
+        "SCHEMA_MISMATCH: too many checks"
     );
 
     let permitted = req.permitted_ops();
@@ -596,28 +636,28 @@ pub fn validate_cloud_plan(
     for src in &wire.sources {
         ensure!(
             valid_dag_id(&src.id),
-            "schema_mismatch: invalid DAG source id"
+            "SCHEMA_MISMATCH: invalid DAG source id"
         );
         ensure!(
             defined_ids.insert(src.id.clone()),
-            "invalid reference: duplicate DAG node id"
+            "INVALID_GRAPH: duplicate DAG node id"
         );
         let op = dag_name_to_op(&src.metric)
-            .ok_or_else(|| anyhow!("unknown_predicate: unsupported DAG metric"))?;
+            .ok_or_else(|| anyhow!("UNSUPPORTED_OPERATION: unsupported DAG metric"))?;
         ensure!(
             permitted.contains(&op),
-            "invalid scope: DAG metric outside permitted domain"
+            "UNSUPPORTED_OPERATION: DAG metric outside permitted domain"
         );
         ensure!(
             !ordered_ops.contains(&op),
-            "invalid reference: duplicate DAG metric source"
+            "INVALID_GRAPH: duplicate DAG metric source"
         );
         ordered_ops.push(op);
     }
     for cand in &req.candidates {
         ensure!(
             ordered_ops.contains(cand),
-            "schema_mismatch: DAG omitted requested metric"
+            "UNSUPPORTED_OPERATION: DAG omitted requested metric"
         );
     }
 
@@ -639,27 +679,27 @@ pub fn validate_cloud_plan(
     for step in &wire.steps {
         ensure!(
             valid_dag_id(&step.id),
-            "schema_mismatch: invalid DAG step id"
+            "SCHEMA_MISMATCH: invalid DAG step id"
         );
         ensure!(
             !defined_ids.contains(&step.id),
-            "invalid reference: duplicate or cyclic DAG node id"
+            "INVALID_GRAPH: duplicate or cyclic DAG node id"
         );
         ensure!(
             !step.inputs.is_empty() && step.inputs.len() <= 6,
-            "schema_mismatch: invalid DAG step inputs"
+            "SCHEMA_MISMATCH: invalid DAG step inputs"
         );
         for inp in &step.inputs {
             ensure!(
                 defined_ids.contains(inp),
-                "invalid reference: DAG step input not previously defined"
+                "INVALID_GRAPH: DAG step input not previously defined"
             );
         }
         match step.kind {
             DagStepKind::JoinOrdersDebt => {
                 ensure!(
                     has_orders_and_debt,
-                    "invalid scope: JoinOrdersDebt requires Orders and Debt"
+                    "UNSUPPORTED_OPERATION: JoinOrdersDebt requires Orders and Debt"
                 );
                 join_customer_orders_debt = true;
             }
@@ -669,19 +709,20 @@ pub fn validate_cloud_plan(
                         req.period_relation,
                         PeriodRelation::Unspecified | PeriodRelation::OpenBalanceAsOf
                     ),
-                    "invalid scope: ComparePeriods requires period scope"
+                    "UNSUPPORTED_OPERATION: ComparePeriods requires period scope"
                 );
             }
             DagStepKind::CounterfactualScenario => {
                 ensure!(
                     has_commercial_base
-                        && matches!(
-                            req.period_relation,
-                            PeriodRelation::TwoPeriodsCompare
-                                | PeriodRelation::CounterfactualTwoPeriod
-                                | PeriodRelation::SequentialShift
-                        ),
-                    "invalid scope: CounterfactualScenario requires comparable period base"
+                        && (req.has_cost_counterfactual
+                            || matches!(
+                                req.period_relation,
+                                PeriodRelation::TwoPeriodsCompare
+                                    | PeriodRelation::CounterfactualTwoPeriod
+                                    | PeriodRelation::SequentialShift
+                            )),
+                    "UNSUPPORTED_OPERATION: CounterfactualScenario requires comparable period base or rate scenario"
                 );
                 include_counterfactual = true;
             }
@@ -696,6 +737,10 @@ pub fn validate_cloud_plan(
         defined_ids.insert(step.id.clone());
     }
 
+    ensure!(
+        !req.has_cost_counterfactual || include_counterfactual,
+        "INVALID_GRAPH: missing counterfactual step"
+    );
     Ok(ValidatedCloudPlan {
         sources: wire.sources,
         steps: wire.steps,
@@ -706,7 +751,7 @@ pub fn validate_cloud_plan(
         join_customer_orders_debt,
         include_cost_breakdown: include_cost_breakdown || req.asks_cost || req.asks_divergence,
         include_cost_audit: include_cost_audit || req.has_cost_price_audit,
-        include_counterfactual: include_counterfactual || req.has_cost_counterfactual,
+        include_counterfactual,
         requests_efficiency_analysis: requests_efficiency_analysis || req.asks_efficiency,
         requests_divergence: requests_divergence || req.asks_divergence,
     })
@@ -728,14 +773,27 @@ pub fn validate_and_bind_synthesis(
         data_gaps: Vec<String>,
     }
     let trimmed = strip_json_fences(raw_json);
-    ensure!(trimmed.starts_with('{'), "invalid provider object");
-    let wire: WireSynth =
-        serde_json::from_str(trimmed).map_err(|_| anyhow!("schema_mismatch: invalid synthesis"))?;
+    if trimmed.is_empty() {
+        bail!("INVALID_JSON: empty synthesis");
+    }
+    ensure!(
+        trimmed.starts_with('{'),
+        "INVALID_JSON: expected JSON object"
+    );
+    let wire: WireSynth = serde_json::from_str(trimmed).map_err(|e| {
+        if e.is_eof() {
+            anyhow!("TRUNCATED: incomplete JSON synthesis")
+        } else if e.is_syntax() {
+            anyhow!("INVALID_JSON: malformed JSON synthesis")
+        } else {
+            anyhow!("SCHEMA_MISMATCH: invalid synthesis")
+        }
+    })?;
     ensure!(
         !wire.headline.trim().is_empty(),
-        "schema_mismatch: empty headline"
+        "SCHEMA_MISMATCH: empty headline"
     );
-    ensure!(!wire.facts.is_empty(), "schema_mismatch: empty facts");
+    ensure!(!wire.facts.is_empty(), "SCHEMA_MISMATCH: empty facts");
 
     let valid_tokens: BTreeSet<&str> = bundle
         .placeholders
@@ -768,7 +826,7 @@ pub fn validate_and_bind_synthesis(
             let token = &rest[..close + 2];
             ensure!(
                 valid_tokens.contains(token),
-                "unknown_predicate: unauthorized placeholder"
+                "UNSUPPORTED_OPERATION: unauthorized placeholder"
             );
             used.insert(token.to_owned());
             local_used.insert(token.to_owned());
@@ -848,6 +906,25 @@ pub fn validate_and_bind_synthesis(
         !used.is_empty() || bundle.placeholders.is_empty(),
         "schema_mismatch: synthesis referenced no verified placeholders"
     );
+    if bundle
+        .placeholders
+        .iter()
+        .any(|p| p.role == EvidenceRole::BaselineProfit)
+    {
+        for p in &bundle.placeholders {
+            if matches!(
+                p.role,
+                EvidenceRole::BaselineProfit
+                    | EvidenceRole::ProjectedProfit
+                    | EvidenceRole::AltProjectedProfit
+            ) {
+                ensure!(
+                    used.contains(&p.token),
+                    "SCHEMA_MISMATCH: missing scenario evidence"
+                );
+            }
+        }
+    }
     Ok(ValidatedSynthesis {
         headline,
         facts,
@@ -862,7 +939,8 @@ pub fn validate_and_bind_synthesis(
 
 pub(crate) fn mock_plan_response(req: &SafeSemanticRequest) -> String {
     let mut ops = req.candidates.clone();
-    if (req.asks_efficiency || req.asks_financial_result || req.asks_divergence)
+    if !req.has_cost_counterfactual
+        && (req.asks_efficiency || req.asks_financial_result || req.asks_divergence)
         && req.permitted_ops().contains(&Operation::Profit)
     {
         for companion in [Operation::Revenue, Operation::Profit, Operation::Margin] {
@@ -1058,6 +1136,7 @@ mod tests {
             has_limit: true,
             has_repayment_scenario: false,
             has_cost_counterfactual: false,
+            has_alternative_scenarios: false,
             has_unit_ratio: false,
             has_cost_price_audit: false,
             has_dialogue_context: false,
@@ -1122,6 +1201,58 @@ mod tests {
         .to_string();
         assert!(validate_cloud_plan(&scope_escape, &req).is_err());
 
+        // Minimal example from PLAN_SYS must pass real validator on single-metric Revenue request
+        let min_req = SafeSemanticRequest {
+            candidates: vec![Operation::Revenue],
+            period_relation: PeriodRelation::SinglePeriod,
+            grouping: SafeGrouping::Period,
+            independent_filters: 0,
+            has_limit: false,
+            has_repayment_scenario: false,
+            has_cost_counterfactual: false,
+            has_alternative_scenarios: false,
+            has_unit_ratio: false,
+            has_cost_price_audit: false,
+            has_dialogue_context: false,
+            asks_cost: false,
+            asks_efficiency: false,
+            asks_financial_result: false,
+            asks_divergence: false,
+            wants_explanation: false,
+            wants_recommendation: false,
+            wants_risks: false,
+            wants_compact: false,
+            wants_no_table: false,
+        };
+        assert!(validate_cloud_plan(MINIMAL_VALID_DAG_EXAMPLE, &min_req).is_ok());
+        let mut scenario = min_req.clone();
+        scenario.has_cost_counterfactual = true;
+        assert!(validate_cloud_plan(MINIMAL_VALID_DAG_EXAMPLE, &scenario).is_err());
+        assert_eq!(
+            crate::safe_rejection_code(
+                &validate_cloud_plan("{\"sources\":[{\"id\":\"s0\"", &min_req).unwrap_err()
+            ),
+            "TRUNCATED"
+        );
+        assert_eq!(
+            crate::safe_rejection_code(&validate_cloud_plan("{bad json", &min_req).unwrap_err()),
+            "INVALID_JSON"
+        );
+        assert_eq!(
+            crate::safe_rejection_code(
+                &validate_cloud_plan(r#"{"ordered_indices":[0]}"#, &min_req).unwrap_err()
+            ),
+            "SCHEMA_MISMATCH"
+        );
+        assert_eq!(
+            crate::safe_rejection_code(&validate_cloud_plan(&cyclic_dag, &req).unwrap_err()),
+            "INVALID_GRAPH"
+        );
+        assert_eq!(
+            crate::safe_rejection_code(&validate_cloud_plan(&scope_escape, &req).unwrap_err()),
+            "UNSUPPORTED_OPERATION"
+        );
+
         let bundle = SafeEvidenceBundle {
             domain: Some(Operation::Debt),
             placeholders: vec![
@@ -1177,6 +1308,11 @@ mod tests {
         // Reject unknown placeholder
         let bad_tok = ok_json.replace("{{F1}}", "{{SECRET_0}}");
         assert!(validate_and_bind_synthesis(&bad_tok, &bundle, &values).is_err());
+        let mut alternatives = bundle.clone();
+        alternatives.placeholders[0].role = EvidenceRole::BaselineProfit;
+        alternatives.placeholders[1].role = EvidenceRole::AltProjectedProfit;
+        let missing = ok_json.replace("{{F1}}", "{{F0}}");
+        assert!(validate_and_bind_synthesis(&missing, &alternatives, &values).is_err());
 
         let mut bad = bundle.clone();
         bad.domain = None;

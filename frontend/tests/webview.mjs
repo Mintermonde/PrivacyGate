@@ -62,7 +62,7 @@ try {
     if (page.context().pages().length !== 1) throw Error()
     if (process.argv[6] === "lab") {
       stage = "lab"
-      await button("Лаборатория RC.11").click()
+      await button("Лаборатория RC.12").click()
       const field = page.locator("#lab-question")
       const questions = await page.locator("details li").allTextContents()
       if (questions.length !== 4) throw Error()

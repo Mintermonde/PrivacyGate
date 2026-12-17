@@ -50,7 +50,10 @@ fn is_counterfactual(r: &Request) -> bool {
     r.semantic.counterfactual_cost_structure
         || matches!(
             r.semantic.scenario.as_ref().map(|s| &s.kind),
-            Some(engine::ScenarioKind::MarginCounterfactual { .. })
+            Some(
+                engine::ScenarioKind::MarginCounterfactual { .. }
+                    | engine::ScenarioKind::RateScenario { .. }
+            )
         )
 }
 
@@ -67,7 +70,10 @@ fn build_safe_semantic_request(requests: &[Request], has_ctx: bool) -> SafeSeman
         r.ops.contains(&Stock) && r.periods.first().is_some_and(|(a, _)| a == "0001-01-01")
     }) {
         PeriodRelation::OpenBalanceAsOf
-    } else if requests.iter().any(is_counterfactual) {
+    } else if requests
+        .iter()
+        .any(|q| is_counterfactual(q) && q.periods.len() == 2)
+    {
         PeriodRelation::CounterfactualTwoPeriod
     } else if requests.iter().any(|r| r.semantic.compare_baseline) {
         PeriodRelation::SequentialShift
@@ -103,6 +109,15 @@ fn build_safe_semantic_request(requests: &[Request], has_ctx: bool) -> SafeSeman
             )
         }),
         has_cost_counterfactual: requests.iter().any(is_counterfactual),
+        has_alternative_scenarios: requests.iter().any(|r| {
+            matches!(
+                r.semantic.scenario.as_ref().map(|s| &s.kind),
+                Some(engine::ScenarioKind::RateScenario {
+                    compare_alternatives: true,
+                    ..
+                })
+            )
+        }),
         has_unit_ratio: requests.iter().any(|r| r.semantic.unit_ratio.is_some()),
         has_cost_price_audit: requests.iter().any(|r| r.semantic.cost_price_audit),
         has_dialogue_context: has_ctx,
@@ -143,10 +158,14 @@ fn apply_cloud_plan(
         if plan.include_cost_audit && q.ops.contains(&Profit) && q.semantic.explain {
             q.semantic.cost_price_audit = true;
         }
-        if plan.include_counterfactual && q.periods.len() == 2 && q.ops.contains(&Profit) {
+        if plan.include_counterfactual
+            && q.periods.len() == 2
+            && q.ops.contains(&Profit)
+            && q.semantic.scenario.is_none()
+        {
             q.semantic.counterfactual_cost_structure = true;
         }
-        if plan.requests_efficiency_analysis || plan.requests_divergence {
+        if plan.requests_divergence || (plan.requests_efficiency_analysis && q.periods.len() >= 2) {
             q.semantic.explain = true;
         }
     }
@@ -483,7 +502,7 @@ async fn execute(
         return Ok(None);
     }
 
-    if pii_blocked || !disclosure_ok {
+    if (pii_blocked || !disclosure_ok) && plan_err.is_none() {
         if out
             .trace
             .obligations
@@ -504,7 +523,14 @@ async fn execute(
         return Ok(Some(context));
     }
 
-    let (bundle, values) = build_safe_evidence(&branches, out, &all_facts);
+    let (bundle, values) = if pii_blocked || !disclosure_ok {
+        (
+            SafeEvidenceBundle::default(),
+            LocalPlaceholderValues::default(),
+        )
+    } else {
+        build_safe_evidence(&branches, out, &all_facts)
+    };
     let can_synthesize = plan_err.is_none()
         && !bundle.placeholders.is_empty()
         && (out.trace.coverage == "COMPLETE" || out.trace.coverage == "PARTIAL");
@@ -524,7 +550,7 @@ async fn execute(
     let first_err = plan_err
         .as_ref()
         .or_else(|| synth_res.as_ref().and_then(|r| r.as_ref().err()));
-    let err_code = first_err.map(gateway::classify_error);
+    let err_code = first_err.map(gateway::safe_rejection_code);
     let err_http = first_err.and_then(gateway::extract_http_status);
 
     out.trace.audit_ids = stats.audit_ids.clone();
@@ -635,7 +661,16 @@ async fn execute(
         let _ = err;
     }
 
-    if !overall_ok || out.trace.obligations.iter().any(|o| !o.satisfied) {
+    let cf_unfulfilled = cloud_plan
+        .as_ref()
+        .is_some_and(|p| p.include_counterfactual)
+        && !all_facts.iter().any(|(_, f)| {
+            f.derived_values.contains_key("counterfactual_profit")
+                || f.derived_values.contains_key("needed_revenue")
+                || f.derived_values.contains_key("expected_payment_sum")
+        });
+
+    if !overall_ok || cf_unfulfilled || out.trace.obligations.iter().any(|o| !o.satisfied) {
         out.status = Status::Partial;
         out.trace.coverage = "PARTIAL".into();
         if overall_ok {
@@ -654,6 +689,29 @@ fn format_rub_or_pct(raw: &str, is_pct: bool) -> String {
         format!("{raw}%")
     } else {
         format!("{raw} ₽")
+    }
+}
+
+fn trend_vs_derived(
+    derived: &std::collections::BTreeMap<String, String>,
+    base_key: &str,
+    val: &str,
+) -> EvidenceTrend {
+    let Some(base) = derived
+        .get(base_key)
+        .and_then(|s| s.parse::<Decimal>().ok())
+    else {
+        return EvidenceTrend::Neutral;
+    };
+    let Ok(cur) = val.parse::<Decimal>() else {
+        return EvidenceTrend::Neutral;
+    };
+    if cur > base {
+        EvidenceTrend::Growth
+    } else if cur < base {
+        EvidenceTrend::Decline
+    } else {
+        EvidenceTrend::Flat
     }
 }
 
@@ -969,12 +1027,52 @@ fn build_safe_evidence(
                     EvidenceTrend::Neutral,
                     format!("{v}%"),
                 ),
-                "counterfactual_cost" => push_placeholder(
+                "baseline_revenue" => push_placeholder(
+                    &mut bundle.placeholders,
+                    &mut values,
+                    &mut seen,
+                    EvidenceRole::BaselineRevenue,
+                    EvidenceTrend::Neutral,
+                    format!("{v} ₽"),
+                ),
+                "baseline_cost" => push_placeholder(
+                    &mut bundle.placeholders,
+                    &mut values,
+                    &mut seen,
+                    EvidenceRole::BaselineCost,
+                    EvidenceTrend::Neutral,
+                    format!("{v} ₽"),
+                ),
+                "baseline_profit" => push_placeholder(
+                    &mut bundle.placeholders,
+                    &mut values,
+                    &mut seen,
+                    EvidenceRole::BaselineProfit,
+                    EvidenceTrend::Neutral,
+                    format!("{v} ₽"),
+                ),
+                "baseline_margin_pct" => push_placeholder(
+                    &mut bundle.placeholders,
+                    &mut values,
+                    &mut seen,
+                    EvidenceRole::BaselineMarginPct,
+                    EvidenceTrend::Neutral,
+                    format!("{v}%"),
+                ),
+                "projected_revenue" => push_placeholder(
+                    &mut bundle.placeholders,
+                    &mut values,
+                    &mut seen,
+                    EvidenceRole::ProjectedRevenue,
+                    trend_vs_derived(&f.derived_values, "baseline_revenue", v),
+                    format!("{v} ₽"),
+                ),
+                "projected_cost" | "counterfactual_cost" => push_placeholder(
                     &mut bundle.placeholders,
                     &mut values,
                     &mut seen,
                     EvidenceRole::ProjectedCost,
-                    EvidenceTrend::Neutral,
+                    trend_vs_derived(&f.derived_values, "baseline_cost", v),
                     format!("{v} ₽"),
                 ),
                 "counterfactual_profit" | "needed_revenue" => push_placeholder(
@@ -986,14 +1084,72 @@ fn build_safe_evidence(
                     } else {
                         EvidenceRole::ProjectedProfit
                     },
-                    EvidenceTrend::Neutral,
+                    if k == "needed_revenue" {
+                        EvidenceTrend::Neutral
+                    } else {
+                        trend_vs_derived(&f.derived_values, "baseline_profit", v)
+                    },
                     format!("{v} ₽"),
+                ),
+                "projected_margin_pct" => push_placeholder(
+                    &mut bundle.placeholders,
+                    &mut values,
+                    &mut seen,
+                    EvidenceRole::ProjectedMarginPct,
+                    trend_vs_derived(&f.derived_values, "baseline_margin_pct", v),
+                    format!("{v}%"),
                 ),
                 "counterfactual_delta" => push_placeholder(
                     &mut bundle.placeholders,
                     &mut values,
                     &mut seen,
                     EvidenceRole::ProfitDelta,
+                    if v == "0.00" {
+                        EvidenceTrend::Zero
+                    } else if v.starts_with('-') {
+                        EvidenceTrend::Negative
+                    } else {
+                        EvidenceTrend::Positive
+                    },
+                    format!("{v} ₽"),
+                ),
+                "scenario_1_revenue" => push_placeholder(
+                    &mut bundle.placeholders,
+                    &mut values,
+                    &mut seen,
+                    EvidenceRole::AltProjectedRevenue,
+                    trend_vs_derived(&f.derived_values, "baseline_revenue", v),
+                    format!("{v} ₽"),
+                ),
+                "scenario_1_cost" => push_placeholder(
+                    &mut bundle.placeholders,
+                    &mut values,
+                    &mut seen,
+                    EvidenceRole::AltProjectedCost,
+                    trend_vs_derived(&f.derived_values, "baseline_cost", v),
+                    format!("{v} ₽"),
+                ),
+                "scenario_1_profit" => push_placeholder(
+                    &mut bundle.placeholders,
+                    &mut values,
+                    &mut seen,
+                    EvidenceRole::AltProjectedProfit,
+                    trend_vs_derived(&f.derived_values, "baseline_profit", v),
+                    format!("{v} ₽"),
+                ),
+                "scenario_1_margin_pct" => push_placeholder(
+                    &mut bundle.placeholders,
+                    &mut values,
+                    &mut seen,
+                    EvidenceRole::AltProjectedMarginPct,
+                    trend_vs_derived(&f.derived_values, "baseline_margin_pct", v),
+                    format!("{v}%"),
+                ),
+                "scenario_1_delta" => push_placeholder(
+                    &mut bundle.placeholders,
+                    &mut values,
+                    &mut seen,
+                    EvidenceRole::AltProfitDelta,
                     if v == "0.00" {
                         EvidenceTrend::Zero
                     } else if v.starts_with('-') {
@@ -1428,10 +1584,39 @@ fn verify(
                 Comparison => f.rows.len() >= 2 && has("Изменение"),
                 DerivedRatio => f.derived_values.contains_key("unit_ratio_cost"),
                 Scenario => f.derived_values.contains_key("expected_payment_sum"),
-                Counterfactual => {
-                    f.derived_values.contains_key("counterfactual_profit")
-                        || f.derived_values.contains_key("needed_revenue")
-                }
+                Counterfactual => match q.semantic.scenario.as_ref().map(|s| &s.kind) {
+                    Some(engine::ScenarioKind::RateScenario {
+                        variants,
+                        compare_alternatives,
+                    }) => {
+                        let values = &f.derived_values;
+                        !f.incomplete
+                            && variants.len() == if *compare_alternatives { 2 } else { 1 }
+                            && (!*compare_alternatives
+                                || values.contains_key("rate_scenario_winner"))
+                            && values
+                                .get("rate_scenario_count")
+                                .and_then(|v| v.parse::<usize>().ok())
+                                == Some(variants.len())
+                            && values.contains_key("counterfactual_profit")
+                            && (0..variants.len()).all(|i| {
+                                [
+                                    "revenue",
+                                    "cost",
+                                    "profit",
+                                    "delta",
+                                    "margin_pct",
+                                    "margin_delta_pp",
+                                ]
+                                .iter()
+                                .all(|field| values.contains_key(&format!("scenario_{i}_{field}")))
+                            })
+                    }
+                    _ => {
+                        f.derived_values.contains_key("counterfactual_profit")
+                            || f.derived_values.contains_key("needed_revenue")
+                    }
+                },
                 PostFilter => f.derived_values.contains_key("scenario_count"),
                 BaselineComparison => baseline_compared,
             };
@@ -2254,6 +2439,313 @@ mod rc7_tests {
             assert!(!raw.contains("7000000") && !raw.contains("9000000"));
         }
 
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rc12_rate_scenarios_alternatives_truncation_and_oracle() -> anyhow::Result<()> {
+        let (app, pool) = setup_test_app().await?;
+        let dir = std::path::Path::new(".private").join(format!("pg_rc12_scen_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+        let gw = Gateway::from_config(GatewayConfig {
+            provider_id: "mock".into(),
+            base_url: None,
+            model: None,
+            api_key: None,
+            timeout_secs: 10,
+            retries: 0,
+            min_group: 5,
+            temperature_zero: true,
+            custom_admin_approved: false,
+            routing: Default::default(),
+        })
+        .await?;
+
+        // 1. Revenue +7%, cost unchanged (Sep 2026 baseline: rev 2,000,000, cost 1,000,000, profit 1,000,000)
+        // Projected rev = 2,140,000; cost = 1,000,000; profit = 1,140,000; margin = 53.27%
+        let (s1, _) = answer(
+            &app,
+            &pool,
+            &gw,
+            "Что будет с прибылью за сентябрь 2026, если выручка вырастет на 7%, а затраты останутся неизменными?",
+            None,
+        )
+        .await;
+        assert_eq!(
+            s1.trace.coverage, "COMPLETE",
+            "warnings={:?} unsup={:?} plan={:?} rej={:?} ans={}",
+            s1.warnings, s1.trace.unsupported, s1.trace.plan, s1.trace.rejection_reason, s1.answer
+        );
+        assert!(s1.trace.intent.contains("Profit"));
+        assert!(
+            s1.answer.contains("2140000.00") && s1.answer.contains("1140000.00"),
+            "{}",
+            s1.answer
+        );
+
+        // 2. Cost -9%, revenue unchanged (projected rev = 2,000,000, cost = 910,000, profit = 1,090,000)
+        let (s2, _) = answer(
+            &app,
+            &pool,
+            &gw,
+            "Если в сентябре 2026 снижение себестоимости на 9%, а выручка без изменений — какая будет прибыль?",
+            None,
+        )
+        .await;
+        assert_eq!(
+            s2.trace.coverage, "COMPLETE",
+            "s2 warnings={:?} unsup={:?} plan={:?} ans={}",
+            s2.warnings, s2.trace.unsupported, s2.trace.plan, s2.answer
+        );
+        assert!(
+            s2.answer.contains("910000.00") && s2.answer.contains("1090000.00"),
+            "{}",
+            s2.answer
+        );
+
+        // 3. Compare two alternatives: revenue +7% (profit 1,140,000) vs cost -9% (profit 1,090,000) -> winner Scenario 1
+        let (s3, _) = answer(
+            &app,
+            &pool,
+            &gw,
+            "За сентябрь 2026 что выгоднее: рост выручки на 7% при неизменных затратах или снижение себестоимости на 9% при прежней выручке?",
+            None,
+        )
+        .await;
+        assert_eq!(
+            s3.trace.coverage, "COMPLETE",
+            "s3 warnings={:?} unsup={:?} plan={:?} ans={}",
+            s3.warnings, s3.trace.unsupported, s3.trace.plan, s3.answer
+        );
+        assert!(
+            s3.answer.contains("1140000.00") && s3.answer.contains("1090000.00"),
+            "{}",
+            s3.answer
+        );
+        assert!(s3.answer.contains("выгоднее сценарий 1"), "{}", s3.answer);
+        assert_eq!(s3.llm.mode_label, "Policy blocked");
+        assert!(!s3.llm.answer_valid);
+
+        // 4. Simultaneous change: revenue +10% (2,200,000), cost -5% (950,000) -> profit 1,250,000
+        let (s4, _) = answer(
+            &app,
+            &pool,
+            &gw,
+            "При одновременном росте выручки на 10% и снижении себестоимости на 5% за сентябрь 2026 пересчитай прибыль",
+            None,
+        )
+        .await;
+        assert_eq!(
+            s4.trace.coverage, "COMPLETE",
+            "s4 warnings={:?} unsup={:?} plan={:?} ans={}",
+            s4.warnings, s4.trace.unsupported, s4.trace.plan, s4.answer
+        );
+        assert!(
+            s4.answer.contains("2200000.00")
+                && s4.answer.contains("950000.00")
+                && s4.answer.contains("1250000.00"),
+            "{}",
+            s4.answer
+        );
+
+        // 5. Negative controls: missing % rate must NEVER claim COMPLETE with actuals
+        let (neg, _) = answer(
+            &app,
+            &pool,
+            &gw,
+            "Что будет с прибылью за сентябрь 2026, если выручка вырастет, а затраты снизятся?",
+            None,
+        )
+        .await;
+        assert_ne!(neg.trace.coverage, "COMPLETE", "{}", neg.answer);
+
+        // 6. Rephrased joint scenario ("продажи" + "закупки" synonyms)
+        let (reph, _) = answer(
+            &app,
+            &pool,
+            &gw,
+            "Каким станет финансовый результат в сентябре 2026 при увеличении продаж на 7% и прежней себестоимости?",
+            None,
+        )
+        .await;
+        assert_eq!(
+            reph.trace.coverage, "COMPLETE",
+            "reph warnings={:?} unsup={:?} plan={:?} ans={}",
+            reph.warnings, reph.trace.unsupported, reph.trace.plan, reph.answer
+        );
+        assert!(
+            reph.answer.contains("2140000.00") && reph.answer.contains("1140000.00"),
+            "{}",
+            reph.answer
+        );
+
+        // 7. Loopback Cloud Server check: outbound safe scenario flags, Baseline + Projected synthesis, and finish_reason=length -> TRUNCATED
+        // Same financial totals, five equally weighted customers for the positive disclosure control.
+        sqlx::raw_sql(
+            "UPDATE Document_ЗаказКлиента SET СуммаДокумента='400000.00' WHERE Ref_Key='ord_sep';
+             UPDATE Document_ЗаказКлиента_Товары SET Количество='400', Сумма='400000.00' WHERE Ref_Key='ord_sep';
+             UPDATE Document_РеализацияТоваровУслуг SET СуммаДокумента='400000.00' WHERE Ref_Key='r_sep';
+             UPDATE Document_ПоступлениеДенежныхСредств SET СуммаДокумента='400000.00' WHERE Ref_Key='p_sep';"
+        ).execute(&pool).await?;
+        for k in 2..=5 {
+            sqlx::raw_sql(&format!(
+                "INSERT INTO Document_ЗаказКлиента VALUES ('ord_s{k}','ОС-{k}','2026-09-10',1,0,'o1','c{k}','e1','Закрыт','400000.00','','');
+                 INSERT INTO Document_ЗаказКлиента_Товары VALUES ('ord_s{k}',1,'i2','w1','400','1000','0','400000.00');
+                 INSERT INTO Document_РеализацияТоваровУслуг VALUES ('r_s{k}','РС-{k}','2026-09-12',1,0,'ord_s{k}','o1','c{k}','400000.00');
+                 INSERT INTO Document_ПоступлениеДенежныхСредств VALUES ('p_s{k}','ПС-{k}','2026-09-13',1,'o1','c{k}','ord_s{k}','400000.00','Оплата');"
+            )).execute(&pool).await?;
+        }
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let captured = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let captured_srv = captured.clone();
+        let server = tokio::spawn(async move {
+            let plan_dag = serde_json::json!({
+                "sources": [
+                    {"id": "s0", "metric": "Profit"},
+                    {"id": "s1", "metric": "Margin"}
+                ],
+                "steps": [
+                    {"id": "n0", "kind": "Select", "inputs": ["s0", "s1"]},
+                    {"id": "n1", "kind": "CounterfactualScenario", "inputs": ["n0"]}
+                ],
+                "focus": "CostStructure",
+                "table_preference": "Compact",
+                "extra_checks": []
+            })
+            .to_string();
+            let synth_body = serde_json::json!({
+                "headline": "При росте выручки прибыль составит {{F8}} против базовой {{F5}}, а при снижении затрат — {{F16}}.",
+                "facts": [
+                    "База ({{F0}}): выручка {{F6}}, затраты {{F3}}, прибыль {{F5}}, маржа {{F4}}.",
+                    "Первый вариант: прибыль {{F8}} ({{F7}}), второй вариант: прибыль {{F16}} ({{F14}})."
+                ],
+                "analysis": "Первый сценарий ({{F8}}, отклонение {{F7}}) выгоднее второго ({{F16}}, отклонение {{F14}}) относительно базовой прибыли {{F5}}.",
+                "hypotheses": [],
+                "recommendations": [],
+                "data_gaps": []
+            })
+            .to_string();
+            let replies = [
+                serde_json::json!({
+                    "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": plan_dag}}],
+                    "usage": {"prompt_tokens": 300, "completion_tokens": 70, "total_tokens": 370}
+                }),
+                serde_json::json!({
+                    "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": synth_body}}],
+                    "usage": {"prompt_tokens": 410, "completion_tokens": 90, "total_tokens": 500}
+                }),
+                // Turn 2: truncated planner completion (finish_reason=length, content=null) -> TRUNCATED + PARTIAL
+                serde_json::json!({
+                    "choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": null, "reasoning_content": "thinking"}}],
+                    "usage": {"prompt_tokens": 407, "completion_tokens": 960, "total_tokens": 1367}
+                }),
+            ];
+            for body_val in replies {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 32768];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                captured_srv
+                    .lock()
+                    .await
+                    .push(String::from_utf8_lossy(&buf[..n]).to_string());
+                let body = body_val.to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let cloud_dir = dir.join("cloud");
+        std::fs::create_dir_all(&cloud_dir)?;
+        let cloud_gw = Gateway::for_test_loopback(
+            "polza",
+            "deepseek/deepseek-v4.1-flash-1214",
+            format!("http://127.0.0.1:{port}/api/v1/chat/completions"),
+            &cloud_dir,
+        )?;
+        let (c_ok, _) = answer(
+            &app,
+            &pool,
+            &cloud_gw,
+            "За сентябрь 2026 что выгоднее: рост выручки на 7% при неизменных затратах или снижение себестоимости на 9% при прежней выручке?",
+            None,
+        )
+        .await;
+        assert_eq!(
+            c_ok.trace.coverage,
+            "COMPLETE",
+            "stage={:?} rejection={:?} missing={:?}",
+            c_ok.trace.failure_stage,
+            c_ok.trace.rejection_reason,
+            c_ok.trace
+                .obligations
+                .iter()
+                .filter(|o| !o.satisfied)
+                .map(|o| &o.requirement)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            c_ok.llm.plan_valid && c_ok.llm.answer_valid && !c_ok.llm.fallback,
+            "plan={} ans={} rej={:?} policy={} requests={}",
+            c_ok.llm.plan_valid,
+            c_ok.llm.answer_valid,
+            c_ok.trace.rejection_reason,
+            c_ok.llm.mode_label,
+            captured.lock().await.len()
+        );
+        assert!(
+            c_ok.answer.contains("1140000.00") && c_ok.answer.contains("1090000.00"),
+            "{}",
+            c_ok.answer
+        );
+
+        let (c_trunc, _) = answer(
+            &app,
+            &pool,
+            &cloud_gw,
+            "Что будет с прибылью за сентябрь 2026 при росте выручки на 7% и неизменных затратах?",
+            None,
+        )
+        .await;
+        assert_eq!(c_trunc.trace.coverage, "PARTIAL");
+        assert!(matches!(c_trunc.status, Status::Partial));
+        assert_eq!(c_trunc.trace.rejection_reason.as_deref(), Some("TRUNCATED"));
+
+        let reqs = captured.lock().await;
+        assert_eq!(reqs.len(), 3);
+        assert!(reqs[0].contains("scen=true;cf=true;alt=true"));
+        assert!(reqs[0].contains("\"max_tokens\":2048"));
+        assert!(reqs[1].contains("\"max_tokens\":3072"));
+        assert!(reqs[1].contains("BaselineProfit:Neutral"));
+        assert!(reqs[1].contains("ProjectedProfit:Growth"));
+        assert!(reqs[1].contains("AltProjectedProfit:Growth"));
+        for binding in [
+            "{{F5}}:BaselineProfit:",
+            "{{F7}}:ProfitDelta:",
+            "{{F8}}:ProjectedProfit:",
+            "{{F14}}:AltProfitDelta:",
+            "{{F16}}:AltProjectedProfit:",
+        ] {
+            assert!(
+                reqs[1].contains(binding),
+                "incorrect scenario token role: {binding}"
+            );
+        }
+        for raw in reqs.iter() {
+            assert!(!raw.contains("2026-09"));
+            assert!(!raw.contains("2000000"));
+            assert!(!raw.contains("1140000"));
+            assert!(!raw.contains("сентябрь"));
+        }
         server.abort();
         Ok(())
     }

@@ -174,7 +174,10 @@ impl Step {
             (
                 matches!(
                     ir.scenario.as_ref().map(|s| &s.kind),
-                    Some(crate::ScenarioKind::MarginCounterfactual { .. })
+                    Some(
+                        crate::ScenarioKind::MarginCounterfactual { .. }
+                            | crate::ScenarioKind::RateScenario { .. }
+                    )
                 ) && matches!(
                     op,
                     Operation::Profit | Operation::Margin | Operation::Revenue

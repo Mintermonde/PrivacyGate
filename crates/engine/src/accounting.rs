@@ -260,6 +260,7 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFac
         || q.product.is_some()
         || q.group.is_some()
         || q.warehouse.is_some()
+        || q.semantic.scenario.is_some()
         || matches!(dimension, "Товар" | "Группа" | "Склад");
     let ordered = lines || q.order.is_some() || q.employee.is_some() || catalog == EMPLOYEES;
     let compare = q.periods_for(orig_op).len() > 1 || bucket != "''";
@@ -387,7 +388,12 @@ pub async fn run(db: &SqlitePool, q: &Request, op: Operation) -> Result<LocalFac
             if lines {
                 let qty = number(&row, "qty")?;
                 total.quantity += qty;
-                if matches!(op, Profit | Margin | Markup) {
+                if matches!(op, Profit | Margin | Markup)
+                    || matches!(
+                        q.semantic.scenario.as_ref().map(|s| &s.kind),
+                        Some(crate::ScenarioKind::RateScenario { .. })
+                    )
+                {
                     total_cost_lines += 1;
                     let item_key: String = row.try_get("item_key")?;
                     match row.try_get::<Option<&str>, _>("cost")? {
@@ -642,7 +648,10 @@ fn apply_accounting_expressions(
     if q.semantic.unit_ratio.is_none()
         && !matches!(
             q.semantic.scenario.as_ref().map(|s| &s.kind),
-            Some(crate::ScenarioKind::MarginCounterfactual { .. })
+            Some(
+                crate::ScenarioKind::MarginCounterfactual { .. }
+                    | crate::ScenarioKind::RateScenario { .. }
+            )
         )
     {
         return Ok(());
@@ -811,6 +820,136 @@ fn apply_accounting_expressions(
                         .into(),
                 );
             }
+        }
+    }
+
+    if let Some(crate::ScenarioSpec {
+        kind:
+            crate::ScenarioKind::RateScenario {
+                variants,
+                compare_alternatives: _,
+            },
+    }) = &q.semantic.scenario
+    {
+        if !fact.incomplete
+            && period_totals.len() == 1
+            && let Some((lbl, base_rev, base_cost)) = period_totals.values().next()
+            && *base_rev > Decimal::ZERO
+        {
+            let base_profit = *base_rev - *base_cost;
+            let base_margin_pct = (base_profit * Decimal::ONE_HUNDRED).checked_div(*base_rev);
+            fact.derived_values
+                .insert("baseline_revenue".into(), money(*base_rev));
+            fact.derived_values
+                .insert("baseline_cost".into(), money(*base_cost));
+            fact.derived_values
+                .insert("baseline_profit".into(), money(base_profit));
+            if let Some(bm) = base_margin_pct {
+                fact.derived_values
+                    .insert("baseline_margin_pct".into(), money(bm));
+            }
+            fact.derived_values
+                .insert("rate_scenario_expected".into(), variants.len().to_string());
+
+            let fmt_pct = |d: Decimal| -> String {
+                let p = (d * Decimal::ONE_HUNDRED).normalize();
+                if p.is_zero() {
+                    "без изменений (0%)".into()
+                } else {
+                    format!("{:+}%", p)
+                }
+            };
+            let mut computed = 0usize;
+            let mut best: Option<(usize, Decimal, Option<Decimal>)> = None;
+            let mut tied = false;
+            for (idx, v) in variants.iter().enumerate() {
+                let proj_rev = *base_rev * (Decimal::ONE + v.sales_delta);
+                let proj_cost = *base_cost * (Decimal::ONE + v.cost_delta);
+                if proj_rev <= Decimal::ZERO || proj_cost < Decimal::ZERO {
+                    fact.warnings
+                        .push("Сценарий даёт недопустимую отрицательную или нулевую базу.".into());
+                    continue;
+                }
+                let proj_profit = proj_rev - proj_cost;
+                let profit_delta = proj_profit - base_profit;
+                let proj_margin_pct = (proj_profit / proj_rev) * Decimal::ONE_HUNDRED;
+                let prefix = format!("scenario_{idx}");
+                fact.derived_values
+                    .insert(format!("{prefix}_revenue"), money(proj_rev));
+                fact.derived_values
+                    .insert(format!("{prefix}_cost"), money(proj_cost));
+                fact.derived_values
+                    .insert(format!("{prefix}_profit"), money(proj_profit));
+                fact.derived_values
+                    .insert(format!("{prefix}_delta"), money(profit_delta));
+                fact.derived_values
+                    .insert(format!("{prefix}_margin_pct"), money(proj_margin_pct));
+                if let Some(bm) = base_margin_pct {
+                    fact.derived_values.insert(
+                        format!("{prefix}_margin_delta_pp"),
+                        money(proj_margin_pct - bm),
+                    );
+                }
+                if idx == 0 {
+                    fact.derived_values
+                        .insert("projected_revenue".into(), money(proj_rev));
+                    fact.derived_values
+                        .insert("projected_cost".into(), money(proj_cost));
+                    fact.derived_values
+                        .insert("counterfactual_profit".into(), money(proj_profit));
+                    fact.derived_values
+                        .insert("counterfactual_delta".into(), money(profit_delta));
+                    fact.derived_values
+                        .insert("projected_margin_pct".into(), money(proj_margin_pct));
+                }
+                computed += 1;
+                match best {
+                    None => best = Some((idx, proj_profit, Some(proj_margin_pct))),
+                    Some((_, best_p, _)) if proj_profit > best_p => {
+                        best = Some((idx, proj_profit, Some(proj_margin_pct)));
+                        tied = false;
+                    }
+                    Some((_, best_p, _)) if proj_profit == best_p => {
+                        tied = true;
+                    }
+                    _ => {}
+                }
+                notes.push(format!(
+                    "Сценарий {} ({lbl}, выручка: {}, затраты: {}): прогнозная выручка — {} ₽, себестоимость — {} ₽, валовая прибыль — {} ₽ (отклонение: {:+} ₽), маржинальность — {}%.",
+                    idx + 1,
+                    fmt_pct(v.sales_delta),
+                    fmt_pct(v.cost_delta),
+                    money(proj_rev),
+                    money(proj_cost),
+                    money(proj_profit),
+                    crate::expr::round2(profit_delta),
+                    money(proj_margin_pct),
+                ));
+            }
+            fact.derived_values
+                .insert("rate_scenario_count".into(), computed.to_string());
+            if variants.len() >= 2 && computed == variants.len() {
+                if tied {
+                    fact.derived_values
+                        .insert("rate_scenario_winner".into(), "tie".into());
+                    notes.push(
+                        "Сравнение альтернатив: оба сценария дают одинаковую валовую прибыль."
+                            .into(),
+                    );
+                } else if let Some((win_idx, win_p, _)) = best {
+                    fact.derived_values
+                        .insert("rate_scenario_winner".into(), win_idx.to_string());
+                    notes.push(format!(
+                        "Сравнение альтернатив: выгоднее сценарий {} с прогнозной прибылью {} ₽.",
+                        win_idx + 1,
+                        money(win_p)
+                    ));
+                }
+            }
+        } else {
+            fact.warnings.push(
+                "Недостаточно данных по базовому периоду для расчёта сценарного прогноза.".into(),
+            );
         }
     }
 

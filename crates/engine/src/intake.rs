@@ -361,6 +361,28 @@ fn intent(s: &str) -> Vec<Operation> {
             || source.contains("отдач")
             || source.contains("доходност")
             || source.contains("прибыльност");
+        let has_sc = source.contains('%')
+            || source.contains("процент")
+            || source.contains("неизмен")
+            || source.contains("без изменен")
+            || source.contains("прежн")
+            || source.contains("если")
+            || source.contains("сценари")
+            || source.contains("выгодн");
+        let has_cost_noun =
+            source.contains("себестоим") || source.contains("затрат") || source.contains("расход");
+        let has_cost_audit = source.contains("закупоч")
+            && [
+                "цен",
+                "стоимост",
+                "нулев",
+                "отсутств",
+                "провер",
+                "аудит",
+                "не заполн",
+            ]
+            .iter()
+            .any(|w| source.contains(w));
         let mut out = Vec::new();
         for (op, hit) in [
             (
@@ -374,24 +396,18 @@ fn intent(s: &str) -> Vec<Operation> {
                 source.contains("прибыл")
                     || has_fin_res
                     || has_eff
-                    || (source.contains("закупоч")
-                        && [
-                            "цен",
-                            "стоимост",
-                            "нулев",
-                            "отсутств",
-                            "провер",
-                            "аудит",
-                            "не заполн",
-                        ]
-                        .iter()
-                        .any(|w| source.contains(w)))
+                    || has_cost_audit
+                    || (has_cost_noun && has_sc)
                     || source.contains("структур затрат")
                     || source.contains("структуры затрат"),
             ),
             (
                 Margin,
-                source.contains("марж") || source.contains("рентабельн") || has_eff || has_fin_res,
+                source.contains("марж")
+                    || source.contains("рентабельн")
+                    || has_eff
+                    || has_fin_res
+                    || (has_cost_noun && has_sc && source.contains("выгодн")),
             ),
             (Markup, source.contains("нацен")),
             (
@@ -549,7 +565,16 @@ fn unsupported_clauses(s: &str, ops: &[Operation]) -> Vec<String> {
             || clause.starts_with("почему")
             || clause.starts_with("объясн")
             || clause.contains("улучш")
-            || clause.contains("ухудш");
+            || clause.contains("ухудш")
+            || clause.starts_with("что будет")
+            || clause.starts_with("что выгодн")
+            || clause.starts_with("какой вариант")
+            || clause.starts_with("если ")
+            || clause.starts_with("пересчитай")
+            || clause.contains("неизмен")
+            || clause.contains("без изменен")
+            || clause.contains("сценари")
+            || clause.contains("альтернатив");
         let independent_question = clause.split_whitespace().count() >= 2
             && [
                 "какой",

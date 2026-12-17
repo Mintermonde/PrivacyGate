@@ -480,7 +480,9 @@ async fn organization(
         };
         if abbreviation
             || phrase(tokens, &name)
-            || phrase(tokens, core)
+            || (matches!(kind.as_str(), "ип" | "ооо" | "ао" | "пао")
+                && core.iter().any(|w| w.chars().any(char::is_alphabetic))
+                && phrase(tokens, core))
             || (kind == "ип"
                 && explicit
                 && name_matches(&person_words(&q.text.replace("ип ", "")), &desc))

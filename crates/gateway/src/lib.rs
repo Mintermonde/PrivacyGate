@@ -319,13 +319,18 @@ pub fn classify_error(err: &anyhow::Error) -> &'static str {
             _ => "provider_error",
         };
     }
-    if msg.contains("invalid reference") || msg.contains("missing reference") {
+    if msg.contains("TRUNCATED:") {
+        "truncated"
+    } else if msg.contains("INVALID_GRAPH:")
+        || msg.contains("invalid reference")
+        || msg.contains("missing reference")
+    {
         "duplicate_or_missing_fact"
-    } else if msg.contains("unknown_predicate") {
+    } else if msg.contains("UNSUPPORTED_OPERATION:") || msg.contains("unknown_predicate") {
         "unknown_predicate"
-    } else if msg.contains("schema_mismatch") {
+    } else if msg.contains("SCHEMA_MISMATCH:") || msg.contains("schema_mismatch") {
         "schema_mismatch"
-    } else if msg.contains("invalid provider") {
+    } else if msg.contains("INVALID_JSON:") || msg.contains("invalid provider") {
         "invalid_json"
     } else if msg.contains("forbidden payload") {
         "payload_blocked"
@@ -335,6 +340,35 @@ pub fn classify_error(err: &anyhow::Error) -> &'static str {
         "provider_unavailable"
     } else {
         "validation_failed"
+    }
+}
+
+pub fn safe_rejection_code(err: &anyhow::Error) -> &'static str {
+    let msg = err.to_string();
+    if msg.starts_with("provider_http:") {
+        return classify_error(err);
+    }
+    if msg.contains("TRUNCATED:") {
+        "TRUNCATED"
+    } else if msg.contains("INVALID_GRAPH:")
+        || msg.contains("invalid reference")
+        || msg.contains("missing reference")
+    {
+        "INVALID_GRAPH"
+    } else if msg.contains("UNSUPPORTED_OPERATION:") || msg.contains("unknown_predicate") {
+        "UNSUPPORTED_OPERATION"
+    } else if msg.contains("SCHEMA_MISMATCH:") || msg.contains("schema_mismatch") {
+        "SCHEMA_MISMATCH"
+    } else if msg.contains("INVALID_JSON:") || msg.contains("invalid provider") {
+        "INVALID_JSON"
+    } else if msg.contains("forbidden payload") {
+        "payload_blocked"
+    } else if msg.contains("rejected") {
+        "provider_rejected"
+    } else if msg.contains("unavailable") {
+        "provider_unavailable"
+    } else {
+        "SCHEMA_MISMATCH"
     }
 }
 
@@ -360,6 +394,19 @@ pub fn safe_error_message(code: &str, http_status: Option<u16>) -> String {
         "provider_http_5xx" => format!("Временная ошибка сервера провайдера{status}."),
         "provider_timeout" => "Истекло время ожидания ответа провайдера.".into(),
         "provider_error" => format!("Ошибка обращения к провайдеру{status}."),
+        "TRUNCATED" | "truncated" => {
+            "Ответ модели обрезан по лимиту токенов (finish_reason=length).".into()
+        }
+        "INVALID_JSON" | "invalid_json" => {
+            "Модель вернула пустой ответ или синтаксически некорректный JSON.".into()
+        }
+        "INVALID_GRAPH" => {
+            "План модели содержит недопустимую топологию графа (дубли или цикл).".into()
+        }
+        "UNSUPPORTED_OPERATION" => "План модели запросил операцию вне разрешённой области.".into(),
+        "SCHEMA_MISMATCH" | "schema_mismatch" => {
+            "Ответ модели нарушил схему или ограничения подстановки значений.".into()
+        }
         _ => "Ответ провайдера отклонён проверкой структуры.".into(),
     }
 }
@@ -661,6 +708,19 @@ impl Gateway {
             .collect();
         if !schema_routes.is_empty() {
             eligible = schema_routes;
+        }
+        // Prefer routes that support disabling/minimizing reasoning so thinking does not exhaust JSON budget.
+        let low_think_routes: Vec<&CatalogRoute> = eligible
+            .iter()
+            .copied()
+            .filter(|r| {
+                r.reasoning_efforts
+                    .iter()
+                    .any(|e| e == "none" || e == "minimal")
+            })
+            .collect();
+        if !low_think_routes.is_empty() {
+            eligible = low_think_routes;
         }
         eligible.sort_by(|a, b| {
             let cost = |r: &CatalogRoute| {
@@ -1079,7 +1139,7 @@ impl Gateway {
         let meta = self
             .send_cloud_phase(
                 id,
-                Some(768),
+                Some(2048),
                 |opts| cloud::build_plan_payload(opts, req),
                 || cloud::mock_plan_response(req),
                 stats,
@@ -1098,7 +1158,7 @@ impl Gateway {
         let meta = self
             .send_cloud_phase(
                 id,
-                Some(960),
+                Some(3072),
                 |opts| cloud::build_synthesis_payload(opts, bundle),
                 || cloud::mock_synthesis_response(bundle),
                 stats,
