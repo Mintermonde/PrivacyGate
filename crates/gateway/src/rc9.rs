@@ -166,7 +166,12 @@ impl Local {
             serde_json::from_str(answer).map_err(|_| anyhow::anyhow!("fragment schema"))?;
         task.goals.sort();
         task.changes.sort_by_key(|c| c.measure);
-        ensure!(task == self.evidence, "semantic mismatch");
+        ensure!(
+            task.changes == self.evidence.changes,
+            "change binding mismatch"
+        );
+        ensure!(task.goals == self.evidence.goals, "goal mismatch");
+        ensure!(task.period == self.evidence.period, "period mismatch");
         // Canonicalize both the roles and their secret bindings, regardless of mention order.
         let mut rates = vec![];
         for change in &mut task.changes {
@@ -192,6 +197,27 @@ No extra keys, constants, duplicate or unused nodes.";
 
 const ENDPOINT: &str = "http://127.0.0.1:11434/api/chat";
 
+fn graph_schema() -> Value {
+    let index = json!({"type":"integer","minimum":0,"maximum":11});
+    let pair = |a: &Value, b: &Value| json!({"type":"array","prefixItems":[a,b],"minItems":2,"maxItems":2});
+    let operator = |ops: &[&str], args: Value| {
+        json!({"type":"object","additionalProperties":false,
+        "properties":{"op":{"type":"string","enum":ops},"args":args},"required":["op","args"]})
+    };
+    let read = json!({"type":"object","properties":{"op":{"type":"string","enum":["revenue","cost"]}},
+        "required":["op"],"additionalProperties":false});
+    let rate = json!({"type":"string","enum":["X","Y"]});
+    let goal = json!({"type":"string","enum":["revenue","cost","profit","margin"]});
+    json!({"type":"object","additionalProperties":false,"required":["nodes","outputs"],"properties":{
+        "nodes":{"type":"array","minItems":1,"maxItems":12,"items":{"oneOf":[read,
+            operator(&["up","down"],pair(&index,&rate)),
+            operator(&["sub","percent"],pair(&index,&index)),
+            operator(&["complement"],json!({"type":"array","items":index,"minItems":1,"maxItems":1}))
+        ]}},
+        "outputs":{"type":"array","minItems":1,"maxItems":4,"items":pair(&goal,&index)}
+    }})
+}
+
 fn payload(task: &Fragments) -> Result<String> {
     let message = serde_json::to_string(task)?;
     ensure!(
@@ -199,7 +225,7 @@ fn payload(task: &Fragments) -> Result<String> {
         "open vocabulary"
     );
     Ok(json!({
-        "model":"qwen3:8b","stream":false,"think":false,"format":"json",
+        "model":"qwen3:8b","stream":false,"think":false,"format":graph_schema(),
         "options":{"num_ctx":2048,"num_predict":384,"temperature":0,"seed":42},
         "messages":[{"role":"system","content":CATALOG},{"role":"user","content":message}]
     })
@@ -248,7 +274,11 @@ async fn plan(
     let result: Result<Vec<u8>> = async {
         let mut reply = client.execute(req).await?;
         status = Some(reply.status().as_u16());
-        ensure!(status == Some(200), "planner HTTP");
+        ensure!(
+            status == Some(200),
+            "planner HTTP {}",
+            reply.status().as_u16()
+        );
         let mut bytes = vec![];
         while let Some(chunk) = reply.chunk().await? {
             ensure!(bytes.len() + chunk.len() <= 16384, "oversize reply");
@@ -281,30 +311,43 @@ async fn plan(
         .to_owned())
 }
 
-fn pairs(log: &str, sent: &[Vec<u8>], endpoint: &str) -> Result<()> {
+fn pairs(log: &str, sent: &[Vec<u8>], endpoint: &str) -> Result<usize> {
     let events: Vec<Value> = log
         .lines()
         .map(serde_json::from_str)
         .collect::<std::result::Result<_, _>>()?;
     ensure!(events.len() == sent.len() * 2, "audit count");
     let mut ids = std::collections::BTreeSet::new();
+    let mut failures = 0;
     for (p, bytes) in events.as_chunks::<2>().0.iter().zip(sent) {
+        for field in ["audit_id", "request_id"] {
+            let id = Uuid::parse_str(p[0][field].as_str().context("missing id")?)?;
+            ensure!(
+                !id.is_nil() && ids.insert(id) && p[0][field] == p[1][field],
+                "pair identifier"
+            );
+        }
+        match p[1]["delivery_status"].as_str() {
+            Some("received") => ensure!(p[1]["http_status"] == 200, "unexpected status"),
+            Some("failed") => {
+                ensure!(p[1]["error_code"] == "transport", "failure classification");
+                failures += 1;
+            }
+            _ => bail!("missing outcome"),
+        }
         ensure!(
-            ids.insert(p[0]["audit_id"].as_str().context("missing id")?)
-                && p[0]["audit_id"] == p[1]["audit_id"]
-                && p[0]["request_id"] == p[1]["request_id"]
-                && p.iter()
-                    .all(|v| v["provider"] == "ollama" && v["destination"] == endpoint)
+            p.iter()
+                .all(|v| v["provider"] == "ollama" && v["destination"] == endpoint)
                 && p[0]["method"] == "POST"
                 && p[0]["delivery_status"] == "attempted"
-                && p[1]["delivery_status"] == "received"
-                && p[1]["http_status"] == 200
+                && p[0]["http_status"].is_null()
+                && p[1]["request_body"].is_null()
                 && p[0]["payload_sha256"] == format!("{:x}", Sha256::digest(bytes))
                 && p[0]["request_body"] == serde_json::from_slice::<Value>(bytes)?,
             "audit mismatch"
         );
     }
-    Ok(())
+    Ok(failures)
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -606,8 +649,9 @@ fn source(month: usize, m: Measure) -> Result<Decimal> {
     }))
 }
 
-// Independent integer oracle in cents; rates and periods come from the case, never the parser.
+// The open cases have positive revenue. Zero denominators are tested as errors separately.
 fn reference(r: i64, c: i64, goals: &[Measure]) -> Vec<(Measure, Decimal)> {
+    assert!(r > 0);
     goals
         .iter()
         .map(|&m| {
@@ -618,7 +662,7 @@ fn reference(r: i64, c: i64, goals: &[Measure]) -> Vec<(Measure, Decimal)> {
                         Revenue => r,
                         Cost => c,
                         Profit => r - c,
-                        Margin => ((r - c) * 10000 + r / 2) / r,
+                        Margin => (r - c).signum() * (((r - c).abs() * 10000 + r / 2) / r),
                     },
                     2,
                 ),
@@ -670,6 +714,7 @@ async fn experiment() -> Result<()> {
     ];
     let mut sent = vec![];
     let mut complete = 0;
+    let mut by_case = vec![None; cases.len()];
     for (i, (q, expected)) in cases.iter().enumerate() {
         let local = inspect(q)?;
         let start = Instant::now();
@@ -685,8 +730,22 @@ async fn experiment() -> Result<()> {
             }
         };
         let start = Instant::now();
-        let response = plan(&task, &journal, &mut sent, None).await?;
+        by_case[i] = Some(sent.len());
+        let response = plan(&task, &journal, &mut sent, None).await;
         let elapsed = start.elapsed().as_millis();
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                drop(pipe);
+                let _ = child.wait();
+                let failures = pairs(&journal.read().await?, &sent, ENDPOINT)?;
+                eprintln!(
+                    "case={i} extract_ms={ms} plan_ms={elapsed} paired={} failed={failures}",
+                    sent.len()
+                );
+                return Err(error);
+            }
+        };
         let mut trace = vec![];
         let result = task
             .validate(&response)
@@ -705,13 +764,18 @@ async fn experiment() -> Result<()> {
     }
     drop(pipe);
     ensure!(child.wait()?.success(), "worker exit");
-    pairs(&journal.read().await?, &sent, ENDPOINT)?;
+    ensure!(
+        pairs(&journal.read().await?, &sent, ENDPOINT)? == 0,
+        "failed calls"
+    );
+    for (a, b, equal) in [(1, 2, true), (1, 3, true), (0, 1, false), (1, 5, false)] {
+        if let (Some(left), Some(right)) = (by_case[a], by_case[b]) {
+            ensure!((sent[left] == sent[right]) == equal, "contrast");
+            eprintln!("contrast {a}/{b} verified");
+        }
+    }
     eprintln!("complete={complete}/{} paired={}", cases.len(), sent.len());
     ensure!(complete == cases.len(), "prototype incomplete");
-    ensure!(
-        sent[1] == sent[2] && sent[1] == sent[3] && sent[0] != sent[1] && sent[1] != sent[5],
-        "contrast"
-    );
     Ok(())
 }
 
@@ -754,10 +818,11 @@ async fn receiver_checks_bytes_and_audit_before_post() -> Result<()> {
     for (req, buf) in wire.iter().zip(&sent) {
         assert_eq!(req.url.path(), "/api/chat");
         assert!(req.url.query().is_none());
-        assert!(req.headers.keys().all(|h| matches!(
-            h.as_str(),
-            "host" | "content-length" | "accept" | "content-type"
-        )));
+        assert_eq!(req.headers.len(), 4);
+        assert_eq!(req.headers["host"], server.address().to_string());
+        assert_eq!(req.headers["accept"], "*/*");
+        assert_eq!(req.headers["content-length"], buf.len().to_string());
+        assert_eq!(req.headers["content-type"], "application/json");
         assert_eq!(&req.body, buf);
     }
     assert!(sent[1] == sent[2] && sent[1] == sent[3] && sent[0] != sent[1] && sent[1] != sent[4]);
@@ -766,11 +831,32 @@ async fn receiver_checks_bytes_and_audit_before_post() -> Result<()> {
         body["messages"][1]["content"],
         r#"{"goals":["profit","margin"],"changes":[{"measure":"revenue","direction":"down","rate":"X"},{"measure":"cost","direction":"down","rate":"Y"}],"period":"A"}"#
     );
-    pairs(
-        &journal.read().await?,
-        &sent,
-        &format!("{}/api/chat", server.uri()),
-    )?;
+    assert_eq!(
+        pairs(
+            &journal.read().await?,
+            &sent,
+            &format!("{}/api/chat", server.uri()),
+        )?,
+        0
+    );
+    server.reset().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    assert!(
+        plan(&baseline(FACT)?, &journal, &mut sent, Some(&server))
+            .await
+            .is_err()
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    let audit = journal.read().await?;
+    assert_eq!(
+        pairs(&audit, &sent, &format!("{}/api/chat", server.uri()))?,
+        1
+    );
+    let last: Value = serde_json::from_str(audit.lines().last().unwrap())?;
+    assert_eq!(last["http_status"], 503);
     std::fs::remove_dir_all(dir)?;
     Ok(())
 }

@@ -5,6 +5,13 @@
 #include <iostream>
 #include <string>
 
+// Constrain syntax only; the same vocabulary and cardinalities apply to every question.
+static const char *grammar = R"gbnf(root ::= "{\"changes\":[" (change ("," change)?)? "],\"goals\":[" (goal ("," goal){0,3})? "],\"period\":\"A\"}"
+change ::= "{\"measure\":" base ",\"direction\":" ("\"up\"" | "\"down\"") ",\"rate\":" ("\"X\"" | "\"Y\"") "}"
+base ::= "\"revenue\"" | "\"cost\""
+goal ::= base | "\"profit\"" | "\"margin\""
+)gbnf";
+
 static bool denied(const wchar_t *path) {
     auto h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
     return h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED;
@@ -71,17 +78,22 @@ int main(int argc, char **argv) {
         if (question.size() > 1024 || question.find('<') != std::string::npos) return 28;
         auto prompt = std::string(
             "<|im_start|>system\nExtract semantic fragments of a Russian finance question. "
-            "Return a single JSON object, no markdown. goals: list of requested outputs (revenue, cost, profit, margin), "
-            "exclude measures mentioned only as conditions. changes: list of objects with measure "
-            "(revenue or cost), direction (up or down) and rate (X or Y as written). "
-            "No change means empty changes. period: A. Never compute or plan.<|im_end|>\n"
+            "First identify changes, one per explicit relative percentage. Preserve which rate letter "
+            "(X or Y) applies to which measure (revenue or cost) and its direction (up or down). "
+            "If no percentage appears, changes is empty. Then list goals: ONLY the metrics requested "
+            "as OUTPUT of the imperative verb (revenue, cost, profit, margin). A condition is an input, "
+            "not a goal. Period: A. Never compute or plan.<|im_end|>\n"
             "<|im_start|>user\n") + question + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
         llama_token tokens[768];
         int n = llama_tokenize(vocab, prompt.data(), prompt.size(), tokens, 768, true, true);
         if (n <= 0) return 29;
         auto ctx = llama_init_from_model(model, params);
         if (!ctx || llama_decode(ctx, llama_batch_get_one(tokens, n))) return 30;
-        auto sampler = llama_sampler_init_greedy();
+        auto syntax = llama_sampler_init_grammar(vocab, grammar, "root");
+        if (!syntax) return 33;
+        auto sampler = llama_sampler_chain_init(llama_sampler_chain_default_params());
+        llama_sampler_chain_add(sampler, syntax);
+        llama_sampler_chain_add(sampler, llama_sampler_init_greedy());
         std::string answer;
         for (int i = 0; ; ++i) {
             if (i == 192) return 31;
